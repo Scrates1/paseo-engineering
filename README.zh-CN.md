@@ -171,14 +171,15 @@ python3 scripts/install.py --lang en
 ```
 
 安装脚本执行的无损合并操作：
-- 将技能（含守门员 `scripts/flow.py`，POSIX 下保持可执行）安装至 `~/.paseo/skills/paseo-engineering/`；
+- 将技能（含 POSIX 下保持可执行的辅助脚本 `scripts/flow.py`、`scripts/check_privacy.py` 与 `scripts/release_tool.py`）安装至 `~/.paseo/skills/{paseo-engineering,repo-hardening,release-engineering}/`（可通过 `--skills` 仅安装子集）；
 - 自动软链（Windows 或 `--copy` 时复制）至 `~/.gemini/config/skills/`、`~/.codex/skills/`、`~/.agents/skills/`；
 - 原子备份 `~/.paseo/config.json`（保留原权限如 `0600`），**按 `<!-- paseo-engineering:start/end -->` 标记块与 `paseo_eng_*` 角色 ID 增量合并更新**（完整保留已有的其他共享提示块与用户自定义 Profile），并调用 `paseo reload` 无中断热重载。*(若目标主机可用模型列表不同，可通过 `paseo provider models <provider>` 核对并按需调整 `profiles/` 中的模型 ID。)*
 
-仅预览操作不落盘：
+仅预览操作不落盘（或按需仅安装配套 Skill）：
 
 ```bash
 python3 scripts/install.py --lang zh-CN --dry-run
+python3 scripts/install.py --lang zh-CN --skills repo-hardening,release-engineering --no-paseo-config
 ```
 
 ---
@@ -193,7 +194,9 @@ python3 scripts/install.py --lang zh-CN --dry-run
 | 夜间挂机全自动跑到底 | *“选通过红队反证的最优根源方案，直接全自动推进到底”* |
 | 看似小事但怀疑水深，强制深度会诊 | *“别打补丁，按 Gear 2 多 Agent 探源和异构审查来做”* |
 | 重启或配额切换后断点续跑 | *“执行 `flow.py status` / 读一下运行账本（`status.md`）继续刚才的任务”* |
-| 终端独立运行 `agy` / `codex` CLI | 提及 `paseo-engineering`（Codex 下可用 `$paseo-engineering`） |
+| 新建仓库初始化或企业级 CI/安全加固 | *“用 `repo-hardening` 补齐治理文档、隐私扫描和 SHA 锁定 CI”* |
+| 搭建发布流水线或执行 RC/正式版发版 | *“用 `release-engineering` 切 `release/vX.Y.Z`、校验 `CHANGELOG.md` 并配置 SLSA 发布”* |
+| 终端独立运行 `agy` / `codex` CLI | 提及 `paseo-engineering`、`repo-hardening` 或 `release-engineering`（Codex 下可用 `$<skill>`） |
 
 ---
 

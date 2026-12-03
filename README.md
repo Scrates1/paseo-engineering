@@ -171,14 +171,15 @@ python3 scripts/install.py --lang zh-CN
 ```
 
 What `install.py` configures safely (non-destructively):
-- Installs canonical skill files (including the Gatekeeper `scripts/flow.py`, kept executable on POSIX) to `~/.paseo/skills/paseo-engineering/`;
-- Links (or copies with `--copy` / on Windows) into `~/.gemini/config/skills/`, `~/.codex/skills/`, and `~/.agents/skills/`;
+- Installs canonical skill files (including executable helper scripts `scripts/flow.py`, `scripts/check_privacy.py`, and `scripts/release_tool.py` on POSIX) to `~/.paseo/skills/{paseo-engineering,repo-hardening,release-engineering}/` (use `--skills` to install a subset);
+- Links (or copies with `--copy` / on Windows) each selected skill into `~/.gemini/config/skills/`, `~/.codex/skills/`, and `~/.agents/skills/`;
 - Atomically backs up `~/.paseo/config.json` (preserving `0600` permissions), **non-destructively upserts** the `<!-- paseo-engineering:start/end -->` prompt block and `paseo_eng_*` role profiles while keeping any existing shared blocks or custom profiles intact, and runs `paseo reload` live. *(Check `paseo provider models <provider>` to adjust default model IDs in `profiles/` if your host exposes different model tiers.)*
 
-Preview planned actions without writing files:
+Preview planned actions without writing files (or install a subset of skills):
 
 ```bash
 python3 scripts/install.py --dry-run
+python3 scripts/install.py --lang en --skills repo-hardening,release-engineering --no-paseo-config
 ```
 
 ---
@@ -193,7 +194,9 @@ New Paseo sessions route tasks automatically—you can also steer explicitly in 
 | Unattended overnight run | *"Pick the strongest root-cause option that survives Red-Team falsification and run end-to-end."* |
 | Force full Gear 2 rigor on a deceptive bug | *"Do not patch symptoms—run Gear 2 multi-agent discovery and cross-model review."* |
 | Resume after daemon restart or quota failover | *"Run `flow.py status` / read the run ledger (`status.md`) and continue the current task."* |
-| Standalone CLI (`agy` / `codex`) outside Paseo UI | Mention `paseo-engineering` (or `$paseo-engineering` in Codex). |
+| Bootstrap or harden a repository's CI & governance | *"Use `repo-hardening` to standardize governance files, privacy checks, and SHA-pinned CI."* |
+| Set up release automation or cut an RC / stable release | *"Use `release-engineering` to prepare `release/vX.Y.Z`, verify `CHANGELOG.md`, and set up SLSA releases."* |
+| Standalone CLI (`agy` / `codex`) outside Paseo UI | Mention `paseo-engineering`, `repo-hardening`, or `release-engineering` (or `$<skill>` in Codex). |
 
 ---
 
