@@ -72,30 +72,25 @@ def scan_text_violations(text: str) -> list[str]:
 
 
 class RepoValidationTest(unittest.TestCase):
-    def test_en_and_zh_skill_file_parity(self) -> None:
+    def test_canonical_single_track_skill_layout(self) -> None:
+        self.assertFalse((REPO_ROOT / "skills" / "zh-CN").exists(), "Duplicate skills/zh-CN tree must not exist")
         for skill_name, expected_files in EXPECTED_SKILL_MD_FILES.items():
-            en_root = REPO_ROOT / "skills" / skill_name
-            zh_root = REPO_ROOT / "skills" / "zh-CN" / skill_name
-            en_files = {p.relative_to(en_root) for p in en_root.rglob("*.md")}
-            zh_files = {p.relative_to(zh_root) for p in zh_root.rglob("*.md")}
-            self.assertEqual(en_files, expected_files, f"EN markdown mismatch for {skill_name}")
-            self.assertEqual(zh_files, expected_files, f"zh-CN markdown mismatch for {skill_name}")
+            skill_root = REPO_ROOT / "skills" / skill_name
+            actual_files = {p.relative_to(skill_root) for p in skill_root.rglob("*.md")}
+            self.assertEqual(actual_files, expected_files, f"Markdown layout mismatch for {skill_name}")
 
     def test_skill_frontmatter(self) -> None:
         for skill_name in EXPECTED_SKILL_MD_FILES:
-            for skill_md in [
-                REPO_ROOT / "skills" / skill_name / "SKILL.md",
-                REPO_ROOT / "skills" / "zh-CN" / skill_name / "SKILL.md",
-            ]:
-                content = skill_md.read_text(encoding="utf-8")
-                self.assertTrue(
-                    content.startswith(f"---\nname: {skill_name}\ndescription:"),
-                    f"Invalid frontmatter in {skill_md}",
-                )
+            skill_md = REPO_ROOT / "skills" / skill_name / "SKILL.md"
+            content = skill_md.read_text(encoding="utf-8")
+            self.assertTrue(
+                content.startswith(f"---\nname: {skill_name}\ndescription:"),
+                f"Invalid frontmatter in {skill_md}",
+            )
 
     def test_all_relative_markdown_links_resolve(self) -> None:
         md_files = list(REPO_ROOT.rglob("*.md"))
-        self.assertGreaterEqual(len(md_files), 14)
+        self.assertGreaterEqual(len(md_files), 12)
         link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
         for md in md_files:
             text = md.read_text(encoding="utf-8")
@@ -122,23 +117,17 @@ class RepoValidationTest(unittest.TestCase):
             violations = scan_text_violations(path.read_text(encoding="utf-8"))
             self.assertEqual(violations, [], f"Privacy violation {violations} in {path.relative_to(REPO_ROOT)}")
 
-    def test_scripts_byte_parity_between_en_and_zh(self) -> None:
+    def test_skill_scripts_are_present_and_executable(self) -> None:
         for skill_name, expected_scripts in EXPECTED_SKILL_SCRIPTS.items():
-            en_dir = REPO_ROOT / "skills" / skill_name / "scripts"
-            zh_dir = REPO_ROOT / "skills" / "zh-CN" / skill_name / "scripts"
-            en_scripts = {p.name for p in en_dir.glob("*.py")}
-            zh_scripts = {p.name for p in zh_dir.glob("*.py")}
-            self.assertEqual(en_scripts, expected_scripts, f"Unexpected EN scripts for {skill_name}")
-            self.assertEqual(en_scripts, zh_scripts, f"EN/zh-CN scripts differ for {skill_name}")
-            for name in sorted(en_scripts):
-                self.assertEqual(
-                    (en_dir / name).read_bytes(),
-                    (zh_dir / name).read_bytes(),
-                    f"{skill_name}/scripts/{name} differs between EN and zh-CN",
-                )
-                if os.name != "nt":
-                    self.assertTrue(os.access(str(en_dir / name), os.X_OK), f"skills/{skill_name}/scripts/{name} not executable")
-                    self.assertTrue(os.access(str(zh_dir / name), os.X_OK), f"zh-CN {skill_name}/scripts/{name} not executable")
+            scripts_dir = REPO_ROOT / "skills" / skill_name / "scripts"
+            actual_scripts = {p.name for p in scripts_dir.glob("*.py")}
+            self.assertEqual(actual_scripts, expected_scripts, f"Unexpected scripts for {skill_name}")
+            if os.name != "nt":
+                for name in sorted(actual_scripts):
+                    self.assertTrue(
+                        os.access(str(scripts_dir / name), os.X_OK),
+                        f"skills/{skill_name}/scripts/{name} not executable",
+                    )
 
     def test_copy_skill_tree_ignores_bytecode_and_marks_scripts_executable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

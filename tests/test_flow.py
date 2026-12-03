@@ -16,7 +16,6 @@ from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FLOW_PATH = REPO_ROOT / "skills" / "paseo-engineering" / "scripts" / "flow.py"
-FLOW_ZH_PATH = REPO_ROOT / "skills" / "zh-CN" / "paseo-engineering" / "scripts" / "flow.py"
 
 
 def _load_flow():
@@ -1412,9 +1411,8 @@ class GitEdgeCaseTest(FlowTestBase):
 
 @unittest.skipIf(os.name == "nt", "POSIX permissions")
 class CliSmokeTest(unittest.TestCase):
-    def test_flow_scripts_are_executable_identical_and_runnable(self) -> None:
-        self.assertEqual(FLOW_PATH.read_bytes(), FLOW_ZH_PATH.read_bytes())
-        for path in (FLOW_PATH, FLOW_ZH_PATH):
+    def test_flow_script_is_executable_and_runnable(self) -> None:
+        for path in (FLOW_PATH,):
             self.assertTrue(path.read_text(encoding="utf-8").startswith("#!/usr/bin/env python3\n"))
             # Source-tree permissions depend on the cloner's umask (0775/0755/0700...): assert the
             # executable bit and the committed git index mode instead of an exact st_mode.

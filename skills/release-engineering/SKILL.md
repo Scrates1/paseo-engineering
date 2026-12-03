@@ -12,7 +12,7 @@ description: >-
 
 # Standardized PR-First Release Engineering Workflow
 
-Use this skill when designing a repository's release pipeline or cutting a new version (`vX.Y.Z` or `vX.Y.Z-rc.N`).
+Use this skill when designing a repository's release pipeline or cutting a new version (`vX.Y.Z` or `vX.Y.Z-rc.N`). Always communicate and write user-facing reports in the user's language.
 
 ## 1. Hard Release Rules (Non-Negotiable)
 

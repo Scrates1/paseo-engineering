@@ -6,7 +6,7 @@ description: >-
 
 # Paseo Cross-Model Root-Cause Triage & Isolated Engineering Workflow
 
-This workflow enforces **role separation + Paseo-native managed worktree isolation + mandatory cross-model-family adversarial review**, with the critical checkpoints hard-enforced by a **Gatekeeper state machine (`scripts/flow.py`)** instead of prompt discipline alone, to eliminate symptom band-aids, single-model blind spots, and self-review rubber-stamping.
+This workflow enforces **role separation + Paseo-native managed worktree isolation + mandatory cross-model-family adversarial review**, with the critical checkpoints hard-enforced by a **Gatekeeper state machine (`scripts/flow.py`)** instead of prompt discipline alone, to eliminate symptom band-aids, single-model blind spots, and self-review rubber-stamping. Always communicate and write user-facing reports in the user's language.
 
 ## 1. Scope & Delegated Subagent Guard
 

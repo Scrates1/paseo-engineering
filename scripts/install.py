@@ -195,7 +195,7 @@ def try_reload_paseo(user_home: Path, paseo_home: Path, dry_run: bool, skip_relo
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Install paseo-engineering and companion skills globally across Paseo, Antigravity, Codex, and .agents.")
-    parser.add_argument("--lang", choices=["en", "zh", "zh-CN"], default="en", help="Skill & profile language edition (default: en)")
+    parser.add_argument("--lang", choices=["en", "zh", "zh-CN"], default="en", help="Paseo system prompt & profile language edition (default: en; skills use the single canonical track)")
     parser.add_argument(
         "--skills",
         default=",".join(SKILL_NAMES),
@@ -226,11 +226,7 @@ def main(argv: list[str] | None = None) -> int:
     paseo_home = args.paseo_home.expanduser().resolve() if args.paseo_home else user_home / ".paseo"
 
     for skill_name in selected_skills:
-        src_skill = (
-            REPO_ROOT / "skills" / "zh-CN" / skill_name
-            if lang == "zh-CN"
-            else REPO_ROOT / "skills" / skill_name
-        )
+        src_skill = REPO_ROOT / "skills" / skill_name
         if not (src_skill / "SKILL.md").is_file():
             print(f"Error: skill source missing at {src_skill}", file=sys.stderr)
             return 1

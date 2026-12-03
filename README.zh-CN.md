@@ -132,26 +132,26 @@ sequenceDiagram
 
 ## 渐进式模块与专项硬约束卡
 
-默认仅加载精简的 `SKILL.md` 总控入口，复杂模式与领域硬约束卡按需挂载：
+默认仅加载精简的 `SKILL.md` 总控入口，复杂模式与领域硬约束卡按需挂载（所有 Skill 统一维护在单一权威英文轨道以消除双写漂移，AI 会自动使用用户的对话语言回复与出报告）：
 
 | 层级 | 文件入口 | 强制执行的核心纪律 |
 | :--- | :--- | :--- |
-| **总控路由与隔离底座** | [`SKILL.md`](skills/zh-CN/paseo-engineering/SKILL.md) | 六角色权责红线、跨模型家族强制配对、Stage 00 只读分流、Gear 1 双人快修、守门员子命令地图及五步受管 worktree 闭环。 |
+| **总控路由与隔离底座** | [`SKILL.md`](skills/paseo-engineering/SKILL.md) | 六角色权责红线、跨模型家族强制配对、Stage 00 只读分流、Gear 1 双人快修、守门员子命令地图及五步受管 worktree 闭环。 |
 | **守门员状态机** | `scripts/flow.py` *（位于已安装的技能目录内）* | 原子 `state.json` + `status.md` 账本、5 道确定性代码门禁、Paseo 原生 `isolate`（可回退 `git worktree`）、受边界约束的 `--re-triage` / `--user-override`。 |
-| **Gear 2 深度攻坚 (`1 → N`)** | [`mode-deep-solve.md`](skills/zh-CN/paseo-engineering/references/mode-deep-solve.md) | `[Explorer]` 三范式发散、`[Red-Team]` 代码证伪、双视角预审/后审闭环与未达标干净丢弃。 |
-| **Gear 3 探索立项 (`0 → 1`)** | [`mode-explore-spike.md`](skills/zh-CN/paseo-engineering/references/mode-explore-spike.md) | 内外双线 `[Explorer]`、事前验尸、Spike 契约、强制异构探针数据审计及 Go → Gear 2 衔接。 |
-| **性能专项硬约束卡** | [`lens-performance.md`](skills/zh-CN/paseo-engineering/references/lens-performance.md) | 端到端真分母与 Amdahl `<5%` 淘汰线、缓存失效完备性证明、运行包条目级 SHA 比对、绑核/互斥锁计时、输出与降级多重集零漂移。 |
-| **缺陷与精度专项卡** | [`lens-bug-precision.md`](skills/zh-CN/paseo-engineering/references/lens-bug-precision.md) | 红绿最小复现先行、源头不变量修复（严禁下游判空掩盖）、全仓同源普查、正反双向回归（防修漏报引误报）。 |
-| **重构与架构专项卡** | [`lens-refactor-arch.md`](skills/zh-CN/paseo-engineering/references/lens-refactor-arch.md) | 反射/SPI/外部契约全盘点、单轨收敛清理旧轨（防永久双轨泥潭）、可观察行为快照等价。 |
+| **Gear 2 深度攻坚 (`1 → N`)** | [`mode-deep-solve.md`](skills/paseo-engineering/references/mode-deep-solve.md) | `[Explorer]` 三范式发散、`[Red-Team]` 代码证伪、双视角预审/后审闭环与未达标干净丢弃。 |
+| **Gear 3 探索立项 (`0 → 1`)** | [`mode-explore-spike.md`](skills/paseo-engineering/references/mode-explore-spike.md) | 内外双线 `[Explorer]`、事前验尸、Spike 契约、强制异构探针数据审计及 Go → Gear 2 衔接。 |
+| **性能专项硬约束卡** | [`lens-performance.md`](skills/paseo-engineering/references/lens-performance.md) | 端到端真分母与 Amdahl `<5%` 淘汰线、缓存失效完备性证明、运行包条目级 SHA 比对、绑核/互斥锁计时、输出与降级多重集零漂移。 |
+| **缺陷与精度专项卡** | [`lens-bug-precision.md`](skills/paseo-engineering/references/lens-bug-precision.md) | 红绿最小复现先行、源头不变量修复（严禁下游判空掩盖）、全仓同源普查、正反双向回归（防修漏报引误报）。 |
+| **重构与架构专项卡** | [`lens-refactor-arch.md`](skills/paseo-engineering/references/lens-refactor-arch.md) | 反射/SPI/外部契约全盘点、单轨收敛清理旧轨（防永久双轨泥潭）、可观察行为快照等价。 |
 
 ### 配套仓库正规化与发布工程 Skill
 
-`install.py` 会同步安装两套独立、可按技术栈自适应触发的中英双语配套 Skill，适用于任意新项目初始化与标准化发版：
+`install.py` 会同步安装两套独立、可按技术栈自适应触发的配套 Skill（同样采用单轨英文规范、自动按用户语言回复），适用于任意新项目初始化与标准化发版：
 
 | Skill | 入口与配套脚本 | 自动化能力 |
 | :--- | :--- | :--- |
-| **`repo-hardening`** | [`skills/zh-CN/repo-hardening/SKILL.md`](skills/zh-CN/repo-hardening/SKILL.md) + `scripts/check_privacy.py` | 自动探测项目技术栈，落盘 `AGENTS.md` / `CONTRIBUTING.md` / `SECURITY.md` / `CODEOWNERS` / Dependabot / `.gitattributes` `export-ignore`，现场通过 `git ls-remote` 将第三方 GitHub Actions 锁定为 40 位 Commit SHA、执行最小权限与跨平台隐私密钥防泄漏扫描。 |
-| **`release-engineering`** | [`skills/zh-CN/release-engineering/SKILL.md`](skills/zh-CN/release-engineering/SKILL.md) + `scripts/release_tool.py` | 强制 PR 优先发版流，支持 `release.config.json`（或自动探测）配置驱动多文件版本号同步、拦截含 `TODO` 占位符的 `CHANGELOG.md`、将 `vX.Y.Z-rc.N` 自动标为 GitHub Pre-release（不误推正式版用户）、提取 Release Notes 并产出 `.sha256` 与 SLSA 构建溯源证明。 |
+| **`repo-hardening`** | [`skills/repo-hardening/SKILL.md`](skills/repo-hardening/SKILL.md) + `scripts/check_privacy.py` | 自动探测项目技术栈，落盘 `AGENTS.md` / `CONTRIBUTING.md` / `SECURITY.md` / `CODEOWNERS` / Dependabot / `.gitattributes` `export-ignore`，现场通过 `git ls-remote` 将第三方 GitHub Actions 锁定为 40 位 Commit SHA、执行最小权限与跨平台隐私密钥防泄漏扫描。 |
+| **`release-engineering`** | [`skills/release-engineering/SKILL.md`](skills/release-engineering/SKILL.md) + `scripts/release_tool.py` | 强制 PR 优先发版流，支持 `release.config.json`（或自动探测）配置驱动多文件版本号同步、拦截含 `TODO` 占位符的 `CHANGELOG.md`、将 `vX.Y.Z-rc.N` 自动标为 GitHub Pre-release（不误推正式版用户）、提取 Release Notes 并产出 `.sha256` 与 SLSA 构建溯源证明。 |
 
 ---
 
@@ -163,10 +163,10 @@ sequenceDiagram
 git clone https://github.com/Scrates1/paseo-engineering.git
 cd paseo-engineering
 
-# 全局安装简体中文版（接入 Paseo + Antigravity + Codex + ~/.agents）
+# 全局安装（接入 Paseo + Antigravity + Codex + ~/.agents，Paseo 提示词与 Profile 使用简体中文）
 python3 scripts/install.py --lang zh-CN
 
-# 或全局安装英文版
+# 或使用英文版 Paseo 提示词与 Profile
 python3 scripts/install.py --lang en
 ```
 

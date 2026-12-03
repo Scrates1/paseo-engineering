@@ -12,7 +12,7 @@ description: >-
 
 # Repository Standardization & Enterprise Hardening Workflow
 
-Apply this skill whenever initializing a new repository or raising an existing repository to production-ready engineering and supply-chain standards. Adapt every artifact to the repository's actual stack and distribution model—never copy irrelevant language tooling or business-specific rules blindly.
+Apply this skill whenever initializing a new repository or raising an existing repository to production-ready engineering and supply-chain standards. Adapt every artifact to the repository's actual stack and distribution model—never copy irrelevant language tooling or business-specific rules blindly. Always communicate and write user-facing reports in the user's language.
 
 ## 1. Stage 0 · Stack & Distribution Discovery (Read-Only First)
 

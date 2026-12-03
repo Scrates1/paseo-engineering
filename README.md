@@ -146,7 +146,7 @@ Only the compact router in `SKILL.md` loads initially; detailed mode runbooks an
 
 ### Companion Repository & Release Skills
 
-`install.py` also installs two standalone, stack-adaptive companion skills (both English and Simplified Chinese) that you can invoke directly on any new or existing repository:
+`install.py` also installs two standalone, stack-adaptive companion skills (maintained in a single canonical English track—models automatically respond in the user's language) that you can invoke directly on any new or existing repository:
 
 | Skill | Entrypoint & Helper Script | What It Automates |
 | :--- | :--- | :--- |
@@ -163,10 +163,10 @@ Requires Python 3.8+ (zero external dependencies; Linux / macOS / Windows).
 git clone https://github.com/Scrates1/paseo-engineering.git
 cd paseo-engineering
 
-# Install English edition globally (Paseo + Antigravity + Codex + ~/.agents)
+# Install globally with English Paseo prompt & profiles (Paseo + Antigravity + Codex + ~/.agents)
 python3 scripts/install.py --lang en
 
-# Or install Simplified Chinese edition globally
+# Or install globally with Simplified Chinese Paseo prompt & profiles (all skills share the single canonical track)
 python3 scripts/install.py --lang zh-CN
 ```
 
