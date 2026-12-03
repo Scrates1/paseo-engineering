@@ -144,6 +144,15 @@ sequenceDiagram
 | **缺陷与精度专项卡** | [`lens-bug-precision.md`](skills/zh-CN/paseo-engineering/references/lens-bug-precision.md) | 红绿最小复现先行、源头不变量修复（严禁下游判空掩盖）、全仓同源普查、正反双向回归（防修漏报引误报）。 |
 | **重构与架构专项卡** | [`lens-refactor-arch.md`](skills/zh-CN/paseo-engineering/references/lens-refactor-arch.md) | 反射/SPI/外部契约全盘点、单轨收敛清理旧轨（防永久双轨泥潭）、可观察行为快照等价。 |
 
+### 配套仓库正规化与发布工程 Skill
+
+`install.py` 会同步安装两套独立、可按技术栈自适应触发的中英双语配套 Skill，适用于任意新项目初始化与标准化发版：
+
+| Skill | 入口与配套脚本 | 自动化能力 |
+| :--- | :--- | :--- |
+| **`repo-hardening`** | [`skills/zh-CN/repo-hardening/SKILL.md`](skills/zh-CN/repo-hardening/SKILL.md) + `scripts/check_privacy.py` | 自动探测项目技术栈，落盘 `AGENTS.md` / `CONTRIBUTING.md` / `SECURITY.md` / `CODEOWNERS` / Dependabot / `.gitattributes` `export-ignore`，现场通过 `git ls-remote` 将第三方 GitHub Actions 锁定为 40 位 Commit SHA、执行最小权限与跨平台隐私密钥防泄漏扫描。 |
+| **`release-engineering`** | [`skills/zh-CN/release-engineering/SKILL.md`](skills/zh-CN/release-engineering/SKILL.md) + `scripts/release_tool.py` | 强制 PR 优先发版流，支持 `release.config.json`（或自动探测）配置驱动多文件版本号同步、拦截含 `TODO` 占位符的 `CHANGELOG.md`、将 `vX.Y.Z-rc.N` 自动标为 GitHub Pre-release（不误推正式版用户）、提取 Release Notes 并产出 `.sha256` 与 SLSA 构建溯源证明。 |
+
 ---
 
 ## 快速安装

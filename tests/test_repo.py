@@ -16,13 +16,29 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts import install
 
-EXPECTED_REL_FILES = {
-    Path("SKILL.md"),
-    Path("references/lens-bug-precision.md"),
-    Path("references/lens-performance.md"),
-    Path("references/lens-refactor-arch.md"),
-    Path("references/mode-deep-solve.md"),
-    Path("references/mode-explore-spike.md"),
+EXPECTED_SKILL_MD_FILES = {
+    "paseo-engineering": {
+        Path("SKILL.md"),
+        Path("references/lens-bug-precision.md"),
+        Path("references/lens-performance.md"),
+        Path("references/lens-refactor-arch.md"),
+        Path("references/mode-deep-solve.md"),
+        Path("references/mode-explore-spike.md"),
+    },
+    "repo-hardening": {
+        Path("SKILL.md"),
+        Path("references/stack-checks.md"),
+    },
+    "release-engineering": {
+        Path("SKILL.md"),
+        Path("references/release-workflow.md"),
+    },
+}
+
+EXPECTED_SKILL_SCRIPTS = {
+    "paseo-engineering": {"flow.py"},
+    "repo-hardening": {"check_privacy.py"},
+    "release-engineering": {"release_tool.py"},
 }
 
 FORBIDDEN_PATTERNS = [
@@ -57,20 +73,25 @@ def scan_text_violations(text: str) -> list[str]:
 
 class RepoValidationTest(unittest.TestCase):
     def test_en_and_zh_skill_file_parity(self) -> None:
-        en_root = REPO_ROOT / "skills" / "paseo-engineering"
-        zh_root = REPO_ROOT / "skills" / "zh-CN" / "paseo-engineering"
-        en_files = {p.relative_to(en_root) for p in en_root.rglob("*.md")}
-        zh_files = {p.relative_to(zh_root) for p in zh_root.rglob("*.md")}
-        self.assertEqual(en_files, EXPECTED_REL_FILES)
-        self.assertEqual(zh_files, EXPECTED_REL_FILES)
+        for skill_name, expected_files in EXPECTED_SKILL_MD_FILES.items():
+            en_root = REPO_ROOT / "skills" / skill_name
+            zh_root = REPO_ROOT / "skills" / "zh-CN" / skill_name
+            en_files = {p.relative_to(en_root) for p in en_root.rglob("*.md")}
+            zh_files = {p.relative_to(zh_root) for p in zh_root.rglob("*.md")}
+            self.assertEqual(en_files, expected_files, f"EN markdown mismatch for {skill_name}")
+            self.assertEqual(zh_files, expected_files, f"zh-CN markdown mismatch for {skill_name}")
 
     def test_skill_frontmatter(self) -> None:
-        for skill_md in [
-            REPO_ROOT / "skills" / "paseo-engineering" / "SKILL.md",
-            REPO_ROOT / "skills" / "zh-CN" / "paseo-engineering" / "SKILL.md",
-        ]:
-            content = skill_md.read_text(encoding="utf-8")
-            self.assertTrue(content.startswith("---\nname: paseo-engineering\ndescription:"), f"Invalid frontmatter in {skill_md}")
+        for skill_name in EXPECTED_SKILL_MD_FILES:
+            for skill_md in [
+                REPO_ROOT / "skills" / skill_name / "SKILL.md",
+                REPO_ROOT / "skills" / "zh-CN" / skill_name / "SKILL.md",
+            ]:
+                content = skill_md.read_text(encoding="utf-8")
+                self.assertTrue(
+                    content.startswith(f"---\nname: {skill_name}\ndescription:"),
+                    f"Invalid frontmatter in {skill_md}",
+                )
 
     def test_all_relative_markdown_links_resolve(self) -> None:
         md_files = list(REPO_ROOT.rglob("*.md"))
@@ -102,17 +123,22 @@ class RepoValidationTest(unittest.TestCase):
             self.assertEqual(violations, [], f"Privacy violation {violations} in {path.relative_to(REPO_ROOT)}")
 
     def test_scripts_byte_parity_between_en_and_zh(self) -> None:
-        en_dir = REPO_ROOT / "skills" / "paseo-engineering" / "scripts"
-        zh_dir = REPO_ROOT / "skills" / "zh-CN" / "paseo-engineering" / "scripts"
-        en_scripts = {p.name for p in en_dir.glob("*.py")}
-        zh_scripts = {p.name for p in zh_dir.glob("*.py")}
-        self.assertIn("flow.py", en_scripts)
-        self.assertEqual(en_scripts, zh_scripts)
-        for name in sorted(en_scripts):
-            self.assertEqual((en_dir / name).read_bytes(), (zh_dir / name).read_bytes(), f"scripts/{name} differs")
-            if os.name != "nt":
-                self.assertTrue(os.access(str(en_dir / name), os.X_OK), f"skills/.../scripts/{name} not executable")
-                self.assertTrue(os.access(str(zh_dir / name), os.X_OK), f"zh-CN scripts/{name} not executable")
+        for skill_name, expected_scripts in EXPECTED_SKILL_SCRIPTS.items():
+            en_dir = REPO_ROOT / "skills" / skill_name / "scripts"
+            zh_dir = REPO_ROOT / "skills" / "zh-CN" / skill_name / "scripts"
+            en_scripts = {p.name for p in en_dir.glob("*.py")}
+            zh_scripts = {p.name for p in zh_dir.glob("*.py")}
+            self.assertEqual(en_scripts, expected_scripts, f"Unexpected EN scripts for {skill_name}")
+            self.assertEqual(en_scripts, zh_scripts, f"EN/zh-CN scripts differ for {skill_name}")
+            for name in sorted(en_scripts):
+                self.assertEqual(
+                    (en_dir / name).read_bytes(),
+                    (zh_dir / name).read_bytes(),
+                    f"{skill_name}/scripts/{name} differs between EN and zh-CN",
+                )
+                if os.name != "nt":
+                    self.assertTrue(os.access(str(en_dir / name), os.X_OK), f"skills/{skill_name}/scripts/{name} not executable")
+                    self.assertTrue(os.access(str(zh_dir / name), os.X_OK), f"zh-CN {skill_name}/scripts/{name} not executable")
 
     def test_copy_skill_tree_ignores_bytecode_and_marks_scripts_executable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -164,17 +190,17 @@ class RepoValidationTest(unittest.TestCase):
 
                 canonical = paseo_dir / "skills" / "paseo-engineering" / "SKILL.md"
                 self.assertTrue(canonical.is_file())
-                installed_flow = canonical.parent / "scripts" / "flow.py"
-                self.assertTrue(installed_flow.is_file())
-                self.assertFalse(list(canonical.parent.rglob("__pycache__")))
-                if os.name != "nt":
-                    self.assertEqual(stat.S_IMODE(installed_flow.stat().st_mode), 0o755)
-                for rel in [
-                    ".gemini/config/skills/paseo-engineering/SKILL.md",
-                    ".codex/skills/paseo-engineering/SKILL.md",
-                    ".agents/skills/paseo-engineering/SKILL.md",
-                ]:
-                    self.assertTrue((home / rel).is_file(), f"Missing {rel}")
+                for skill_name, scripts in EXPECTED_SKILL_SCRIPTS.items():
+                    skill_md = paseo_dir / "skills" / skill_name / "SKILL.md"
+                    self.assertTrue(skill_md.is_file(), f"Missing canonical {skill_name}/SKILL.md")
+                    for script_name in scripts:
+                        installed_script = skill_md.parent / "scripts" / script_name
+                        self.assertTrue(installed_script.is_file(), f"Missing {skill_name}/scripts/{script_name}")
+                        if os.name != "nt":
+                            self.assertEqual(stat.S_IMODE(installed_script.stat().st_mode), 0o755)
+                    self.assertFalse(list(skill_md.parent.rglob("__pycache__")))
+                    for rel_root in (".gemini/config/skills", ".codex/skills", ".agents/skills"):
+                        self.assertTrue((home / rel_root / skill_name / "SKILL.md").is_file(), f"Missing {rel_root}/{skill_name}")
 
                 updated = json.loads(cfg.read_text(encoding="utf-8"))
                 prompt = updated["daemon"]["appendSystemPrompt"]

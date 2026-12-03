@@ -144,6 +144,15 @@ Only the compact router in `SKILL.md` loads initially; detailed mode runbooks an
 | **Bug & Precision Lens** | [`lens-bug-precision.md`](skills/paseo-engineering/references/lens-bug-precision.md) | Red-Green deterministic reproduction first, upstream invariant fixes (no symptom short-circuits), sibling sweep, bidirectional FN × FP regression guards. |
 | **Refactor & Arch Lens** | [`lens-refactor-arch.md`](skills/paseo-engineering/references/lens-refactor-arch.md) | Reflection/SPI/external contract inventory, single-track convergence (delete obsolete tracks), observable snapshot equivalence. |
 
+### Companion Repository & Release Skills
+
+`install.py` also installs two standalone, stack-adaptive companion skills (both English and Simplified Chinese) that you can invoke directly on any new or existing repository:
+
+| Skill | Entrypoint & Helper Script | What It Automates |
+| :--- | :--- | :--- |
+| **`repo-hardening`** | [`skills/repo-hardening/SKILL.md`](skills/repo-hardening/SKILL.md) + `scripts/check_privacy.py` | Detects project stacks, sets up `AGENTS.md` / `CONTRIBUTING.md` / `SECURITY.md` / `CODEOWNERS` / Dependabot / `.gitattributes` `export-ignore`, pins GitHub Actions to live 40-char Commit SHAs via `git ls-remote`, enforces least-privilege permissions, and runs cross-platform privacy/secret leak checks. |
+| **`release-engineering`** | [`skills/release-engineering/SKILL.md`](skills/release-engineering/SKILL.md) + `scripts/release_tool.py` | Enforces PR-first release branches, config-driven multi-file version bumping (`release.config.json` or auto-detected manifests), placeholder-free `CHANGELOG.md` release-note extraction, `vX.Y.Z-rc.N` GitHub Pre-release routing, SHA-256 verification, and SLSA build provenance attestation. |
+
 ---
 
 ## Quick Start

@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 SKILL_NAME = "paseo-engineering"
+SKILL_NAMES = ("paseo-engineering", "repo-hardening", "release-engineering")
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BLOCK_START = "<!-- paseo-engineering:start -->"
 BLOCK_END = "<!-- paseo-engineering:end -->"
@@ -193,8 +194,13 @@ def try_reload_paseo(user_home: Path, paseo_home: Path, dry_run: bool, skip_relo
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Install paseo-engineering globally across Paseo, Antigravity, Codex, and .agents.")
+    parser = argparse.ArgumentParser(description="Install paseo-engineering and companion skills globally across Paseo, Antigravity, Codex, and .agents.")
     parser.add_argument("--lang", choices=["en", "zh", "zh-CN"], default="en", help="Skill & profile language edition (default: en)")
+    parser.add_argument(
+        "--skills",
+        default=",".join(SKILL_NAMES),
+        help=f"Comma-separated skills to install (default: {','.join(SKILL_NAMES)})",
+    )
     parser.add_argument("--home", type=Path, default=Path.home(), help="Target user home directory (default: ~)")
     parser.add_argument("--paseo-home", type=Path, default=None, help="Override Paseo home directory (default: <home>/.paseo)")
     parser.add_argument("--copy", action="store_true", help="Copy directories instead of creating symlinks")
@@ -204,31 +210,45 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     lang = "zh-CN" if args.lang in ("zh", "zh-CN") else "en"
-    src_skill = (
-        REPO_ROOT / "skills" / "zh-CN" / SKILL_NAME
-        if lang == "zh-CN"
-        else REPO_ROOT / "skills" / SKILL_NAME
-    )
-    if not (src_skill / "SKILL.md").is_file():
-        print(f"Error: skill source missing at {src_skill}", file=sys.stderr)
+    selected_skills = [s.strip() for s in args.skills.split(",") if s.strip()]
+    if not selected_skills:
+        print("Error: --skills resolved to an empty skill list.", file=sys.stderr)
+        return 1
+    unknown_skills = [s for s in selected_skills if s not in SKILL_NAMES]
+    if unknown_skills:
+        print(
+            f"Error: unknown skill(s) {', '.join(unknown_skills)}. Supported: {', '.join(SKILL_NAMES)}",
+            file=sys.stderr,
+        )
         return 1
 
     user_home = args.home.expanduser().resolve()
     paseo_home = args.paseo_home.expanduser().resolve() if args.paseo_home else user_home / ".paseo"
-    canonical_dst = paseo_home / "skills" / SKILL_NAME
 
-    copy_skill_tree(src_skill, canonical_dst, args.dry_run)
+    for skill_name in selected_skills:
+        src_skill = (
+            REPO_ROOT / "skills" / "zh-CN" / skill_name
+            if lang == "zh-CN"
+            else REPO_ROOT / "skills" / skill_name
+        )
+        if not (src_skill / "SKILL.md").is_file():
+            print(f"Error: skill source missing at {src_skill}", file=sys.stderr)
+            return 1
 
-    discovery_targets = [
-        user_home / ".gemini" / "config" / "skills" / SKILL_NAME,
-        user_home / ".codex" / "skills" / SKILL_NAME,
-        user_home / ".agents" / "skills" / SKILL_NAME,
-    ]
-    for target in discovery_targets:
-        link_or_copy(canonical_dst, target, args.copy or os.name == "nt", args.dry_run)
+        canonical_dst = paseo_home / "skills" / skill_name
+        copy_skill_tree(src_skill, canonical_dst, args.dry_run)
 
-    if not args.no_paseo_config:
-        updated = update_paseo_config(paseo_home, canonical_dst / "SKILL.md", lang, args.dry_run)
+        discovery_targets = [
+            user_home / ".gemini" / "config" / "skills" / skill_name,
+            user_home / ".codex" / "skills" / skill_name,
+            user_home / ".agents" / "skills" / skill_name,
+        ]
+        for target in discovery_targets:
+            link_or_copy(canonical_dst, target, args.copy or os.name == "nt", args.dry_run)
+
+    if not args.no_paseo_config and SKILL_NAME in selected_skills:
+        primary_skill_md = paseo_home / "skills" / SKILL_NAME / "SKILL.md"
+        updated = update_paseo_config(paseo_home, primary_skill_md, lang, args.dry_run)
         if updated:
             try_reload_paseo(user_home, paseo_home, args.dry_run, args.no_reload)
 
