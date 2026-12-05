@@ -215,6 +215,98 @@ class RepoValidationTest(unittest.TestCase):
             self.assertFalse(target.is_symlink())
             self.assertTrue((target / "SKILL.md").is_file())
 
+    def test_fleet_profiles_manifests_contract_and_parity(self) -> None:
+        manifest_pairs = [
+            ("profiles.json", "profiles/paseo-profiles.en.json"),
+            ("profiles.zh-CN.json", "profiles/paseo-profiles.zh-CN.json"),
+        ]
+        expected_targets = ["paseo", "antigravity", "codex", "agents"]
+        expected_keys = {
+            "version",
+            "enable_paseo_tools",
+            "append_system_prompt",
+            "skill_targets",
+            "profiles",
+        }
+        forbidden_marker_re = re.compile(r"<!--\s*paseo-(?:shared|engineering):[^>]*-->")
+        skill_placeholder_re = re.compile(r"\{\{SKILL_PATH:([A-Za-z0-9._-]+)\}\}")
+        any_skill_placeholder_re = re.compile(r"\{\{SKILL_PATH[^}]*\}\}")
+        profile_ids_by_manifest: dict[str, list[str]] = {}
+
+        for manifest_rel, legacy_rel in manifest_pairs:
+            with self.subTest(manifest=manifest_rel):
+                manifest_path = REPO_ROOT / manifest_rel
+                legacy_path = REPO_ROOT / legacy_rel
+                self.assertTrue(manifest_path.is_file(), f"Missing {manifest_rel}")
+                self.assertTrue(legacy_path.is_file(), f"Missing {legacy_rel}")
+
+                raw = manifest_path.read_text(encoding="utf-8")
+                self.assertNotIn("\r\n", raw, f"CRLF line endings found in {manifest_rel}")
+                self.assertTrue(raw.endswith("\n"), f"Missing trailing newline in {manifest_rel}")
+                data = json.loads(raw)
+                self.assertEqual(
+                    raw,
+                    json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                    f"{manifest_rel} must be formatted with 2-space indent, ensure_ascii=False, and trailing newline",
+                )
+
+                self.assertEqual(set(data.keys()), expected_keys)
+                self.assertIs(type(data["version"]), int)
+                self.assertEqual(data["version"], 1)
+                self.assertIs(data["enable_paseo_tools"], True)
+                self.assertEqual(data["skill_targets"], expected_targets)
+
+                legacy = json.loads(legacy_path.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    data["profiles"],
+                    legacy["agentProfiles"],
+                    f"Profile drift between {manifest_rel} and {legacy_rel}",
+                )
+                self.assertEqual(len(data["profiles"]), 8)
+                ids = [entry["id"] for entry in data["profiles"]]
+                self.assertEqual(len(ids), len(set(ids)), f"Duplicate profile IDs in {manifest_rel}")
+                profile_ids_by_manifest[manifest_rel] = ids
+
+                legacy_tpl = legacy["appendSystemPromptTemplate"].strip()
+                self.assertTrue(legacy_tpl.startswith(install.BLOCK_START))
+                self.assertTrue(legacy_tpl.endswith(install.BLOCK_END))
+                expected_prompt = (
+                    legacy_tpl[len(install.BLOCK_START) : -len(install.BLOCK_END)]
+                    .strip()
+                    .replace("{{SKILL_PATH}}", "{{SKILL_PATH:paseo-engineering}}")
+                )
+
+                prompt = data["append_system_prompt"]
+                self.assertIsInstance(prompt, str)
+                self.assertEqual(prompt, expected_prompt)
+                self.assertIsNone(
+                    forbidden_marker_re.search(prompt),
+                    f"Managed block marker leaked into append_system_prompt in {manifest_rel}",
+                )
+                self.assertNotIn("{{SKILL_PATH}}", prompt)
+
+                all_tokens = any_skill_placeholder_re.findall(prompt)
+                named_skills = skill_placeholder_re.findall(prompt)
+                self.assertTrue(named_skills, f"Expected at least one {{{{SKILL_PATH:<name>}}}} in {manifest_rel}")
+                self.assertEqual(
+                    len(all_tokens),
+                    len(named_skills),
+                    f"Malformed SKILL_PATH placeholder in {manifest_rel}: {all_tokens}",
+                )
+                for skill_name in named_skills:
+                    skill_md = REPO_ROOT / "skills" / skill_name / "SKILL.md"
+                    self.assertTrue(
+                        skill_md.is_file(),
+                        f"Referenced skill '{skill_name}' missing at {skill_md.relative_to(REPO_ROOT)}",
+                    )
+
+                self.assertEqual(scan_text_violations(raw), [])
+
+        self.assertEqual(
+            profile_ids_by_manifest["profiles.json"],
+            profile_ids_by_manifest["profiles.zh-CN.json"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

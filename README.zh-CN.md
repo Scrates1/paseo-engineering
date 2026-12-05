@@ -182,6 +182,9 @@ python3 scripts/install.py --lang zh-CN --dry-run
 python3 scripts/install.py --lang zh-CN --skills repo-hardening,release-engineering --no-paseo-config
 ```
 
+> [!TIP]
+> **需要多台电脑 / 内网开发机统一同步并自动跟进更新？** 本仓库根目录已原生提供标准 [`profiles.json`](profiles.json)（英文）与 [`profiles.zh-CN.json`](profiles.zh-CN.json)（简体中文），并作为 **[Paseo Fleet](https://github.com/Scrates1/paseo-fleet)**（[在线体验工作台](https://scrates1.github.io/paseo-fleet/)）的默认上游继承源（`extends`）。仅需在 1 台 Hub 主机安装插件，即可自动随上游同步至所有 Linux、Windows、macOS 设备，且随时可将任意角色或技能按 Copy-on-Write 转为私有覆写。
+
 ---
 
 ## 日常控场口令

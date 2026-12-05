@@ -182,6 +182,9 @@ python3 scripts/install.py --dry-run
 python3 scripts/install.py --lang en --skills repo-hardening,release-engineering --no-paseo-config
 ```
 
+> [!TIP]
+> **Syncing across multiple machines?** This repository ships standard root [`profiles.json`](profiles.json) (EN) and [`profiles.zh-CN.json`](profiles.zh-CN.json) (ZH-CN) manifests and serves as the built-in default upstream template (`extends`) for **[Paseo Fleet](https://github.com/Scrates1/paseo-fleet)** ([Interactive Studio](https://scrates1.github.io/paseo-fleet/)). Install Paseo Fleet on a single Hub host to inherit live upstream updates across every Linux, Windows, and macOS device over E2EE — while customizing or freezing any role/skill as a Copy-on-Write Private Override in your own repo.
+
 ---
 
 ## Day-to-Day Steering Shortcuts
