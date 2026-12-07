@@ -992,13 +992,19 @@ class ReleaseToolTest(unittest.TestCase):
 
             # Path traversal & symlink escape MUST fail closed without touching outside file!
             escape_link = repo / "evil_link.txt"
-            escape_link.symlink_to(outside_secret)
-            for malicious_spec in (
+            can_symlink = True
+            try:
+                escape_link.symlink_to(outside_secret)
+            except OSError:
+                can_symlink = False
+            malicious_specs = [
                 {"path": "../outside-secret.txt", "type": "raw"},
                 {"path": str(outside_secret), "type": "raw"},
-                {"path": "evil_link.txt", "type": "raw"},
                 {"glob": "../*.txt", "type": "raw"},
-            ):
+            ]
+            if can_symlink:
+                malicious_specs.append({"path": "evil_link.txt", "type": "raw"})
+            for malicious_spec in malicious_specs:
                 bad_cfg = repo / "bad.config.json"
                 bad_cfg.write_text(
                     json.dumps({"projectName": "Evil", "versionFiles": [malicious_spec]}),
@@ -1020,25 +1026,33 @@ class ReleaseToolTest(unittest.TestCase):
             (repo / "CHANGELOG.md").write_text("# Changelog\n\n## 1.0.0 - 2026-12-07\n\n- Init.\n", encoding="utf-8")
 
             intra_file_link = repo / "intra_file_link.txt"
-            intra_file_link.symlink_to(repo / "real_dir" / "target.txt")
             intra_dir_link = repo / "linked_dir"
-            intra_dir_link.symlink_to(repo / "real_dir")
             dangling_link = repo / "dangling_link.txt"
-            dangling_link.symlink_to(repo / "does_not_exist.txt")
+            can_symlink = True
+            try:
+                intra_file_link.symlink_to(repo / "real_dir" / "target.txt")
+                intra_dir_link.symlink_to(repo / "real_dir", target_is_directory=True)
+                dangling_link.symlink_to(repo / "does_not_exist.txt")
+            except OSError:
+                can_symlink = False
 
             git_cfg_before = (repo / ".git" / "config").read_text(encoding="utf-8")
 
-            for bad_spec in (
+            bad_specs = [
                 {"path": ".git/config", "type": "raw"},
                 {"path": "sub/.git/hooks/pre-commit", "type": "raw"},
                 {"path": "..\\outside.txt", "type": "raw"},
                 {"path": "real_dir\\target.txt", "type": "raw"},
-                {"path": "intra_file_link.txt", "type": "raw"},
-                {"path": "linked_dir/target.txt", "type": "raw"},
-                {"path": "dangling_link.txt", "type": "raw"},
                 {"glob": ".git/*", "type": "raw"},
                 {"glob": "real_dir\\*.txt", "type": "raw"},
-            ):
+            ]
+            if can_symlink:
+                bad_specs.extend([
+                    {"path": "intra_file_link.txt", "type": "raw"},
+                    {"path": "linked_dir/target.txt", "type": "raw"},
+                    {"path": "dangling_link.txt", "type": "raw"},
+                ])
+            for bad_spec in bad_specs:
                 cfg_path = repo / "bad_containment.json"
                 cfg_path.write_text(
                     json.dumps({"projectName": "Guard", "versionFiles": [bad_spec]}),
@@ -1050,7 +1064,10 @@ class ReleaseToolTest(unittest.TestCase):
                 self.assertFalse(ver["ok"], msg=f"Expected verify failure for {bad_spec}")
 
             # Also reject symlinked or .git changelog path
-            for bad_cl in (".git/COMMIT_EDITMSG", "intra_file_link.txt", "linked_dir/CHANGELOG.md", "sub\\CHANGELOG.md"):
+            bad_changelogs = [".git/COMMIT_EDITMSG", "sub\\CHANGELOG.md"]
+            if can_symlink:
+                bad_changelogs.extend(["intra_file_link.txt", "linked_dir/CHANGELOG.md"])
+            for bad_cl in bad_changelogs:
                 cfg_path = repo / "bad_cl.json"
                 cfg_path.write_text(
                     json.dumps({

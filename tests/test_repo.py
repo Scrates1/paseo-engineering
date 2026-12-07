@@ -211,7 +211,8 @@ class RepoValidationTest(unittest.TestCase):
                 self.assertIn("user_custom", profile_ids)
                 self.assertIn("paseo_auto_dev_worker", profile_ids)
                 self.assertEqual(len(profile_ids), 10)
-                self.assertEqual(cfg.stat().st_mode & 0o777, 0o600)
+                if os.name != "nt":
+                    self.assertEqual(cfg.stat().st_mode & 0o777, 0o600)
 
     def test_installer_overlapping_paseo_home_does_not_self_symlink(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
