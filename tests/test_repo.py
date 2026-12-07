@@ -37,6 +37,7 @@ EXPECTED_SKILL_MD_FILES = {
     "release-engineering": {
         Path("SKILL.md"),
         Path("references/release-workflow.md"),
+        Path("references/update-notifier.md"),
     },
 }
 

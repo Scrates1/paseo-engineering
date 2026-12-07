@@ -152,7 +152,7 @@ sequenceDiagram
 | :--- | :--- | :--- |
 | **`repo-hardening`** | [`skills/repo-hardening/SKILL.md`](skills/repo-hardening/SKILL.md) + `scripts/check_privacy.py` | 自动探测项目技术栈，落盘 `AGENTS.md` / `CONTRIBUTING.md` / `SECURITY.md` / `CODEOWNERS` / Dependabot / `.gitattributes` `export-ignore`，现场通过 `git ls-remote` 将第三方 GitHub Actions 锁定为 40 位 Commit SHA、执行最小权限与跨平台隐私密钥防泄漏扫描。 |
 | **`oss-showcase`** | [`skills/oss-showcase/SKILL.md`](skills/oss-showcase/SKILL.md) + `scripts/verify_showcase.py` | 先从源码与真实 UI 提取事实清单（零胡编），按「3 秒人话测试」生成中英双语 `README`；旗舰档额外构建 1:1 还原真实界面的 `docs/index.html` 在线交互工作台（含沙箱 `localStorage` 容错与 `IBM Plex Sans SC` 中文光学排版）及 Playwright 1080p 演示视频管线，并经确定性校验与小白红队验收。 |
-| **`release-engineering`** | [`skills/release-engineering/SKILL.md`](skills/release-engineering/SKILL.md) + `scripts/release_tool.py` | 强制 PR 优先发版流，支持 `release.config.json`（或自动探测）配置驱动多文件版本号同步、拦截含 `TODO` 占位符的 `CHANGELOG.md`、将 `vX.Y.Z-rc.N` 自动标为 GitHub Pre-release（不误推正式版用户）、提取 Release Notes 并产出 `.sha256` 与 SLSA 构建溯源证明。 |
+| **`release-engineering`** | [`skills/release-engineering/SKILL.md`](skills/release-engineering/SKILL.md) + `scripts/release_tool.py` | 自动识别项目技术栈与 6 类分发形态（`inspect`），支持跨格式多文件版本号同步（`raw`/`json`/`toml`/`yaml`/`xml`/`regex`、`tag-only` 或 SemVer/PEP 440 `manifest` 预发布、Monorepo `tagPrefix`），强制 PR 优先、OIDC 免密钥发布、多渠道 `-rc.N` 预发布硬隔离、SLSA 溯源、安全止损/Yank/向前热修流程，以及面向 CLI/桌面端/插件的零限流克制更新提醒规范（`git ls-remote` 或静态 `version.json`）。 |
 
 ---
 
