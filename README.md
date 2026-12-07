@@ -144,13 +144,14 @@ Only the compact router in `SKILL.md` loads initially; detailed mode runbooks an
 | **Bug & Precision Lens** | [`lens-bug-precision.md`](skills/paseo-engineering/references/lens-bug-precision.md) | Red-Green deterministic reproduction first, upstream invariant fixes (no symptom short-circuits), sibling sweep, bidirectional FN × FP regression guards. |
 | **Refactor & Arch Lens** | [`lens-refactor-arch.md`](skills/paseo-engineering/references/lens-refactor-arch.md) | Reflection/SPI/external contract inventory, single-track convergence (delete obsolete tracks), observable snapshot equivalence. |
 
-### Companion Repository & Release Skills
+### Companion Repository, Showcase & Release Skills
 
-`install.py` also installs two standalone, stack-adaptive companion skills (maintained in a single canonical English track—models automatically respond in the user's language) that you can invoke directly on any new or existing repository:
+`install.py` also installs three standalone, stack-adaptive companion skills (maintained in a single canonical English track—models automatically respond in the user's language) covering repository governance, flagship OSS documentation/websites, and supply-chain releases:
 
 | Skill | Entrypoint & Helper Script | What It Automates |
 | :--- | :--- | :--- |
 | **`repo-hardening`** | [`skills/repo-hardening/SKILL.md`](skills/repo-hardening/SKILL.md) + `scripts/check_privacy.py` | Detects project stacks, sets up `AGENTS.md` / `CONTRIBUTING.md` / `SECURITY.md` / `CODEOWNERS` / Dependabot / `.gitattributes` `export-ignore`, pins GitHub Actions to live 40-char Commit SHAs via `git ls-remote`, enforces least-privilege permissions, and runs cross-platform privacy/secret leak checks. |
+| **`oss-showcase`** | [`skills/oss-showcase/SKILL.md`](skills/oss-showcase/SKILL.md) + `scripts/verify_showcase.py` | Extracts a zero-hallucination code/UI fact inventory, enforces the 3-second plain-language test across bilingual `README` files, and (for flagship repos) builds a 1:1 interactive `docs/index.html` playground (sandbox-safe `localStorage`, `IBM Plex Sans SC` CJK optical typography) + 1080p launch video pipeline verified by headless browser & newcomer Red-Team audits. |
 | **`release-engineering`** | [`skills/release-engineering/SKILL.md`](skills/release-engineering/SKILL.md) + `scripts/release_tool.py` | Enforces PR-first release branches, config-driven multi-file version bumping (`release.config.json` or auto-detected manifests), placeholder-free `CHANGELOG.md` release-note extraction, `vX.Y.Z-rc.N` GitHub Pre-release routing, SHA-256 verification, and SLSA build provenance attestation. |
 
 ---
@@ -190,7 +191,7 @@ python3 scripts/install.py --lang zh-CN
 ```
 
 What `install.py` configures safely (non-destructively):
-- Installs canonical skill files (including executable helper scripts `scripts/flow.py`, `scripts/check_privacy.py`, and `scripts/release_tool.py` on POSIX) to `~/.paseo/skills/{paseo-engineering,repo-hardening,release-engineering}/` (use `--skills` to install a subset);
+- Installs canonical skill files (including executable helper scripts `scripts/flow.py`, `scripts/check_privacy.py`, `scripts/verify_showcase.py`, and `scripts/release_tool.py` on POSIX) to `~/.paseo/skills/{paseo-engineering,repo-hardening,oss-showcase,release-engineering}/` (use `--skills` to install a subset);
 - Links (or copies with `--copy` / on Windows) each selected skill into `~/.gemini/config/skills/`, `~/.codex/skills/`, and `~/.agents/skills/`;
 - Atomically backs up `~/.paseo/config.json` (preserving `0600` permissions), **non-destructively upserts** the `<!-- paseo-engineering:start/end -->` prompt block and `paseo_eng_*` role profiles while keeping any existing shared blocks or custom profiles intact, and runs `paseo reload` live. *(Check `paseo provider models <provider>` to adjust default model IDs in `profiles/` if your host exposes different model tiers.)*
 
@@ -198,7 +199,7 @@ Preview planned actions without writing files (or install a subset of skills):
 
 ```bash
 python3 scripts/install.py --dry-run
-python3 scripts/install.py --lang en --skills repo-hardening,release-engineering --no-paseo-config
+python3 scripts/install.py --lang en --skills repo-hardening,oss-showcase,release-engineering --no-paseo-config
 ```
 
 ---
@@ -214,8 +215,9 @@ New Paseo sessions route tasks automatically—you can also steer explicitly in 
 | Force full Gear 2 rigor on a deceptive bug | *"Do not patch symptoms—run Gear 2 multi-agent discovery and cross-model review."* |
 | Resume after daemon restart or quota failover | *"Run `flow.py status` / read the run ledger (`status.md`) and continue the current task."* |
 | Bootstrap or harden a repository's CI & governance | *"Use `repo-hardening` to standardize governance files, privacy checks, and SHA-pinned CI."* |
+| Craft plain-language bilingual READMEs, interactive `docs/index.html` & demo film | *"Use `oss-showcase` to build bilingual READMEs, a 1:1 interactive website, and a 1080p launch video."* |
 | Set up release automation or cut an RC / stable release | *"Use `release-engineering` to prepare `release/vX.Y.Z`, verify `CHANGELOG.md`, and set up SLSA releases."* |
-| Standalone CLI (`agy` / `codex`) outside Paseo UI | Mention `paseo-engineering`, `repo-hardening`, or `release-engineering` (or `$<skill>` in Codex). |
+| Standalone CLI (`agy` / `codex`) outside Paseo UI | Mention `paseo-engineering`, `repo-hardening`, `oss-showcase`, or `release-engineering` (or `$<skill>` in Codex). |
 
 ---
 

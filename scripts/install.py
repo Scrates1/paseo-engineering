@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 SKILL_NAME = "paseo-engineering"
-SKILL_NAMES = ("paseo-engineering", "repo-hardening", "release-engineering")
+SKILL_NAMES = ("paseo-engineering", "repo-hardening", "oss-showcase", "release-engineering")
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BLOCK_START = "<!-- paseo-engineering:start -->"
 BLOCK_END = "<!-- paseo-engineering:end -->"

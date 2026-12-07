@@ -27,6 +27,10 @@ release_tool = load_module(
     REPO_ROOT / "skills" / "release-engineering" / "scripts" / "release_tool.py",
     "release_tool",
 )
+verify_showcase = load_module(
+    REPO_ROOT / "skills" / "oss-showcase" / "scripts" / "verify_showcase.py",
+    "verify_showcase",
+)
 
 
 def init_git_repo(repo_dir: Path) -> None:
@@ -206,6 +210,92 @@ class ReleaseToolTest(unittest.TestCase):
             # Stable tag check passes and mismatched tag fails
             self.assertEqual(release_tool.main(["verify", "--repo", str(repo), "--tag", "v1.1.0"]), 0)
             self.assertEqual(release_tool.main(["verify", "--repo", str(repo), "--tag", "v2.0.0"]), 1)
+
+
+class ShowcaseVerifierTest(unittest.TestCase):
+    def test_clean_flagship_showcase_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "docs" / "assets").mkdir(parents=True)
+            (repo / "docs" / "assets" / "hero.png").write_bytes(b"\x89PNG\r\n" + (b"\0" * (260 * 1024)))
+            (repo / ".gitattributes").write_text("docs/assets export-ignore\n", encoding="utf-8")
+            (repo / "README.md").write_text(
+                "# Demo\n\n**English** · [简体中文](README_zh.md)\n\n"
+                "```mermaid\nflowchart LR\n  A[\"Main Host (1 PC)\"] --> B[\"Peer PC\"]\n```\n\n"
+                "<details><summary>Schema</summary>\n\n```json\n{}\n```\n</details>\n",
+                encoding="utf-8",
+            )
+            (repo / "README_zh.md").write_text(
+                "# 演示\n\n[English](README.md) · **简体中文**\n",
+                encoding="utf-8",
+            )
+            (repo / "docs" / "index.html").write_text(
+                "<!DOCTYPE html><html><head><style>"
+                "body { font-synthesis: none; } "
+                'html[lang="zh-CN"] .hero h1 { font-weight: 700; letter-spacing: 0.015em; }'
+                "</style></head><body>"
+                '<img src="assets/hero.png" />'
+                '<h1 data-i18n="hero_title">Hello</h1>'
+                "<script>"
+                'const I18N = { en: { hero_title: "Hello" }, zh: { hero_title: "你好" } }; '
+                'function safeGet(k) { try { return window.localStorage.getItem(k); } catch { return null; } }'
+                "</script></body></html>\n",
+                encoding="utf-8",
+            )
+            res = verify_showcase.verify_repository_showcase(repo, require_docs_site=True)
+            self.assertTrue(res["ok"], f"Unexpected errors: {res['errors']}")
+
+    def test_catches_sandbox_storage_i18n_typography_mermaid_and_packaging_regressions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "docs" / "assets").mkdir(parents=True)
+            (repo / "docs" / "assets" / "demo.webm").write_bytes(b"\0" * (300 * 1024))
+            (repo / ".gitattributes").write_text("* text=auto\n", encoding="utf-8")
+            (repo / "README.md").write_text(
+                "# Demo\n\nSee [missing](nope.md) and path " + "/" + "home/alice/secret/\n\n"
+                "```mermaid\nflowchart TD\n  A[Unquoted (Label)] --> B[Done]\n```\n\n<details>\n",
+                encoding="utf-8",
+            )
+            (repo / "README_zh.md").write_text("# 演示（未互链）\n", encoding="utf-8")
+            (repo / "docs" / "index.html").write_text(
+                "<!DOCTYPE html><html><head><style>"
+                'html[lang="zh-CN"] .hero h1 { letter-spacing: -0.03em; }'
+                "</style></head><body>"
+                '<img src="assets/missing.png" />'
+                '<h1 data-i18n="hero_title">Hi</h1><p data-i18n="ghost_key">x</p>'
+                "<script>"
+                'let lang = localStorage.getItem("lang"); '
+                'const I18N = { en: { hero_title: "Hi", only_en: "1" }, zh: { hero_title: "你好" } };'
+                "</script></body></html>\n",
+                encoding="utf-8",
+            )
+            res = verify_showcase.verify_repository_showcase(repo, require_docs_site=True)
+            self.assertFalse(res["ok"])
+            rules = {item["rule"] for item in res["errors"]}
+            self.assertIn("privacy_home_path", rules)
+            self.assertIn("broken_relative_link", rules)
+            self.assertIn("unquoted_mermaid_label", rules)
+            self.assertIn("unbalanced_details_tag", rules)
+            self.assertIn("missing_lang_switch_link", rules)
+            self.assertIn("broken_asset_path", rules)
+            self.assertIn("unguarded_local_storage", rules)
+            self.assertIn("i18n_key_mismatch", rules)
+            self.assertIn("missing_data_i18n_key", rules)
+            self.assertIn("missing_font_synthesis_none", rules)
+            self.assertIn("negative_zh_heading_letter_spacing", rules)
+            self.assertIn("missing_assets_export_ignore", rules)
+
+    def test_cli_runs_cleanly_on_this_repository(self) -> None:
+        script = REPO_ROOT / "skills" / "oss-showcase" / "scripts" / "verify_showcase.py"
+        res = subprocess.run(
+            [sys.executable, str(script), "--repo", str(REPO_ROOT), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, f"stderr={res.stderr}\nstdout={res.stdout}")
+        payload = json.loads(res.stdout)
+        self.assertTrue(payload["ok"])
 
 
 if __name__ == "__main__":

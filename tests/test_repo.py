@@ -29,6 +29,11 @@ EXPECTED_SKILL_MD_FILES = {
         Path("SKILL.md"),
         Path("references/stack-checks.md"),
     },
+    "oss-showcase": {
+        Path("SKILL.md"),
+        Path("references/web-and-typography.md"),
+        Path("references/media-pipeline.md"),
+    },
     "release-engineering": {
         Path("SKILL.md"),
         Path("references/release-workflow.md"),
@@ -38,6 +43,7 @@ EXPECTED_SKILL_MD_FILES = {
 EXPECTED_SKILL_SCRIPTS = {
     "paseo-engineering": {"flow.py"},
     "repo-hardening": {"check_privacy.py"},
+    "oss-showcase": {"verify_showcase.py"},
     "release-engineering": {"release_tool.py"},
 }
 
