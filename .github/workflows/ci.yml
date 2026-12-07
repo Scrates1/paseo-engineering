@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify-linux:
+    name: Verify Skills, Hygiene & Gatekeeper (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Privacy & secret leak scan
+        run: python3 -B skills/repo-hardening/scripts/check_privacy.py --repo .
+
+      - name: Bilingual README & showcase verification
+        run: python3 -B skills/oss-showcase/scripts/verify_showcase.py --repo .
+
+      - name: Inspect repository release metadata shape
+        run: python3 -B skills/release-engineering/scripts/release_tool.py inspect --repo .
+
+      - name: Run unit, E2E & AST hygiene test suite
+        run: python3 -B -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Verify clean git archive export-ignore purity
+        run: |
+          archive="${RUNNER_TEMP}/paseo-engineering-check.zip"
+          git archive --format=zip --prefix="paseo-engineering/" --output="${archive}" HEAD
+          python3 -B - "${archive}" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              names = set(zf.namelist())
+          required = [
+              "paseo-engineering/LICENSE",
+              "paseo-engineering/README.md",
+              "paseo-engineering/README.zh-CN.md",
+              "paseo-engineering/profiles.json",
+              "paseo-engineering/profiles.zh-CN.json",
+              "paseo-engineering/scripts/install.py",
+              "paseo-engineering/skills/paseo-engineering/SKILL.md",
+              "paseo-engineering/skills/paseo-engineering/scripts/flow.py",
+              "paseo-engineering/skills/repo-hardening/SKILL.md",
+              "paseo-engineering/skills/oss-showcase/SKILL.md",
+              "paseo-engineering/skills/release-engineering/SKILL.md",
+              "paseo-engineering/skills/release-engineering/scripts/release_tool.py",
+          ]
+          for item in required:
+              assert item in names, f"Missing required archive entry: {item}"
+          forbidden_prefixes = [
+              "paseo-engineering/.github/",
+              "paseo-engineering/tests/",
+          ]
+          for name in names:
+              for bad in forbidden_prefixes:
+                  assert not name.startswith(bad), f"Forbidden dev entry leaked into archive: {name}"
+          print(f"Archive verified cleanly ({len(names)} files).")
+          PY
+
+      - name: Check whitespace and conflict markers
+        run: git diff --check
+
+  verify-windows:
+    name: Verify Cross-Platform Installer & Release Engine (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Privacy & secret leak scan (Windows)
+        run: python -B skills/repo-hardening/scripts/check_privacy.py --repo .
+
+      - name: Bilingual README & showcase verification (Windows)
+        run: python -B skills/oss-showcase/scripts/verify_showcase.py --repo .
+
+      - name: Run unit, E2E & AST hygiene test suite (Windows)
+        run: python -B -m unittest discover -s tests -p "test_*.py" -v

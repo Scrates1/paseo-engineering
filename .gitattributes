@@ -1,1 +1,13 @@
 * text=auto eol=lf
+*.ps1 text eol=crlf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+# Exclude development, governance, and test-only files from distribution archives (`git archive`)
+.editorconfig export-ignore
+.gitattributes export-ignore
+.github export-ignore
+.gitignore export-ignore
+AGENTS.md export-ignore
+CONTRIBUTING.md export-ignore
+tests export-ignore

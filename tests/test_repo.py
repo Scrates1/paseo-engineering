@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -313,6 +314,96 @@ class RepoValidationTest(unittest.TestCase):
             profile_ids_by_manifest["profiles.json"],
             profile_ids_by_manifest["profiles.zh-CN.json"],
         )
+
+    def test_github_workflows_sha_pinned_and_governance_baseline(self) -> None:
+        for required_rel in (
+            "AGENTS.md",
+            "CONTRIBUTING.md",
+            "SECURITY.md",
+            ".editorconfig",
+            ".gitattributes",
+            ".github/CODEOWNERS",
+            ".github/dependabot.yml",
+            ".github/workflows/ci.yml",
+        ):
+            self.assertTrue((REPO_ROOT / required_rel).is_file(), f"Missing governance/CI file: {required_rel}")
+
+        gitattributes = (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
+        for ignored_entry in (".github export-ignore", "tests export-ignore", "AGENTS.md export-ignore"):
+            self.assertIn(ignored_entry, gitattributes)
+
+        uses_re = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)", re.MULTILINE)
+        sha_re = re.compile(r"^[^@]+@[0-9a-f]{40}$")
+        for wf in sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")):
+            raw = wf.read_text(encoding="utf-8")
+            rel = wf.relative_to(REPO_ROOT)
+            self.assertRegex(raw, r"(?m)^permissions:\s*\n\s+contents:\s*read\b", f"Missing least-privilege permissions in {rel}")
+            self.assertIn("timeout-minutes:", raw, f"Missing timeout-minutes in {rel}")
+            matches = list(uses_re.finditer(raw))
+            self.assertGreater(len(matches), 0, f"Expected at least one uses: step in {rel}")
+            checkout_count = 0
+            for m in matches:
+                ref = m.group(1).strip().strip("'\"")
+                if ref.startswith(("./", "docker://")):
+                    continue
+                self.assertRegex(ref, sha_re, f"Unpinned GitHub Action '{ref}' in {rel}")
+                if ref.startswith("actions/checkout@"):
+                    checkout_count += 1
+            if checkout_count:
+                self.assertEqual(
+                    len(re.findall(r"(?m)^\s*persist-credentials:\s*false\b", raw)),
+                    checkout_count,
+                    f"Every actions/checkout in {rel} must set persist-credentials: false",
+                )
+
+    def test_python38_ast_compatibility_and_zero_dead_code(self) -> None:
+        forbidden_39_attrs = {"removeprefix", "removesuffix", "is_relative_to"}
+        forbidden_39_modules = {"tomllib", "zoneinfo", "graphlib"}
+        py_files = [
+            p for p in sorted(REPO_ROOT.rglob("*.py"))
+            if ".git" not in p.parts and "__pycache__" not in p.parts
+        ]
+        self.assertGreaterEqual(len(py_files), 8)
+        for py in py_files:
+            rel = py.relative_to(REPO_ROOT)
+            src = py.read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=str(rel), feature_version=(3, 8))
+
+            defined_priv: dict[str, int] = {}
+            imported: dict[str, int] = {}
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("_"):
+                    defined_priv[node.name] = node.lineno
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        mod_root = alias.name.split(".")[0]
+                        self.assertNotIn(mod_root, forbidden_39_modules, f"Python 3.9+ module '{mod_root}' in {rel}")
+                        imported[alias.asname or mod_root] = node.lineno
+                elif isinstance(node, ast.ImportFrom) and node.module != "__future__":
+                    if node.module:
+                        mod_root = node.module.split(".")[0]
+                        self.assertNotIn(mod_root, forbidden_39_modules, f"Python 3.9+ module '{mod_root}' in {rel}")
+                    for alias in node.names:
+                        imported[alias.asname or alias.name] = node.lineno
+
+            used_names: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                    used_names.add(node.id)
+                elif isinstance(node, ast.Attribute):
+                    self.assertNotIn(
+                        node.attr,
+                        forbidden_39_attrs,
+                        f"Python 3.9+ method '.{node.attr}' used in {rel}:{getattr(node, 'lineno', '?')}",
+                    )
+                elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("isinstance", "issubclass"):
+                    if len(node.args) >= 2 and isinstance(node.args[1], ast.BinOp) and isinstance(node.args[1].op, ast.BitOr):
+                        self.fail(f"Python 3.10+ X | Y union in isinstance/issubclass at {rel}:{node.lineno}")
+
+            for name, line in imported.items():
+                self.assertIn(name, used_names, f"Unused import '{name}' in {rel}:{line}")
+            for name, line in defined_priv.items():
+                self.assertIn(name, used_names, f"Unused private helper '{name}' in {rel}:{line}")
 
 
 if __name__ == "__main__":
