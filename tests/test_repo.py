@@ -44,7 +44,7 @@ EXPECTED_SKILL_MD_FILES = {
 
 EXPECTED_SKILL_SCRIPTS = {
     "paseo-engineering": {"flow.py"},
-    "repo-hardening": {"check_privacy.py"},
+    "repo-hardening": {"check_privacy.py", "sync_branch_rules.py"},
     "oss-showcase": {"verify_showcase.py"},
     "release-engineering": {"release_tool.py"},
 }

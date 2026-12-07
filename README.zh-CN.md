@@ -150,7 +150,7 @@ sequenceDiagram
 
 | Skill | 入口与配套脚本 | 自动化能力 |
 | :--- | :--- | :--- |
-| **`repo-hardening`** | [`skills/repo-hardening/SKILL.md`](skills/repo-hardening/SKILL.md) + `scripts/check_privacy.py` | 自动探测项目技术栈，落盘 `AGENTS.md` / `CONTRIBUTING.md` / `SECURITY.md` / `CODEOWNERS` / Dependabot / `.gitattributes` `export-ignore`，现场通过 `git ls-remote` 将第三方 GitHub Actions 锁定为 40 位 Commit SHA、执行最小权限与跨平台隐私密钥防泄漏扫描。 |
+| **`repo-hardening`** | [`skills/repo-hardening/SKILL.md`](skills/repo-hardening/SKILL.md) + `scripts/{check_privacy,sync_branch_rules}.py` | 自动探测项目技术栈与托管平台，落盘 `AGENTS.md` / `CONTRIBUTING.md` / `SECURITY.md` / `CODEOWNERS` / Dependabot / `.gitattributes` `export-ignore`，锁定 GitHub Actions 40 位 Commit SHA 与 `persist-credentials: false`，补齐 `tsc --noEmit` / AST / 零死代码与隐私防泄漏门禁，并在核验云端双平台 CI 实跑全绿后幂等配置防死锁双层分支保护 Rulesets（支持 `solo` 个人直推与 `team` 团队强审两档）。 |
 | **`oss-showcase`** | [`skills/oss-showcase/SKILL.md`](skills/oss-showcase/SKILL.md) + `scripts/verify_showcase.py` | 先从源码与真实 UI 提取事实清单（零胡编），按「3 秒人话测试」生成中英双语 `README`；旗舰档额外构建 1:1 还原真实界面的 `docs/index.html` 在线交互工作台（含沙箱 `localStorage` 容错与 `IBM Plex Sans SC` 中文光学排版）及 Playwright 1080p 演示视频管线，并经确定性校验与小白红队验收。 |
 | **`release-engineering`** | [`skills/release-engineering/SKILL.md`](skills/release-engineering/SKILL.md) + `scripts/release_tool.py` | 自动识别项目技术栈、角色与 6 类分发形态（`inspect`），全内存原子暂存并同步多格式版本文件与锁文件（`raw`/`json`/`toml`/`yaml`/`xml`/`properties`/`regex`/`glob`、Flutter `+build`、`Cargo.lock`/`uv.lock`/`package-lock.json`、Go `/v2+` 路径校验、`tag-only` 或 SemVer/PEP 440 `manifest` 下的 `-alpha.N`/`-beta.N`/`-rc.N` 预发布、Monorepo `tagPrefix`），强制 PR 优先、OIDC 免密钥发布、多渠道预发布硬隔离、SLSA 溯源、安全止损/Yank/向前热修流程，以及零限流克制更新提醒规范（`git ls-remote` 或静态 `version.json`，对库/SDK 与 MCP/LSP stdio 服务自动硬阻断）。 |
 
@@ -191,7 +191,7 @@ python3 scripts/install.py --lang en
 ```
 
 安装脚本执行的无损合并操作：
-- 将技能（含 POSIX 下保持可执行的辅助脚本 `scripts/flow.py`、`scripts/check_privacy.py`、`scripts/verify_showcase.py` 与 `scripts/release_tool.py`）安装至 `~/.paseo/skills/{paseo-engineering,repo-hardening,oss-showcase,release-engineering}/`（可通过 `--skills` 仅安装子集）；
+- 将技能（含 POSIX 下保持可执行的辅助脚本 `scripts/flow.py`、`scripts/check_privacy.py`、`scripts/sync_branch_rules.py`、`scripts/verify_showcase.py` 与 `scripts/release_tool.py`）安装至 `~/.paseo/skills/{paseo-engineering,repo-hardening,oss-showcase,release-engineering}/`（可通过 `--skills` 仅安装子集）；
 - 自动软链（Windows 或 `--copy` 时复制）至 `~/.gemini/config/skills/`、`~/.codex/skills/`、`~/.agents/skills/`；
 - 原子备份 `~/.paseo/config.json`（保留原权限如 `0600`），**按 `<!-- paseo-engineering:start/end -->` 标记块与 `paseo_eng_*` 角色 ID 增量合并更新**（完整保留已有的其他共享提示块与用户自定义 Profile），并调用 `paseo reload` 无中断热重载。*(若目标主机可用模型列表不同，可通过 `paseo provider models <provider>` 核对并按需调整 `profiles/` 中的模型 ID。)*
 

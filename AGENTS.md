@@ -16,6 +16,7 @@
 ## 4. Mandatory Local Verification Before Push
 ```bash
 python3 -B skills/repo-hardening/scripts/check_privacy.py --repo . --include-untracked
+python3 -B skills/repo-hardening/scripts/sync_branch_rules.py audit --repo .
 python3 -B skills/oss-showcase/scripts/verify_showcase.py --repo .
 python3 -B -m unittest discover -s tests -p "test_*.py" -v
 git diff --check

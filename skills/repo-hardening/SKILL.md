@@ -1,79 +1,102 @@
 ---
 name: repo-hardening
 description: >-
-  Enterprise-grade repository standardization and CI security hardening workflow.
-  Use when bootstrapping a new repository, preparing a project for open-source
-  or team delivery, or auditing repository hygiene: auto-detects language stacks
-  and distribution shape, establishes governance files (AGENTS.md, CONTRIBUTING.md,
+  Enterprise-grade repository standardization, CI supply-chain hardening, and
+  automated two-layer branch protection workflow. Use when bootstrapping a new
+  repository, preparing a project for open-source or team delivery, auditing
+  repository hygiene, or locking branch protection rulesets: auto-detects stacks
+  and distribution shapes, establishes governance files (AGENTS.md, CONTRIBUTING.md,
   SECURITY.md, CODEOWNERS, Dependabot, .gitattributes export-ignore), enforces
-  40-char SHA-pinned GitHub Actions with least-privilege permissions, installs
-  cross-platform privacy/secret leak checks, and aligns branch-protection gates.
+  40-char SHA-pinned CI workflows with persist-credentials:false and strict
+  static/dead-code gates, runs privacy/secret leak scans, verifies live cloud
+  CI check-runs, and idempotently applies anti-deadlock two-layer branch rulesets.
 ---
 
-# Repository Standardization & Enterprise Hardening Workflow
+# Repository Standardization, CI Hardening & Automated Branch Protection
 
-Apply this skill whenever initializing a new repository or raising an existing repository to production-ready engineering and supply-chain standards. Adapt every artifact to the repository's actual stack and distribution model—never copy irrelevant language tooling or business-specific rules blindly. Always communicate and write user-facing reports in the user's language.
+Apply this skill whenever initializing a new repository, upgrading CI/typecheck/dead-code gates, or locking branch protection on an existing project. Adapt every artifact to the repository's actual stack, Git host, and team topology—never paste irrelevant tooling blindly. Always communicate and write user-facing reports in the user's language.
 
-## 1. Stage 0 · Stack & Distribution Discovery (Read-Only First)
+## Bundled Zero-Dependency Engines (`<skill-dir>/scripts/`)
 
-Before creating or editing files, inspect the repository layout and classify:
+| Script | Responsibility |
+| :--- | :--- |
+| `check_privacy.py` | Scans tracked (and optional `--include-untracked`) files for sensitive filenames (`.env`, private keys, `authorized_keys`, `credentials.json`), secret tokens, RFC 1918 private IPs, and developer home paths. |
+| `sync_branch_rules.py` | **`audit`**: Enforces 40-char Action commit SHAs, `permissions: contents: read`, `persist-credentials: false`, `timeout-minutes`, non-cancelling release concurrency, and governance baseline.<br>**`inspect`**: Detects Git host (GitHub / GitLab / Gitea) and discovers PR-eligible required status checks while excluding `push`-only deploy/release workflows and `paths:`-filtered partial workflows so PRs never deadlock.<br>**`apply`**: Verifies live green check-runs on GitHub first (expanding matrix job names and binding official `github-actions` `app_id=15368`), then idempotently creates/updates two layered Rulesets (`--mode solo\|team`, `--dry-run`) with graceful manual fallback on GitLab/Gitea or non-admin tokens. |
 
-1. **Language & Runtime Stacks**: Node/TypeScript (`package.json`), Python (`pyproject.toml`, `requirements*.txt`), Go (`go.mod`), Rust (`Cargo.toml`), PowerShell (`*.ps1`), POSIX/Bash (`*.sh`), Docker (`Dockerfile`), etc.
-2. **Distribution Shape**:
-   - Package registry (`npm`, `PyPI`, `crates.io`)
-   - Release archive / binary / desktop app (`git archive`, ZIP, installer)
-   - Service / web deployment
-3. **Existing Governance & Branch Protection**:
-   - Inspect existing `.github/workflows/*.yml` job **names**—if branch protection already pins specific check names, **preserve exact job names** when adding security steps inside them so required checks never break.
+---
+
+## 1. Stage 0 · Stack, Host & Governance Discovery (Read-Only First)
+
+Inspect the repository before editing files:
+```bash
+python3 <skill-dir>/scripts/sync_branch_rules.py inspect --repo . --json
+python3 <skill-dir>/scripts/check_privacy.py --repo . --include-untracked
+```
+1. **Language & Runtime Stacks**: Node/TypeScript (`package.json`, `tsconfig.json`), Python (`pyproject.toml`, `tests/`), Go (`go.mod`), Rust (`Cargo.toml`), JVM, .NET, PowerShell (`*.ps1`), Shell (`*.sh`), Docker (`Dockerfile`).
+2. **Distribution Shape**: Package registry (`npm`, `PyPI`, `crates.io`), source/plugin/skill archive (`git archive`, binary installer), or container/web service.
+3. **Existing Required Checks & Git Host**: Identify the remote host (`github`, `gitlab`, `gitea`, etc.) and preserve existing required CI job **names** if branch protection already references them.
+
+---
 
 ## 2. Stage 1 · Governance & Packaging Hygiene Baseline
 
-Establish or audit these repository-root files (tailoring each to the actual project):
+Establish or audit these repository-root files (tailored concisely to the project):
 
 | File | Purpose & Non-Negotiable Content |
 | :--- | :--- |
-| `AGENTS.md` | Single source of truth for AI agents & engineers: architecture invariants, forbidden direct mutations, local verification commands, privacy rules (RFC 5737 doc IPs only), and PR-first release discipline. |
-| `CONTRIBUTING.md` | Exact local test/lint/build commands per OS, required CI jobs, and link to the release SOP. |
-| `SECURITY.md` | Supported reporting channel, explicit trust boundaries / non-goals, and what secrets/configs must never be committed or attached to issues. |
+| `AGENTS.md` | Single source of truth for AI agents & engineers: architecture invariants, forbidden direct mutations, exact local verification commands, privacy rules (RFC 5737 doc IPs only), and PR-first release discipline. |
+| `CONTRIBUTING.md` | Exact local test/typecheck/lint/build commands per OS, required CI check names, and release process pointer. |
+| `SECURITY.md` | Private vulnerability reporting channel (e.g. GitHub Private Vulnerability Reporting), trust boundaries, and secrets/opt-out environment variables. |
 | `.github/CODEOWNERS` | Explicit default review owner(s) (`* @<owner>` or path-scoped owners). |
-| `.github/dependabot.yml` | Weekly grouped updates for every detected package ecosystem **plus `github-actions`** (so SHA-pinned Actions stay automatically updated). |
-| `.gitattributes` | Explicit line endings (`eol=lf` for shell/JSON/YAML/Markdown; `eol=crlf` for Windows `.ps1`/`.vbs`/`.cmd`) and `export-ignore` on dev-only paths (`.github`, `tests`, `scripts`, linter configs, test fixtures) when shipping `git archive` packages. |
-| `.editorconfig` | Consistent charset (`utf-8`), indentation, and final newline rules. |
+| `.github/dependabot.yml` | Weekly grouped updates for every detected package ecosystem **plus `github-actions`** (keeps SHA-pinned Actions updated automatically). |
+| `.gitattributes` | Explicit line endings (`* text=auto eol=lf`; `*.{ps1,cmd,bat} text eol=crlf`) and `export-ignore` on dev-only paths (`.editorconfig`, `.gitattributes`, `.github`, `.gitignore`, `AGENTS.md`, `CONTRIBUTING.md`, `tests`, `scripts`, heavy docs media) when shipping `git archive` packages. |
+| `.editorconfig` | Consistent `utf-8`, LF/CRLF, indentation, and final newline rules. |
 
-## 3. Stage 2 · CI Security, Privacy & Stack-Specific Gates
+---
 
-Consult [references/stack-checks.md](references/stack-checks.md) for each detected stack, and enforce these **universal CI security rules**:
+## 3. Stage 2 · CI Supply-Chain Security, Static Typecheck & Self-Enforcing Hygiene Gates
 
-1. **Dynamic 40-Char Commit SHA Pinning (Zero Floating Tags)**:
-   - Never ship floating tags like `uses: actions/checkout@v4` or `@main` in workflows.
-   - Always resolve the **current live commit SHA** right before writing workflows via `git ls-remote` (dereferencing annotated tags with `^{}` when present) and keep the human-readable tag as a trailing comment for Dependabot:
-     ```bash
-     git ls-remote --tags https://github.com/actions/checkout refs/tags/v7 refs/tags/v7^{}
-     # Example result:
-     # uses: actions/checkout@<40-hex-commit-sha> # v7.x.y
-     ```
-2. **Least-Privilege Permissions**:
-   - Declare top-level `permissions: contents: read` in every workflow.
-   - Elevate permissions (`contents: write`, `id-token: write`, `attestations: write`) **only** on the narrowest job that strictly needs them (e.g., `publish`).
-3. **Concurrency & Timeouts**:
-   - Set `timeout-minutes` on every job (typically 10–15 min) and PR `concurrency: cancel-in-progress: true` on CI workflows.
-4. **Repository Privacy & Secret Leak Gate**:
-   - Run the zero-dependency scanner `<skill-dir>/scripts/check_privacy.py` (or install a project copy under `tests/` and wire it into CI) to block tracked sensitive filenames (`.env`, private keys, `authorized_keys`, `credentials.json`), embedded credentials/tokens, private RFC 1918 IPv4 addresses, and developer absolute home paths.
-   - Use RFC 5737 documentation IPs (`203.0.113.10`, `198.51.100.8`, `192.0.2.17`) and `*.example.com` in all tests, fixtures, and docs.
-5. **Stack-Specific Lint, Audit & Tests**:
-   - Wire each detected stack's linter, unit/integration suite, and production dependency audit (see [references/stack-checks.md](references/stack-checks.md)).
-   - Run every newly added scanner/linter **locally first** and confirm **0 findings** before committing workflows.
+Consult [references/stack-checks.md](references/stack-checks.md) for stack-specific checks and enforce these **universal CI & code-hygiene rules**:
 
-## 4. Stage 3 · Branch Protection & Verification Checklist
+1. **Dynamic 40-Char Commit SHA Pinning & Hardened Checkout**:
+   - Resolve live 40-char commit SHAs via `git ls-remote --tags` (dereferencing annotated `^{}` tags) with trailing `# vX.Y.Z` comments; **never** use floating `@v4` or `@main`.
+   - Pass `with: { persist-credentials: false }` on **every** `actions/checkout` step so `GITHUB_TOKEN` is never persisted in `.git/config` during test/build execution.
+2. **Least-Privilege Permissions & Safe Concurrency**:
+   - Declare top-level `permissions: contents: read` in every workflow; elevate write/OIDC permissions only on isolated publish jobs.
+   - Set `timeout-minutes` on every job. Use `cancel-in-progress: ${{ github.event_name == 'pull_request' }}` on CI workflows, and **never** set `cancel-in-progress: true` on tag/release publish workflows.
+3. **Cross-OS Runner Truth & Static + Dead-Code Self-Tests**:
+   - Whenever a project supports Windows/macOS/Linux (installers, CLIs, path containment, sync adapters), run CI on **both** `ubuntu-latest` and `windows-latest` (guarding POSIX-only `0600`/`0755` `st_mode` assertions with `os.name != "nt"`, resolving Windows 8.3 `RUNNER~1` temp paths via `.resolve()`, and passing `encoding="utf-8"` on subprocess pipes).
+   - Pair runtime tests with strict static typechecking (`tsc --noEmit` even when Node runs `--experimental-strip-types --test`) and embed a lightweight unit test asserting workflow SHA-pinning + 0 unused imports / 0 dead exports so regressions fail locally in `<1s`.
+4. **Local Verification Before Push**:
+   ```bash
+   python3 <skill-dir>/scripts/check_privacy.py --repo . --include-untracked
+   python3 <skill-dir>/scripts/sync_branch_rules.py audit --repo .
+   ```
+   Run the full stack test/typecheck suite and `git archive` purity check locally with **0 findings** before pushing.
 
-Before declaring hardening complete, verify every item:
+---
 
-- [ ] Changes are on a feature/chore branch (`chore/repo-hardening`), **never** pushed directly to a protected `main` branch bypassing status checks.
-- [ ] All workflow YAML files parse cleanly (`python3 -c "import yaml; ..."`).
-- [ ] Every third-party `uses:` in `.github/workflows/*.yml` is pinned to a real 40-char commit SHA resolved via `git ls-remote` and paired with a `# vX.Y.Z` comment.
-- [ ] `python3 <skill-dir>/scripts/check_privacy.py --repo .` passes with exit code `0`.
-- [ ] All detected stack linters, audits, and unit tests pass locally.
-- [ ] If the repo distributes archives, `git archive` verifies dev-only files (`.github`, `tests`, `scripts`, analyzer configs) are excluded.
-- [ ] Provide the user with recommended GitHub Branch Protection / Rulesets settings matching the exact CI job names (require PR, require all CI status checks up-to-date, block force-push and branch deletion).
+## 4. Stage 3 · Cloud CI Green Verification & Two-Layer Branch Protection Closure
 
-> **Next step for versioned projects**: Once repository hardening is in place, invoke the companion `release-engineering` skill to set up config-driven version bumping, `CHANGELOG.md` release-note extraction, `-rc.N` pre-releases, and SLSA build provenance.
+Never leave branch protection as manual user homework when API credentials are available—and **never lock a required status check before verifying it actually passes on cloud runners**:
+
+1. **Verify Live Cloud Check-Runs Are Green First**:
+   - Push the CI commit/PR and confirm every cross-OS job finishes with `conclusion == "success"` on the remote host. If a platform runner reveals an OS-specific failure, fix and re-verify before locking rulesets.
+2. **Select Maintainer Topology (`--mode solo` vs `--mode team`)**:
+   - Ask concisely only if ambiguous; default to `--mode solo` for single-owner repositories and `--mode team` for multi-maintainer org repositories.
+   - **Why Two Layered Rulesets Are Mandatory** (never lump everything into one admin-bypassed ruleset!):
+     - **Layer 1 · `Main safety lock (no force-push or deletion)`** (`bypass_actors: []` — **zero bypass even for Repository Admin**): Enforces `deletion` + `non_fast_forward` on `~DEFAULT_BRANCH`. Even an accidental `git push -f origin main` from an admin terminal or AI agent is hard-blocked by GitHub.
+     - **Layer 2 · `Main PR & CI status checks`**: Enforces `pull_request` (thread resolution + stale-review dismissal) and `required_status_checks` bound to official `github-actions` `app_id=15368` (preventing status spoofing) across **PR-triggered, non-path-filtered** jobs only (excluding `push`-only GitHub Pages `build`/`deploy` or tag-release jobs so PRs never deadlock!).
+       - `--mode solo`: Adds `Repository admin` (`Always allow`) to Layer 2's bypass list **only**, so external PRs and formal `release/vX.Y.Z` PRs enforce full CI gates while the solo owner's daily fast-forward `git push origin main` stays frictionless.
+       - `--mode team`: Leaves Layer 2's bypass list empty and requires PR review approvals + `CODEOWNERS` review (`strict_required_status_checks_policy: true`).
+3. **Apply Idempotently & Verify Effective Rules**:
+   ```bash
+   # Preview first without mutating remote settings
+   python3 <skill-dir>/scripts/sync_branch_rules.py apply --repo . --mode solo --dry-run
+
+   # Apply idempotently (creates or updates existing rulesets in place & verifies /rules/branches/<default>)
+   python3 <skill-dir>/scripts/sync_branch_rules.py apply --repo . --mode solo
+   ```
+   *(On GitLab, Gitea/Forgejo, GitHub Free private repos returning HTTP 403, or environments without admin credentials, `sync_branch_rules.py apply` automatically outputs the exact host-specific step-by-step configuration checklist.)*
+
+> **Next step for versioned releases**: Invoke the companion `release-engineering` skill to set up config-driven polyglot version & lockfile syncing, `CHANGELOG.md` release-note extraction, pre-release channel isolation, OIDC publishing, and SLSA build provenance.

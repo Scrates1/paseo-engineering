@@ -10,13 +10,16 @@ All scripts and tests run on **Python 3.8+** using only the Python standard libr
 # 1. Privacy & secret leak check
 python3 -B skills/repo-hardening/scripts/check_privacy.py --repo . --include-untracked
 
-# 2. Bilingual README & link/Mermaid verification
+# 2. CI workflow supply-chain & governance audit
+python3 -B skills/repo-hardening/scripts/sync_branch_rules.py audit --repo .
+
+# 3. Bilingual README & link/Mermaid verification
 python3 -B skills/oss-showcase/scripts/verify_showcase.py --repo .
 
-# 3. Full unit, E2E & AST hygiene test suite
+# 4. Full unit, E2E & AST hygiene test suite
 python3 -B -m unittest discover -s tests -p "test_*.py" -v
 
-# 4. Whitespace & conflict-marker check
+# 5. Whitespace & conflict-marker check
 git diff --check
 ```
 
