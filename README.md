@@ -155,9 +155,28 @@ Only the compact router in `SKILL.md` loads initially; detailed mode runbooks an
 
 ---
 
-## Quick Start
+## Quick Start (Two Ways to Adopt)
 
-Requires Python 3.8+ (zero external dependencies; Linux / macOS / Windows).
+### Option A (Recommended · Multi-Device Sync + Inherit & Customize): via [Paseo Fleet](https://github.com/Scrates1/paseo-fleet)
+
+Best if you use 2+ machines (Linux / Windows / macOS / intranet hosts) or want a native Paseo UI to add your own private roles/skills alongside upstream updates ([Interactive Studio](https://scrates1.github.io/paseo-fleet/)):
+
+1. **Install once on 1 Hub host** (zero plugins, zero Git, and zero SSH keys needed on other machines):
+   ```bash
+   paseo plugin install git:https://github.com/Scrates1/paseo-fleet.git:plugin
+   ```
+2. **1-Click Empty Repo Inherit (or Zero-Repo Read-Only Trial)**: Open **Shared Config** in Paseo's bottom-left sidebar, paste any **empty private Git repo** URL, and click **Initialize Repository** — it automatically inherits [`profiles.json`](profiles.json) (EN) or [`profiles.zh-CN.json`](profiles.zh-CN.json) (ZH-CN) out of the box (or click **Try Paseo Engineering (Read-Only)** first with zero Git setup).
+3. **Upstream updates & your custom items coexist cleanly**:
+   - **Use as-is (`Inherited`)**: Untouched roles and skills stay zero-copy and auto-upgrade whenever this repo updates;
+   - **Add your own (`Private`)**: Click **`+ Add Role`** / **`+ Add Skill`** anytime — saved in your private Git repo and never overwritten by upstream;
+   - **Tweak an inherited item (`Private Override`)**: Edit and save any upstream role or skill — only that 1 item is saved to your repo via Copy-on-Write (click **Reset to Upstream** anytime), while everything else keeps auto-updating;
+   - **Sync everywhere**: Pair your other machines via `paseo pair --relay` for automatic E2EE sync and per-host model fallback.
+
+---
+
+### Option B (Single Machine · Standalone Local Installer)
+
+If you only use a single machine and don't need multi-device sync, run the built-in non-destructive installer directly (Python 3.8+, zero external dependencies; Linux / macOS / Windows):
 
 ```bash
 git clone https://github.com/Scrates1/paseo-engineering.git
@@ -181,9 +200,6 @@ Preview planned actions without writing files (or install a subset of skills):
 python3 scripts/install.py --dry-run
 python3 scripts/install.py --lang en --skills repo-hardening,release-engineering --no-paseo-config
 ```
-
-> [!TIP]
-> **Syncing across multiple machines?** This repository ships standard root [`profiles.json`](profiles.json) (EN) and [`profiles.zh-CN.json`](profiles.zh-CN.json) (ZH-CN) manifests and serves as the built-in default upstream template (`extends`) for **[Paseo Fleet](https://github.com/Scrates1/paseo-fleet)** ([Interactive Studio](https://scrates1.github.io/paseo-fleet/)). Install Paseo Fleet on a single Hub host to inherit live upstream updates across every Linux, Windows, and macOS device over E2EE — while customizing or freezing any role/skill as a Copy-on-Write Private Override in your own repo.
 
 ---
 

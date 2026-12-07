@@ -155,9 +155,28 @@ sequenceDiagram
 
 ---
 
-## 快速安装
+## 快速开始（两种接入方式）
 
-依赖 Python 3.8+（无第三方依赖，支持 Linux / macOS / Windows）。
+### 方式 A（推荐 · 多机自动同步 + 继承与私有自定义并存）：通过 [Paseo Fleet](https://github.com/Scrates1/paseo-fleet) 接入
+
+适合拥有多台开发机（Linux / Windows / macOS / 内网机），或希望在 Paseo 界面内可视化新增个人角色/技能、按需微调本仓库配置的用户（[在线体验工作台](https://scrates1.github.io/paseo-fleet/)）：
+
+1. **仅在 1 台主控电脑安装插件**（其余电脑零插件、零 Git、零密钥）：
+   ```bash
+   paseo plugin install git:https://github.com/Scrates1/paseo-fleet.git:plugin
+   ```
+2. **空私有仓一键继承（或零仓库只读体验）**：打开 Paseo 左下角 **「共享配置」**，粘贴任意**空的私有 Git 仓库**地址并点击 **「一键初始化配置仓库」**——系统默认自动继承本仓库 [`profiles.zh-CN.json`](profiles.zh-CN.json) / [`profiles.json`](profiles.json) 全部角色与技能（想先看看效果也可直接点 **「一键体验 Paseo Engineering（只读）」**）。
+3. **本仓库更新与你的个人自定义互不覆盖**：
+   - **原样使用（`上游`）**：未改过的角色与技能不占你的私有仓，本仓库升级时自动同步更新；
+   - **新增你独有的配置（`私有`）**：随时点 **`+ 添加角色`** / **`+ 添加技能`**，存入你自己的私有 Git 仓，永不被上游覆盖；
+   - **微调本仓库某一项（`已覆写`）**：点进任意继承项直接修改保存，仅该 1 项按 Copy-on-Write 存入你的私有仓（随时可点「恢复跟随上游」），其余项照常自动升级；
+   - **多机无感同步**：其他电脑只需 `paseo pair --relay` 配对在线，即可经 E2EE 自动同步并按各机可用模型自动适配。
+
+---
+
+### 方式 B（单台电脑 · 本地脚本直接安装）
+
+仅在当前单台电脑使用、无需多机同步时，可直接运行无损安装脚本（依赖 Python 3.8+，无第三方依赖，支持 Linux / macOS / Windows）：
 
 ```bash
 git clone https://github.com/Scrates1/paseo-engineering.git
@@ -181,9 +200,6 @@ python3 scripts/install.py --lang en
 python3 scripts/install.py --lang zh-CN --dry-run
 python3 scripts/install.py --lang zh-CN --skills repo-hardening,release-engineering --no-paseo-config
 ```
-
-> [!TIP]
-> **需要多台电脑 / 内网开发机统一同步并自动跟进更新？** 本仓库根目录已原生提供标准 [`profiles.json`](profiles.json)（英文）与 [`profiles.zh-CN.json`](profiles.zh-CN.json)（简体中文），并作为 **[Paseo Fleet](https://github.com/Scrates1/paseo-fleet)**（[在线体验工作台](https://scrates1.github.io/paseo-fleet/)）的默认上游继承源（`extends`）。仅需在 1 台 Hub 主机安装插件，即可自动随上游同步至所有 Linux、Windows、macOS 设备，且随时可将任意角色或技能按 Copy-on-Write 转为私有覆写。
 
 ---
 
