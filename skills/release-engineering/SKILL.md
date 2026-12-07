@@ -30,8 +30,8 @@ Select the mode matching the user's request before editing any file:
 
 1. **PR-First & Green-CI Before Tagging**: Never push release commits directly to a protected `main` branch and never push a release tag until every required CI check passes on the PR.
 2. **Strict Pre-Release Channel Isolation**: `-alpha.N`, `-beta.N`, and `-rc.N` tags (`N >= 1`) must **never** masquerade as stable releases—never become GitHub `/releases/latest`, npm dist-tag `latest`, PyPI/Cargo stable versions, Docker `:latest`/`:X.Y`, Homebrew/Scoop stable formulas, desktop `latest.json` updater feeds, or static `version.json` stable feeds.
-3. **Single-Source Version & Lockfile Parity**: Every manifest, workspace lockfile root entry (`Cargo.lock`, `uv.lock`, `package-lock.json`), mobile `+build` version, compile-time version constant (`version.{ts,py,go,rs}`), and download badge must update atomically from `release.config.json` and pass CI parity verification.
-4. **Placeholder-Free `CHANGELOG.md` Truth**: Every release requires a `## X.Y.Z - YYYY-MM-DD` (or `## [X.Y.Z] - YYYY-MM-DD`) section with plain-language user-facing bullet points and zero placeholder text; extract Release Notes directly from `CHANGELOG.md`.
+3. **Single-Source Version & Lockfile Parity**: Every manifest, workspace/nested lockfile entry (`Cargo.lock`, `uv.lock`, `package-lock.json`), mobile `+build` version, compile-time version constant (`version.{ts,py,go,rs}`), and download badge must update atomically from `release.config.json` and pass CI parity verification.
+4. **Placeholder-Free `CHANGELOG.md` Truth**: Every release requires a `## X.Y.Z - YYYY-MM-DD` (or `## [X.Y.Z] - YYYY-MM-DD` / `## [X.Y.Z](https://...) - YYYY-MM-DD`) section with plain-language user-facing bullet points and zero placeholder text; extract Release Notes directly from `CHANGELOG.md`.
 5. **Immutable Published Tags & Zero Long-Lived Secrets**: Never force-move or delete an already-published stable tag (breaks lockfile hashes, `sum.golang.org`, and CDN caches). Prefer OIDC Trusted Publishing and live 40-char SHA-pinned CI Actions over static tokens.
 
 ---
@@ -41,10 +41,10 @@ Select the mode matching the user's request before editing any file:
 `<skill-dir>/scripts/release_tool.py` (stdlib-only Python 3.8+, path-contained, BOM/CRLF/mode-preserving) supports auto-discovery and deterministic syncing across:
 - **`raw`** (`VERSION`), **`json`** (preserves 2-space/4-space/tab/compact style; supports `packages..version` and `\.` escaped keys), **`properties`** (`gradle.properties` `version` / `VERSION_NAME`),
 - **Section-scoped `toml`** (`[project]`, `[tool.poetry]`, `[package]`, `[workspace.package]`), **indentation-scoped `yaml`** (`Chart.yaml`, `pubspec.yaml` with automatic `+build` preservation plus `--bump-build` / `--build-number`),
-- **Project-scoped `xml`** (`pom.xml`, `Directory.Build.props`, `*.csproj` skipping `<parent>`/`<dependencies>`/`<ItemGroup>`), **`regex`** (supports named `(?P<version>...)`),
+- **Project-scoped `xml`** (`pom.xml`, `Directory.Build.props`, `*.csproj` up to depth 3 skipping `<parent>`/`<dependencies>`/`<ItemGroup>`), **`regex`** (supports named `(?P<version>...)` / `(?P<version_1>...)`),
 - **Monorepo `glob` specs** (`{ "glob": "packages/*/package.json", "type": "json", "keys": ["version"], "exclude": [...] }`),
 - **Pure tag-driven repos** (`"versionSource": "git-tag"` for zero-manifest Go modules, with automatic Go Semantic Import Versioning `/v2+` `go.mod` validation), and
-- **Automatic Lockfile Root Sync & Drift Check** (`Cargo.lock`, `uv.lock`, and `package-lock.json` root + workspace entries).
+- **Automatic Lockfile Sync & Drift Check** (`Cargo.lock`, `uv.lock` including `dynamic = ["version"]` projects, and `package-lock.json` across root, nested subdirs, and workspace entries).
 
 ```json
 {
@@ -119,7 +119,7 @@ Select the mode matching the user's request before editing any file:
    | **GitHub Release** | Pass `--prerelease`; `/releases/latest` remains on previous stable | Publish as latest stable release |
    | **npm** | Skip in `tag-only`; in `manifest` mode **must** pass `--tag "${NPM_DIST_TAG}"` (`alpha`\|`beta`\|`next`) | Publish `X.Y.Z` with `--tag latest --provenance` |
    | **PyPI / crates.io / Maven** | Skip in `tag-only` (never burn `X.Y.Z`!); upload `1.2.0a1` / `1.2.0b1` / `1.2.0rc1` or `-rc.N` in `manifest` mode | Upload final `X.Y.Z` |
-   | **Docker / GHCR** | Push **only** `:X.Y.Z-rc.N` / `:sha-*`; **never** push `:latest`, `:X.Y`, or `:X` | Push `:X.Y.Z`, `:X.Y`, `:X`, and `:latest` |
+   | **Docker / GHCR** | Push **only** `:X.Y.Z-(alpha|beta|rc).N` / `:sha-*`; **never** push `:latest`, `:X.Y`, or `:X` | Push `:X.Y.Z`, `:X.Y`, `:X`, and `:latest` |
    | **Homebrew / Scoop / `latest.json` / `version.json`** | **Skip** stable formula, bucket, desktop feed, and static `version.json` updates | Update stable formula/manifest and `version.json` |
 
    - **Optional Pre-Release Smoke Test**: Push annotated `git tag -a vX.Y.Z-rc.1 -m "Release vX.Y.Z-rc.1"` via `git push origin refs/tags/vX.Y.Z-rc.1` (**never** `git push --tags`) and test real installation/upgrade.

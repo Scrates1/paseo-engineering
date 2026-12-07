@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import subprocess
 import sys
@@ -1007,6 +1009,736 @@ class ReleaseToolTest(unittest.TestCase):
                 v_bad = release_tool.verify_release_metadata(repo, tag="v1.2.0", config_path=bad_cfg)
                 self.assertFalse(v_bad["ok"])
                 self.assertEqual(outside_secret.read_text(encoding="utf-8"), "DO_NOT_TOUCH\n")
+
+    def test_p0_1_strict_dot_git_intra_repo_symlink_and_backslash_containment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            init_git_repo(repo)
+            (repo / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+            (repo / "real_dir").mkdir()
+            (repo / "real_dir" / "target.txt").write_text("UNTOUCHED\n", encoding="utf-8")
+            (repo / "CHANGELOG.md").write_text("# Changelog\n\n## 1.0.0 - 2026-12-07\n\n- Init.\n", encoding="utf-8")
+
+            intra_file_link = repo / "intra_file_link.txt"
+            intra_file_link.symlink_to(repo / "real_dir" / "target.txt")
+            intra_dir_link = repo / "linked_dir"
+            intra_dir_link.symlink_to(repo / "real_dir")
+            dangling_link = repo / "dangling_link.txt"
+            dangling_link.symlink_to(repo / "does_not_exist.txt")
+
+            git_cfg_before = (repo / ".git" / "config").read_text(encoding="utf-8")
+
+            for bad_spec in (
+                {"path": ".git/config", "type": "raw"},
+                {"path": "sub/.git/hooks/pre-commit", "type": "raw"},
+                {"path": "..\\outside.txt", "type": "raw"},
+                {"path": "real_dir\\target.txt", "type": "raw"},
+                {"path": "intra_file_link.txt", "type": "raw"},
+                {"path": "linked_dir/target.txt", "type": "raw"},
+                {"path": "dangling_link.txt", "type": "raw"},
+                {"glob": ".git/*", "type": "raw"},
+                {"glob": "real_dir\\*.txt", "type": "raw"},
+            ):
+                cfg_path = repo / "bad_containment.json"
+                cfg_path.write_text(
+                    json.dumps({"projectName": "Guard", "versionFiles": [bad_spec]}),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad_spec}"):
+                    release_tool.prepare_release_files(repo, "1.1.0", config_path=cfg_path)
+                ver = release_tool.verify_release_metadata(repo, tag="v1.0.0", config_path=cfg_path)
+                self.assertFalse(ver["ok"], msg=f"Expected verify failure for {bad_spec}")
+
+            # Also reject symlinked or .git changelog path
+            for bad_cl in (".git/COMMIT_EDITMSG", "intra_file_link.txt", "linked_dir/CHANGELOG.md", "sub\\CHANGELOG.md"):
+                cfg_path = repo / "bad_cl.json"
+                cfg_path.write_text(
+                    json.dumps({
+                        "projectName": "Guard",
+                        "changelog": bad_cl,
+                        "versionFiles": [{"path": "VERSION", "type": "raw"}],
+                    }),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ValueError, msg=f"Expected ValueError for changelog={bad_cl}"):
+                    release_tool.prepare_release_files(repo, "1.1.0", config_path=cfg_path)
+
+            self.assertEqual((repo / "real_dir" / "target.txt").read_text(encoding="utf-8"), "UNTOUCHED\n")
+            self.assertEqual((repo / ".git" / "config").read_text(encoding="utf-8"), git_cfg_before)
+            self.assertEqual((repo / "VERSION").read_text(encoding="utf-8"), "1.0.0\n")
+
+    def test_p0_2_yaml_nested_indentless_sequences_and_quoted_whitespace_strictness(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            indentless_yaml = (
+                "package:\n"
+                "  dependencies:\n"
+                "  - name: dep1\n"
+                "    tags:\n"
+                "    - a\n"
+                "    version: 9.9.9\n"
+                "  version: 1.0.0\n"
+            )
+            indented_yaml = (
+                "dependencies:\n"
+                "  - name: postgresql\n"
+                "    version: 12.1.0\n"
+                "version: 1.0.0\n"
+            )
+            (repo / "indentless.yaml").write_text(indentless_yaml, encoding="utf-8")
+            (repo / "Chart.yaml").write_text(indented_yaml, encoding="utf-8")
+            (repo / "CHANGELOG.md").write_text("# Changelog\n\n## 1.2.0 - 2026-12-07\n\n- YAML fix.\n", encoding="utf-8")
+            (repo / "release.config.json").write_text(
+                json.dumps({
+                    "projectName": "YamlPkg",
+                    "versionFiles": [
+                        {"path": "indentless.yaml", "type": "yaml", "section": "package", "key": "version"},
+                        {"path": "Chart.yaml", "type": "yaml", "key": "version"},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+
+            release_tool.prepare_release_files(repo, "1.2.0", date_str="2026-12-07")
+            after_indentless = (repo / "indentless.yaml").read_text(encoding="utf-8")
+            self.assertIn("    version: 9.9.9\n", after_indentless)
+            self.assertIn("  version: 1.2.0\n", after_indentless)
+            after_chart = (repo / "Chart.yaml").read_text(encoding="utf-8")
+            self.assertIn("    version: 12.1.0\n", after_chart)
+            self.assertIn("\nversion: 1.2.0\n", after_chart)
+            self.assertTrue(release_tool.verify_release_metadata(repo, tag="v1.2.0")["ok"])
+
+            # Padded whitespace inside quoted YAML, TOML, JSON, and pubspec +build scalars MUST fail verify!
+            (repo / "Chart.yaml").write_text('version: " 1.2.0 "\n', encoding="utf-8")
+            self.assertFalse(release_tool.verify_release_metadata(repo, tag="v1.2.0")["ok"])
+            (repo / "Chart.yaml").write_text("version: ' 1.2.0 '\n", encoding="utf-8")
+            self.assertFalse(release_tool.verify_release_metadata(repo, tag="v1.2.0")["ok"])
+            (repo / "Chart.yaml").write_text("version: 1.2.0\n", encoding="utf-8")
+
+            (repo / "pyproject.toml").write_text('[project]\nname = "p"\nversion = " 1.2.0 "\n', encoding="utf-8")
+            (repo / "release.config.json").write_text(
+                json.dumps({
+                    "projectName": "PadCheck",
+                    "versionFiles": [
+                        {"path": "Chart.yaml", "type": "yaml", "key": "version"},
+                        {"path": "pyproject.toml", "type": "toml", "section": "project", "key": "version"},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            self.assertFalse(release_tool.verify_release_metadata(repo, tag="v1.2.0")["ok"])
+
+            # Single-file padded TOML and padded pubspec.yaml +build must also fail
+            (repo / "pubspec.yaml").write_text('name: app\nversion: " 1.2.0+45 "\n', encoding="utf-8")
+            (repo / "release.config.json").write_text(
+                json.dumps({
+                    "projectName": "PadPubspec",
+                    "versionFiles": [
+                        {"path": "pubspec.yaml", "type": "yaml", "key": "version", "preserveBuildMetadata": True},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            self.assertFalse(release_tool.verify_release_metadata(repo, tag="v1.2.0")["ok"])
+
+    def test_p0_3_atomic_multi_file_staging_rolls_back_all_writes_on_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            orig_chart = 'apiVersion: v2\nname: demo\nversion: 1.0.0\nappVersion: "1.0.0"\n'
+            orig_gp = "version=1.0.0\nVERSION_NAME=1.0.0\n"
+            orig_pkg = '{\n  "name": "demo",\n  "version": "1.0.0"\n}\n'
+            orig_lock = '{\n  "name": "demo",\n  "version": "1.0.0",\n  "packages": {"": {"version": "1.0.0"}}\n}\n'
+            orig_cl = "# Changelog\n\n## Unreleased\n\n- Ready to ship.\n"
+
+            (repo / "Chart.yaml").write_text(orig_chart, encoding="utf-8")
+            (repo / "gradle.properties").write_text(orig_gp, encoding="utf-8")
+            (repo / "package.json").write_text(orig_pkg, encoding="utf-8")
+            (repo / "package-lock.json").write_text(orig_lock, encoding="utf-8")
+            (repo / "CHANGELOG.md").write_text(orig_cl, encoding="utf-8")
+            (repo / "release.config.json").write_text(
+                json.dumps({
+                    "projectName": "AtomicDemo",
+                    "versionFiles": [
+                        {"path": "Chart.yaml", "type": "yaml", "key": "version"},
+                        {"path": "Chart.yaml", "type": "yaml", "key": "appVersion"},
+                        {"path": "gradle.properties", "type": "properties", "key": "version"},
+                        {"path": "gradle.properties", "type": "properties", "key": "VERSION_NAME"},
+                        {"path": "package.json", "type": "json", "keys": ["version", "nonexistentKey"]},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+
+            with self.assertRaises(ValueError):
+                release_tool.prepare_release_files(repo, "2.0.0", date_str="2026-12-07")
+
+            # Every single file on disk must remain 100% untouched byte-for-byte
+            self.assertEqual((repo / "Chart.yaml").read_text(encoding="utf-8"), orig_chart)
+            self.assertEqual((repo / "gradle.properties").read_text(encoding="utf-8"), orig_gp)
+            self.assertEqual((repo / "package.json").read_text(encoding="utf-8"), orig_pkg)
+            self.assertEqual((repo / "package-lock.json").read_text(encoding="utf-8"), orig_lock)
+            self.assertEqual((repo / "CHANGELOG.md").read_text(encoding="utf-8"), orig_cl)
+
+            # Fix the 5th spec -> multi-spec same-file updates + lockfile + changelog compose & flush cleanly
+            (repo / "release.config.json").write_text(
+                json.dumps({
+                    "projectName": "AtomicDemo",
+                    "versionFiles": [
+                        {"path": "Chart.yaml", "type": "yaml", "key": "version"},
+                        {"path": "Chart.yaml", "type": "yaml", "key": "appVersion"},
+                        {"path": "gradle.properties", "type": "properties", "key": "version"},
+                        {"path": "gradle.properties", "type": "properties", "key": "VERSION_NAME"},
+                        {"path": "package.json", "type": "json", "keys": ["version"]},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            release_tool.prepare_release_files(repo, "2.0.0", date_str="2026-12-07")
+            self.assertIn("version: 2.0.0\nappVersion: \"2.0.0\"\n", (repo / "Chart.yaml").read_text(encoding="utf-8"))
+            self.assertEqual((repo / "gradle.properties").read_text(encoding="utf-8"), "version=2.0.0\nVERSION_NAME=2.0.0\n")
+            self.assertTrue(release_tool.verify_release_metadata(repo, tag="v2.0.0")["ok"])
+
+    def test_p1_1_extracted_ver_re_os_arch_suffixes_and_multi_named_version_groups(self) -> None:
+        cases = [
+            ("acme-1.2.0-rc.1-linux-amd64.tar.gz", ["1.2.0-rc.1"]),
+            ("acme-1.2.0-x64.msi", ["1.2.0"]),
+            ("acme-1.2.0-apple-darwin.tar.gz", ["1.2.0"]),
+            ("acme-1.2.0-alpha.2-apple-darwin.tar.gz", ["1.2.0-alpha.2"]),
+            ("acme-1.2.0-beta.3-x86_64-unknown-linux-musl.tar.gz", ["1.2.0-beta.3"]),
+            ("acme-1.2.0-rc.2-x86_64-pc-windows-msvc.zip", ["1.2.0-rc.2"]),
+            ("acme-1.2.0-alpine-armhf.apk", ["1.2.0"]),
+        ]
+        for sample, expected in cases:
+            got = [m.group(0) for m in release_tool.EXTRACTED_VER_RE.finditer(sample)]
+            self.assertEqual(got, expected, f"Mismatch on {sample}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "INSTALL.txt").write_text(
+                "url = https://example.com/dl/v1.2.0-rc.1/acme-1.2.0-rc.1-linux-amd64.tar.gz\n"
+                "msi = https://example.com/dl/v1.2.0-rc.1/acme-1.2.0-rc.1-x64.msi\n",
+                encoding="utf-8",
+            )
+            (repo / "CHANGELOG.md").write_text("# Changelog\n\n## 1.2.0 - 2026-12-07\n\n- RC build.\n", encoding="utf-8")
+            (repo / "release.config.json").write_text(
+                json.dumps({
+                    "projectName": "AcmeBin",
+                    "prereleaseMode": "manifest",
+                    "versionFiles": [
+                        {
+                            "path": "INSTALL.txt",
+                            "type": "regex",
+                            "pattern": (
+                                r"https://example\.com/dl/v(?P<version_1>[^/]+)/"
+                                r"acme-(?P<version_2>\d+\.\d+\.\d+(?:-rc\.\d+)?)-(?:linux-amd64\.tar\.gz|x64\.msi)"
+                            ),
+                            "replacement": "placeholder",
+                            "count": 2,
+                        },
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            ver_ok = release_tool.verify_release_metadata(repo, tag="v1.2.0-rc.1")
+            self.assertTrue(ver_ok["ok"], f"Unexpected errors: {ver_ok['errors']}")
+
+            # Drift in version_2 must be caught!
+            (repo / "INSTALL.txt").write_text(
+                "url = https://example.com/dl/v1.2.0-rc.1/acme-1.2.0-rc.1-linux-amd64.tar.gz\n"
+                "msi = https://example.com/dl/v1.2.0-rc.1/acme-1.1.0-x64.msi\n",
+                encoding="utf-8",
+            )
+            ver_drift = release_tool.verify_release_metadata(repo, tag="v1.2.0-rc.1")
+            self.assertFalse(ver_drift["ok"])
+            self.assertTrue(any("1.1.0" in e for e in ver_drift["errors"]))
+
+    def test_p1_2_nested_lockfiles_cargo_inline_workspace_dynamic_uv_and_pypi_virtual_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Part A: Tauri nested src-tauri/Cargo.lock + plugin/package-lock.json + inline workspace inheritance
+            repo = Path(tmp) / "nested"
+            (repo / "src-tauri").mkdir(parents=True)
+            (repo / "plugin").mkdir(parents=True)
+            (repo / "crates" / "helper").mkdir(parents=True)
+
+            (repo / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["crates/helper"]\n\n[workspace.package]\nversion = "0.5.0"\n',
+                encoding="utf-8",
+            )
+            (repo / "crates" / "helper" / "Cargo.toml").write_text(
+                '[package]\nname = "acme-helper"\nversion = { workspace = true }\n',
+                encoding="utf-8",
+            )
+            (repo / "Cargo.lock").write_text(
+                'version = 3\n\n[[package]]\nname = "acme-helper"\nversion = "0.5.0"\n',
+                encoding="utf-8",
+            )
+            (repo / "src-tauri" / "Cargo.toml").write_text(
+                '[package]\nname = "acme-tauri"\nversion = "0.5.0"\n',
+                encoding="utf-8",
+            )
+            (repo / "src-tauri" / "Cargo.lock").write_text(
+                'version = 3\n\n[[package]]\nname = "acme-tauri"\nversion = "0.5.0"\n',
+                encoding="utf-8",
+            )
+            (repo / "plugin" / "package.json").write_text(
+                '{\n  "name": "acme-plugin",\n  "version": "0.5.0"\n}\n',
+                encoding="utf-8",
+            )
+            (repo / "plugin" / "package-lock.json").write_text(
+                json.dumps(
+                    {"name": "acme-plugin", "version": "0.5.0", "packages": {"": {"version": "0.5.0"}}},
+                    indent=2,
+                ) + "\n",
+                encoding="utf-8",
+            )
+            (repo / "CHANGELOG.md").write_text("# Changelog\n\n## 0.6.0 - 2026-12-07\n\n- Nested sync.\n", encoding="utf-8")
+            (repo / "release.config.json").write_text(
+                json.dumps({
+                    "projectName": "NestedLocks",
+                    "versionFiles": [
+                        {"path": "Cargo.toml", "type": "toml", "section": "workspace.package", "key": "version"},
+                        {"path": "src-tauri/Cargo.toml", "type": "toml", "section": "package", "key": "version"},
+                        {"path": "plugin/package.json", "type": "json", "keys": ["version"]},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+
+            prep = release_tool.prepare_release_files(repo, "0.6.0", date_str="2026-12-07")
+            self.assertIn("Cargo.lock", prep["updatedFiles"])
+            self.assertIn("src-tauri/Cargo.lock", prep["updatedFiles"])
+            self.assertIn("plugin/package-lock.json", prep["updatedFiles"])
+            self.assertIn('version = "0.6.0"', (repo / "Cargo.lock").read_text(encoding="utf-8"))
+            self.assertIn('version = "0.6.0"', (repo / "src-tauri" / "Cargo.lock").read_text(encoding="utf-8"))
+            self.assertEqual(
+                json.loads((repo / "plugin" / "package-lock.json").read_text(encoding="utf-8"))["packages"][""]["version"],
+                "0.6.0",
+            )
+            self.assertTrue(release_tool.verify_release_metadata(repo, tag="v0.6.0")["ok"])
+
+            # Drift in src-tauri/Cargo.lock or plugin/package-lock.json must fail verify!
+            (repo / "src-tauri" / "Cargo.lock").write_text(
+                'version = 3\n\n[[package]]\nname = "acme-tauri"\nversion = "0.5.0"\n',
+                encoding="utf-8",
+            )
+            v_tauri_drift = release_tool.verify_release_metadata(repo, tag="v0.6.0")
+            self.assertFalse(v_tauri_drift["ok"])
+            self.assertTrue(any("src-tauri/Cargo.lock" in e for e in v_tauri_drift["errors"]))
+
+            # Part B: dynamic = ["version"] pyproject.toml + uv.lock with pypi-virtual mirror & [package.metadata]
+            py_repo = Path(tmp) / "dyn-uv"
+            (py_repo / "src" / "dyn_uv").mkdir(parents=True)
+            (py_repo / "pyproject.toml").write_text(
+                '[project]\nname = "dyn-uv"\ndynamic = ["version"]\n',
+                encoding="utf-8",
+            )
+            (py_repo / "src" / "dyn_uv" / "_version.py").write_text('__version__ = "0.4.0"\n', encoding="utf-8")
+            (py_repo / "uv.lock").write_text(
+                "version = 1\n\n"
+                '[[package]]\nname = "dyn-uv"\nversion = "0.4.0"\nsource = { editable = "." }\n'
+                '[package.metadata]\nrequires-dist = [{ name = "other", specifier = "==0.1.0" }]\n\n'
+                # Remote mirror named pypi-virtual with same or other name MUST NOT be treated as local!
+                '[[package]]\nname = "dyn-uv"\nversion = "0.1.0"\n'
+                'source = { registry = "https://artifactory.corp.example/api/pypi/pypi-virtual/simple" }\n',
+                encoding="utf-8",
+            )
+            (py_repo / "CHANGELOG.md").write_text("# Changelog\n\n## 0.5.0 - 2026-12-07\n\n- UV sync.\n", encoding="utf-8")
+
+            self.assertEqual(release_tool.main(["inspect", "--repo", str(py_repo), "--write-config"]), 0)
+            prep_uv = release_tool.prepare_release_files(py_repo, "0.5.0", date_str="2026-12-07")
+            self.assertIn("uv.lock", prep_uv["updatedFiles"])
+            uv_after = (py_repo / "uv.lock").read_text(encoding="utf-8")
+            self.assertIn('name = "dyn-uv"\nversion = "0.5.0"\nsource = { editable = "." }', uv_after)
+            # Remote pypi-virtual package version 0.1.0 must remain untouched and pass verify!
+            self.assertIn('name = "dyn-uv"\nversion = "0.1.0"\nsource = { registry =', uv_after)
+            ver_uv = release_tool.verify_release_metadata(py_repo, tag="v0.5.0")
+            self.assertTrue(ver_uv["ok"], f"Unexpected errors: {ver_uv['errors']}")
+
+    def test_p1_3_archive_prefix_exports_non_archive_default_and_prefixed_release_notes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Non-archive Python library -> archivePrefix defaults to "" and omits .zip.sha256 note
+            py_lib = Path(tmp) / "pure-py"
+            py_lib.mkdir()
+            (py_lib / "pyproject.toml").write_text('[project]\nname = "pure-py"\nversion = "1.0.0"\n', encoding="utf-8")
+            (py_lib / "CHANGELOG.md").write_text("# Changelog\n\n## 1.0.0 - 2026-12-07\n\n- Initial.\n", encoding="utf-8")
+
+            insp = release_tool.inspect_repository(py_lib)
+            self.assertEqual(insp["suggestedConfig"]["archivePrefix"], "")
+
+            notes_path = py_lib / "notes.md"
+            gh_env = py_lib / "gh.env"
+            gh_out = py_lib / "gh.out"
+            rc = release_tool.main([
+                "verify",
+                "--repo", str(py_lib),
+                "--tag", "sdk/v1.0.0-rc.1",
+                "--tag-prefix", "sdk/",
+                "--write-notes", str(notes_path),
+                "--github-env", str(gh_env),
+                "--github-output", str(gh_out),
+            ])
+            self.assertEqual(rc, 0)
+            notes_txt = notes_path.read_text(encoding="utf-8")
+            self.assertIn("before `sdk/v1.0.0`", notes_txt)
+            self.assertNotIn(".zip.sha256", notes_txt)
+            self.assertIn("ARCHIVE_PREFIX=\n", gh_env.read_text(encoding="utf-8"))
+            self.assertIn("archive_prefix=\n", gh_out.read_text(encoding="utf-8"))
+
+    def test_p1_4_toml_four_and_five_quote_multiline_closing_delimiters(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            toml_raw = (
+                '[project]\n'
+                'name = "quote-torture"\n'
+                'desc4 = """\n'
+                'version = "8.8.8"\n'
+                'Ends with one quote"""" # comment after 4 quotes\n'
+                'desc5 = """\n'
+                'version = "9.9.9"\n'
+                'Ends with two quotes""""" # comment after 5 quotes\n'
+                "lit4 = '''\n"
+                "version = '7.7.7'\n"
+                "Ends with one single quote'''' # comment after 4 single quotes\n"
+                "lit5 = '''\n"
+                "version = '6.6.6'\n"
+                "Ends with two single quotes''''' # comment after 5 single quotes\n"
+                'version = "1.0.0"\n'
+            )
+            (repo / "pyproject.toml").write_text(toml_raw, encoding="utf-8")
+            (repo / "CHANGELOG.md").write_text("# Changelog\n\n## 1.1.0 - 2026-12-07\n\n- Quotes.\n", encoding="utf-8")
+
+            release_tool.prepare_release_files(repo, "1.1.0", date_str="2026-12-07")
+            after = (repo / "pyproject.toml").read_text(encoding="utf-8")
+            self.assertIn('version = "8.8.8"', after)
+            self.assertIn('version = "9.9.9"', after)
+            self.assertIn("version = '7.7.7'", after)
+            self.assertIn("version = '6.6.6'", after)
+            self.assertTrue(after.endswith('version = "1.1.0"\n'))
+            self.assertTrue(release_tool.verify_release_metadata(repo, tag="v1.1.0")["ok"])
+
+    def test_p1_5_changelog_fenced_blocks_inline_linked_headings_and_surgical_placeholders(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "VERSION").write_text("1.1.0\n", encoding="utf-8")
+            (repo / "CHANGELOG.md").write_text(
+                "# Changelog\n\n"
+                "## [Unreleased](https://github.com/example/app/compare/v1.1.0...HEAD)\n\n"
+                "- Fix false positive in `TODO` comment parser and `TBD` token lexer.\n"
+                "- Fix todo list sync crash on offline reload.\n\n"
+                "```markdown\n"
+                "## [0.0.1] - 2020-01-01\n"
+                "- TODO: fenced example must not split section or fail placeholder check\n"
+                "```\n\n"
+                "## [1.1.0](https://github.com/example/app/compare/v1.0.0...v1.1.0) (2026-11-01)\n\n"
+                "- Previous inline-linked release.\n",
+                encoding="utf-8",
+            )
+
+            # Existing inline-linked 1.1.0 (YYYY-MM-DD) verifies cleanly
+            ver_110 = release_tool.verify_release_metadata(repo, tag="v1.1.0")
+            self.assertTrue(ver_110["ok"], f"Errors: {ver_110['errors']}")
+            self.assertEqual(ver_110["changelog"]["date"], "2026-11-01")
+
+            # Prepare 1.2.0 promotes [Unreleased](https://...) including its fenced ## block without splitting!
+            prep = release_tool.prepare_release_files(repo, "1.2.0", date_str="2026-12-07")
+            self.assertFalse(prep["changelogCreated"])
+            cl_after = (repo / "CHANGELOG.md").read_text(encoding="utf-8")
+            self.assertIn("## [Unreleased](https://github.com/example/app/compare/v1.2.0...HEAD)", cl_after)
+            self.assertIn(
+                "## [1.2.0](https://github.com/example/app/compare/v1.1.0...v1.2.0) - 2026-12-07",
+                cl_after,
+            )
+
+            ver_120 = release_tool.verify_release_metadata(repo, tag="v1.2.0")
+            self.assertTrue(ver_120["ok"], f"Errors: {ver_120['errors']}")
+            self.assertIn("## [0.0.1] - 2020-01-01", ver_120["changelog"]["body"])
+
+            # Genuine placeholders MUST still fail validate_changelog_body!
+            for bad_body in (
+                "- TODO: Summarize user-facing changes.",
+                "- TODO",
+                "- TBD",
+                "- TBD: details pending",
+                "- [TODO] write migration guide",
+                "- <TODO: fill>",
+                "- Fill in release notes before tagging.",
+            ):
+                errs = release_tool.validate_changelog_body(bad_body)
+                self.assertTrue(errs, f"Expected placeholder error for: {bad_body}")
+
+    def test_p1_6_monorepo_shape_6b_subdir_git_worktree_go_v2_and_prepare_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mono = Path(tmp)
+            init_git_repo(mono)
+            subprocess.run(
+                ["git", "remote", "add", "origin", "https://github.com/example/mono-kit.git"],
+                cwd=mono,
+                check=True,
+                capture_output=True,
+            )
+            sdk_dir = mono / "packages" / "sdk"
+            sdk_dir.mkdir(parents=True)
+            (sdk_dir / "go.mod").write_text("module example.com/mono-kit/packages/sdk\n\ngo 1.22\n", encoding="utf-8")
+            (sdk_dir / "CHANGELOG.md").write_text("# Changelog\n\n## Unreleased\n", encoding="utf-8")
+            (sdk_dir / "release.config.json").write_text(
+                json.dumps({
+                    "projectName": "Mono SDK",
+                    "repoSlug": "example/mono-kit",
+                    "tagPrefix": "sdk/",
+                    "versionSource": "git-tag",
+                    "versionFiles": [],
+                }),
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=mono, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "chore: init monorepo"], cwd=mono, check=True, capture_output=True)
+
+            # inspect on subdir infers git repoSlug from parent worktree
+            insp = release_tool.inspect_repository(sdk_dir)
+            self.assertEqual(insp["suggestedConfig"]["repoSlug"], "example/mono-kit")
+
+            # cmd_prepare on subdir detects main branch and prints prefixed branch hint
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc_main = release_tool.main(["prepare", "2.0.0", "--repo", str(sdk_dir)])
+            self.assertEqual(rc_main, 1)
+            self.assertIn("release/sdk/v2.0.0", err_buf.getvalue())
+
+            # Checkout release branch and run prepare -> prints sdk/v2.0.0 in summary and verify hint
+            subprocess.run(["git", "checkout", "-b", "release/sdk-v2.0.0"], cwd=mono, check=True, capture_output=True)
+            out_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf):
+                rc_prep = release_tool.main(["prepare", "2.0.0", "--repo", str(sdk_dir), "--date", "2026-12-07"])
+            self.assertEqual(rc_prep, 0)
+            prep_stdout = out_buf.getvalue()
+            self.assertIn("for sdk/v2.0.0:", prep_stdout)
+            self.assertIn("--tag sdk/v2.0.0", prep_stdout)
+
+            # Fill changelog; Go /v2 check must fail on packages/sdk/go.mod until /v2 is added!
+            (sdk_dir / "CHANGELOG.md").write_text(
+                "# Changelog\n\n## 2.0.0 - 2026-12-07\n\n- Major SDK v2.\n",
+                encoding="utf-8",
+            )
+            bad_go = release_tool.verify_release_metadata(sdk_dir, tag="sdk/v2.0.0")
+            self.assertFalse(bad_go["ok"])
+            self.assertTrue(any("/v2" in e for e in bad_go["errors"]))
+
+            (sdk_dir / "go.mod").write_text("module example.com/mono-kit/packages/sdk/v2\n\ngo 1.22\n", encoding="utf-8")
+            good_go = release_tool.verify_release_metadata(sdk_dir, tag="sdk/v2.0.0")
+            self.assertTrue(good_go["ok"], f"Errors: {good_go['errors']}")
+
+    def test_p1_7_mcp_detection_across_python_rust_go_and_dart_flutter_role_classification(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # 1. Python PEP 508 'mcp' dependency
+            py_mcp = base / "py-mcp"
+            py_mcp.mkdir()
+            (py_mcp / "pyproject.toml").write_text(
+                '[project]\nname = "helper-srv"\nversion = "0.1.0"\n'
+                'dependencies = ["mcp[cli]>=1.2.0"]\n[project.scripts]\nsrv = "srv:main"\n',
+                encoding="utf-8",
+            )
+            r_py = release_tool.inspect_repository(py_mcp)
+            self.assertTrue(r_py["isStdioProtocolServer"])
+            self.assertFalse(r_py["updateNotifier"]["recommended"])
+
+            # 2. Rust 'rmcp' dependency
+            rs_mcp = base / "rs-mcp"
+            (rs_mcp / "src").mkdir(parents=True)
+            (rs_mcp / "Cargo.toml").write_text(
+                '[package]\nname = "helper-rs"\nversion = "0.1.0"\n[dependencies]\nrmcp = "0.1.5"\n',
+                encoding="utf-8",
+            )
+            (rs_mcp / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+            r_rs = release_tool.inspect_repository(rs_mcp)
+            self.assertTrue(r_rs["isStdioProtocolServer"])
+            self.assertFalse(r_rs["updateNotifier"]["recommended"])
+
+            # 3. Go 'mcp-go' dependency
+            go_mcp = base / "go-mcp"
+            (go_mcp / "cmd" / "srv").mkdir(parents=True)
+            (go_mcp / "go.mod").write_text(
+                "module example.com/srv\n\ngo 1.22\n\nrequire github.com/mark3labs/mcp-go v0.18.0\n",
+                encoding="utf-8",
+            )
+            (go_mcp / "cmd" / "srv" / "main.go").write_text("package main\nfunc main() {}\n", encoding="utf-8")
+            r_go = release_tool.inspect_repository(go_mcp)
+            self.assertTrue(r_go["isStdioProtocolServer"])
+            self.assertFalse(r_go["updateNotifier"]["recommended"])
+
+            # 4. Dart pure library vs Dart CLI vs Flutter desktop/mobile app
+            dart_lib = base / "dart-lib"
+            (dart_lib / "lib").mkdir(parents=True)
+            (dart_lib / "pubspec.yaml").write_text("name: dart_collection_ext\nversion: 1.0.0\n", encoding="utf-8")
+            (dart_lib / "lib" / "ext.dart").write_text("class Ext {}\n", encoding="utf-8")
+            r_dlib = release_tool.inspect_repository(dart_lib)
+            self.assertEqual(r_dlib["projectRole"], "library")
+            self.assertIn("registry_library", r_dlib["distributionShapes"])
+            self.assertFalse(r_dlib["updateNotifier"]["recommended"])
+
+            dart_cli = base / "dart-cli"
+            (dart_cli / "bin").mkdir(parents=True)
+            (dart_cli / "pubspec.yaml").write_text(
+                "name: dart_linter_cli\nversion: 1.0.0\nexecutables:\n  dlinter:\n",
+                encoding="utf-8",
+            )
+            (dart_cli / "bin" / "dlinter.dart").write_text("void main() {}\n", encoding="utf-8")
+            r_dcli = release_tool.inspect_repository(dart_cli)
+            self.assertEqual(r_dcli["projectRole"], "cli")
+            self.assertIn("cli_binary", r_dcli["distributionShapes"])
+            self.assertTrue(r_dcli["updateNotifier"]["recommended"])
+
+            flutter_app = base / "flutter-app"
+            (flutter_app / "lib").mkdir(parents=True)
+            (flutter_app / "macos").mkdir(parents=True)
+            (flutter_app / "pubspec.yaml").write_text("name: acme_studio\nversion: 1.0.0+1\n", encoding="utf-8")
+            (flutter_app / "lib" / "main.dart").write_text("void main() {}\n", encoding="utf-8")
+            r_fapp = release_tool.inspect_repository(flutter_app)
+            self.assertEqual(r_fapp["projectRole"], "desktop")
+            self.assertIn("desktop_app", r_fapp["distributionShapes"])
+
+    def test_p2_strict_semver_csproj_subdirs_skill_packs_explicit_glob_and_json_errors(self) -> None:
+        # 1. Strict SemVer rejects leading zeros & empty build metadata segments
+        for bad_ver in ("01.2.0", "1.02.0", "1.2.03", "01.2.0a1", "1.2.0+1..2", "1.2.0+.1", "1.2.0+1."):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for target version {bad_ver}"):
+                release_tool.parse_target_version(bad_ver)
+        for bad_tag in ("v01.2.0", "v1.02.0", "v1.2.03", "v01.2.0-rc.1"):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for tag {bad_tag}"):
+                release_tool.parse_release_tag(bad_tag)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # 2. Nested .csproj up to depth 3 + <OutputType>Exe</OutputType> CLI role + test .csproj exclusion
+            dotnet_cli = base / "dotnet-cli"
+            (dotnet_cli / "src" / "Acme.Cli").mkdir(parents=True)
+            (dotnet_cli / "tests" / "Acme.Cli.Tests").mkdir(parents=True)
+            (dotnet_cli / "src" / "Acme.Cli" / "Acme.Cli.csproj").write_text(
+                "<Project Sdk=\"Microsoft.NET.Sdk\">\n"
+                "  <PropertyGroup>\n"
+                "    <OutputType>Exe</OutputType>\n"
+                "    <Version>1.0.0</Version>\n"
+                "  </PropertyGroup>\n"
+                "</Project>\n",
+                encoding="utf-8",
+            )
+            (dotnet_cli / "tests" / "Acme.Cli.Tests" / "Acme.Cli.Tests.csproj").write_text(
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><Version>9.9.9</Version></PropertyGroup></Project>\n",
+                encoding="utf-8",
+            )
+            r_dn = release_tool.inspect_repository(dotnet_cli)
+            self.assertEqual(r_dn["projectRole"], "cli")
+            dn_paths = [s["path"] for s in r_dn["versionFiles"]]
+            self.assertEqual(dn_paths, ["src/Acme.Cli/Acme.Cli.csproj"])
+
+            # 3. Static Skill Pack / .claude-plugin/plugin.json -> plugin_archive + library (notifier ineligible)
+            skill_pack = base / "my-skills"
+            (skill_pack / "skills" / "demo-skill").mkdir(parents=True)
+            (skill_pack / ".claude-plugin").mkdir(parents=True)
+            (skill_pack / "skills" / "demo-skill" / "SKILL.md").write_text("---\nname: demo-skill\n---\n", encoding="utf-8")
+            (skill_pack / ".claude-plugin" / "plugin.json").write_text(
+                '{"name": "my-skills", "version": "0.2.0"}\n',
+                encoding="utf-8",
+            )
+            r_sp = release_tool.inspect_repository(skill_pack)
+            self.assertEqual(r_sp["projectRole"], "library")
+            self.assertIn("plugin_archive", r_sp["distributionShapes"])
+            self.assertFalse(r_sp["updateNotifier"]["recommended"])
+            self.assertEqual(r_sp["suggestedConfig"]["archivePrefix"], "my-skills")
+            self.assertIn(".claude-plugin/plugin.json", [s["path"] for s in r_sp["versionFiles"]])
+
+            claude_only = base / "claude-only-pack"
+            (claude_only / ".claude-plugin").mkdir(parents=True)
+            (claude_only / ".claude-plugin" / "plugin.json").write_text(
+                '{"name": "claude-only-pack", "version": "0.1.0"}\n',
+                encoding="utf-8",
+            )
+            r_co = release_tool.inspect_repository(claude_only)
+            self.assertEqual(r_co["projectRole"], "library")
+            self.assertIn("plugin_archive", r_co["distributionShapes"])
+            self.assertFalse(r_co["updateNotifier"]["recommended"])
+
+            # 4. Explicit user glob segment ('bin/*/version.txt') works while wildcard glob skips 'build/'
+            glob_repo = base / "glob-repo"
+            (glob_repo / "bin" / "runner").mkdir(parents=True)
+            (glob_repo / "build" / "cache").mkdir(parents=True)
+            (glob_repo / "bin" / "runner" / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+            (glob_repo / "build" / "cache" / "VERSION").write_text("9.9.9\n", encoding="utf-8")
+            (glob_repo / "CHANGELOG.md").write_text("# Changelog\n\n## 1.1.0 - 2026-12-07\n\n- Glob.\n", encoding="utf-8")
+            (glob_repo / "release.config.json").write_text(
+                json.dumps({
+                    "projectName": "GlobRepo",
+                    "versionFiles": [{"glob": "bin/*/VERSION", "type": "raw"}],
+                }),
+                encoding="utf-8",
+            )
+            release_tool.prepare_release_files(glob_repo, "1.1.0", date_str="2026-12-07")
+            self.assertEqual((glob_repo / "bin" / "runner" / "VERSION").read_text(encoding="utf-8"), "1.1.0\n")
+            self.assertEqual((glob_repo / "build" / "cache" / "VERSION").read_text(encoding="utf-8"), "9.9.9\n")
+
+            # 5. Malformed config types & --json error contract on verify and emit-manifest
+            err_repo = base / "err-repo"
+            err_repo.mkdir()
+            (err_repo / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+            (err_repo / "CHANGELOG.md").write_text("# Changelog\n\n## 1.0.0 - 2026-12-07\n\n- Ok.\n", encoding="utf-8")
+
+            for bad_cfg_payload in (
+                [],
+                {"versionFiles": "VERSION"},
+                {"versionFiles": [{"path": "VERSION", "type": "regex", "pattern": 123}]},
+            ):
+                (err_repo / "release.config.json").write_text(json.dumps(bad_cfg_payload), encoding="utf-8")
+                out_json = io.StringIO()
+                with contextlib.redirect_stdout(out_json):
+                    rc_v = release_tool.main(["verify", "--repo", str(err_repo), "--tag", "v1.0.0", "--json"])
+                self.assertEqual(rc_v, 1)
+                parsed_v = json.loads(out_json.getvalue())
+                self.assertFalse(parsed_v["ok"])
+                self.assertTrue(parsed_v["errors"])
+
+                out_emit = io.StringIO()
+                with contextlib.redirect_stdout(out_emit):
+                    rc_e = release_tool.main([
+                        "emit-manifest",
+                        "--repo", str(err_repo),
+                        "--tag", "v1.0.0",
+                        "--output", str(err_repo / "version.json"),
+                        "--json",
+                    ])
+                self.assertEqual(rc_e, 1)
+                parsed_e = json.loads(out_emit.getvalue())
+                self.assertFalse(parsed_e["ok"])
+                self.assertTrue(parsed_e["errors"])
+
+            # Also test pre-release manifest refusal with --json on both verify and emit-manifest
+            (err_repo / "release.config.json").write_text(
+                json.dumps({"projectName": "ErrRepo", "versionFiles": [{"path": "VERSION", "type": "raw"}]}),
+                encoding="utf-8",
+            )
+            for argv in (
+                [
+                    "verify",
+                    "--repo", str(err_repo),
+                    "--tag", "v1.0.0-rc.1",
+                    "--write-version-manifest", str(err_repo / "v1.json"),
+                    "--json",
+                ],
+                [
+                    "emit-manifest",
+                    "--repo", str(err_repo),
+                    "--tag", "v1.0.0-rc.1",
+                    "--output", str(err_repo / "v2.json"),
+                    "--json",
+                ],
+            ):
+                out_pre = io.StringIO()
+                with contextlib.redirect_stdout(out_pre):
+                    rc_pre = release_tool.main(argv)
+                self.assertEqual(rc_pre, 1)
+                parsed_pre = json.loads(out_pre.getvalue())
+                self.assertFalse(parsed_pre["ok"])
+                self.assertTrue(any("pre-release" in e.lower() for e in parsed_pre["errors"]))
 
 
 class ShowcaseVerifierTest(unittest.TestCase):

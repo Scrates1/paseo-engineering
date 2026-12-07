@@ -16,6 +16,7 @@ import fnmatch
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23,41 +24,49 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
-BUILD_META_RE = re.compile(r"^[0-9A-Za-z.-]+$")
+_STRICT_SEMVER_CORE = r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
+_STRICT_BUILD_META = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
+
+SEMVER_RE = re.compile(rf"^{_STRICT_SEMVER_CORE}$")
+BUILD_META_RE = re.compile(rf"^{_STRICT_BUILD_META}$")
 TARGET_VERSION_RE = re.compile(
-    r"^(\d+\.\d+\.\d+)(?:-(alpha|beta|rc)\.([1-9]\d*))?(?:\+([0-9A-Za-z.-]+))?$"
+    rf"^({_STRICT_SEMVER_CORE})(?:-(alpha|beta|rc)\.([1-9]\d*))?(?:\+({_STRICT_BUILD_META}))?$"
 )
 PEP440_PRE_NORM_RE = re.compile(
-    r"^(\d+\.\d+\.\d+)(a|b|rc)([1-9]\d*)(?:\+([0-9A-Za-z.-]+))?$"
+    rf"^({_STRICT_SEMVER_CORE})(a|b|rc)([1-9]\d*)(?:\+({_STRICT_BUILD_META}))?$"
 )
-RELEASE_TAG_RE = re.compile(r"^v(\d+\.\d+\.\d+)(?:-(alpha|beta|rc)\.([1-9]\d*))?$")
+RELEASE_TAG_RE = re.compile(rf"^v({_STRICT_SEMVER_CORE})(?:-(alpha|beta|rc)\.([1-9]\d*))?$")
 
 _PEP440_TAG_TO_SEMVER = {"a": "alpha", "b": "beta", "rc": "rc"}
 _SEMVER_TO_PEP440_TAG = {"alpha": "a", "beta": "b", "rc": "rc"}
 _PRE_TO_NPM_DIST_TAG = {"alpha": "alpha", "beta": "beta", "rc": "next"}
 
 _OS_ARCH_SUFFIX_LOOKAHEAD = (
-    r"(?!-(?:linux|darwin|macos|osx|windows|win32|win64|freebsd|netbsd|openbsd|"
-    r"android|ios|amd64|arm64|x86_64|aarch64|386|i686|armv7|s390x|ppc64le|riscv64|"
-    r"universal|musl|gnu|msvc)(?:[-._]|$))"
+    r"(?i:(?!-(?:linux|darwin|macos|osx|windows|win32|win64|win|mac|apple|"
+    r"freebsd|netbsd|openbsd|android|ios|amd64|arm64|x86_64|x64|x86|ia32|"
+    r"aarch64|386|i686|armv7|armhf|arm|s390x|ppc64le|riscv64|"
+    r"universal|unknown|pc|alpine|debian|ubuntu|musl|gnu|msvc)(?:[-._]|$)))"
 )
 _ARCHIVE_EXT_LOOKAHEAD = (
-    r"(?!\.(?:zip|tar|gz|tgz|xz|bz2|zst|7z|sha256|sha512|sig|asc|pem|"
-    r"msi|exe|dmg|pkg|deb|rpm|apk|ipa|whl|jar|war|AppImage)\b)"
+    r"(?i:(?!\.(?:zip|tar|gz|tgz|xz|bz2|zst|7z|sha256|sha512|sig|asc|pem|"
+    r"msi|exe|dmg|pkg|deb|rpm|apk|ipa|whl|jar|war|AppImage)\b))"
 )
+_EXTRACTED_IDENT_SEG = rf"[0-9A-Za-z]+(?:{_OS_ARCH_SUFFIX_LOOKAHEAD}-+[0-9A-Za-z]+)*"
 EXTRACTED_VER_RE = re.compile(
     r"(?<![0-9.])\d+\.\d+\.\d+"
-    rf"(?:{_OS_ARCH_SUFFIX_LOOKAHEAD}-[0-9A-Za-z-]+(?:{_ARCHIVE_EXT_LOOKAHEAD}\.[0-9A-Za-z-]+)*"
+    rf"(?:{_OS_ARCH_SUFFIX_LOOKAHEAD}-{_EXTRACTED_IDENT_SEG}(?:{_ARCHIVE_EXT_LOOKAHEAD}\.{_EXTRACTED_IDENT_SEG})*"
     r"|(?:rc|a|b|alpha|beta|dev|post)\d+)?"
-    rf"(?:\+[0-9A-Za-z-]+(?:{_ARCHIVE_EXT_LOOKAHEAD}\.[0-9A-Za-z-]+)*)?"
+    rf"(?:\+{_EXTRACTED_IDENT_SEG}(?:{_ARCHIVE_EXT_LOOKAHEAD}\.{_EXTRACTED_IDENT_SEG})*)?"
     r"(?!(?:\.\d|[0-9A-Za-z]))"
 )
 
 CHANGELOG_PLACEHOLDER = "TODO: Summarize user-facing changes before merging this release PR."
 PLACEHOLDER_PATTERNS = [
-    re.compile(r"\bTODO\b", re.IGNORECASE),
-    re.compile(r"\bTBD\b", re.IGNORECASE),
+    re.compile(r"\b(?:TODO|TBD)\s*[:—–-]", re.IGNORECASE),
+    re.compile(r"(?:^|\n)[ \t]*(?:[-*][ \t]*)?(?:TODO|TBD)[.!?]*[ \t]*(?:\n|$)", re.IGNORECASE),
+    re.compile(r"(?:^|\n)[ \t]*(?:[-*][ \t]*)?(?:TODO|TBD)(?:\s|$)"),
+    re.compile(r"\[\s*(?:TODO|TBD)\s*\]", re.IGNORECASE),
+    re.compile(r"<[^>]*\b(?:TODO|TBD)\b[^>]*>", re.IGNORECASE),
     re.compile(r"Fill in release notes", re.IGNORECASE),
 ]
 
@@ -142,31 +151,58 @@ def _write_text_preserve_eol(path: Path, content: str) -> None:
     _write_bytes_atomic(path, content.encode("utf-8"))
 
 
+def _read_staged_or_disk(path: Path, staged_texts: dict[Path, str] | None = None) -> str:
+    if staged_texts is not None and path in staged_texts:
+        return staged_texts[path]
+    return _read_text_preserve_eol(path)
+
+
 def _resolve_contained_path(repo_root: Path, rel_path: str, *, label: str = "path") -> Path:
     rel_str = str(rel_path or "").strip()
     if not rel_str:
         raise ValueError(f"Empty {label} in release configuration.")
-    raw_p = Path(rel_str)
     if (
-        raw_p.is_absolute()
-        or rel_str.startswith(("/", "\\"))
+        rel_str.startswith(("/", "\\"))
         or (len(rel_str) >= 2 and rel_str[1] == ":")
+        or Path(rel_str).is_absolute()
     ):
         raise ValueError(f"Unsafe {label} '{rel_path}': must be a relative path inside repository.")
+    if "\\" in rel_str:
+        raise ValueError(f"Unsafe {label} '{rel_path}': backslashes are forbidden; use '/' relative paths.")
+
+    raw_p = Path(rel_str)
     if ".." in raw_p.parts:
         raise ValueError(f"Unsafe {label} '{rel_path}': parent directory traversal ('..') is forbidden.")
+    if ".git" in raw_p.parts:
+        raise ValueError(f"Unsafe {label} '{rel_path}': targeting '.git' is forbidden.")
 
     root_real = Path(os.path.realpath(str(repo_root)))
+    cur = root_real
+    for part in raw_p.parts:
+        if part in ("", "."):
+            continue
+        cur = cur / part
+        try:
+            st = os.lstat(str(cur))
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ValueError(f"Unsafe {label} '{rel_path}': cannot stat '{part}': {exc}")
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"Unsafe {label} '{rel_path}': symlinks are forbidden.")
+
     joined = root_real / raw_p
     candidate_real = Path(os.path.realpath(str(joined)))
     if candidate_real == root_real:
         raise ValueError(f"Unsafe {label} '{rel_path}': cannot target repository root directory.")
     try:
-        candidate_real.relative_to(root_real)
+        rel_to_root = candidate_real.relative_to(root_real)
     except ValueError:
         raise ValueError(
             f"Unsafe {label} '{rel_path}': resolves outside repository root."
         )
+    if ".git" in rel_to_root.parts:
+        raise ValueError(f"Unsafe {label} '{rel_path}': targeting '.git' is forbidden.")
     return joined
 
 
@@ -297,12 +333,12 @@ def _spec_preserves_build_metadata(spec: dict[str, Any]) -> bool:
 
 
 def _split_valid_build_metadata(raw_val: str) -> tuple[str, str | None, bool]:
-    trimmed = (raw_val or "").strip()
-    if "+" not in trimmed:
-        return trimmed, None, True
-    ver_part, build_part = trimmed.split("+", 1)
+    val = raw_val if raw_val is not None else ""
+    if "+" not in val:
+        return val, None, True
+    ver_part, build_part = val.split("+", 1)
     if not build_part or not BUILD_META_RE.match(build_part):
-        return trimmed, build_part, False
+        return val, build_part, False
     return ver_part, build_part, True
 
 
@@ -321,12 +357,12 @@ def _resolve_build_metadata_for_prepare(
 ) -> str | None:
     if explicit_build is not None:
         if not BUILD_META_RE.match(explicit_build):
-            raise ValueError(f"Invalid build metadata '+{explicit_build}'. Expected [0-9A-Za-z.-]+.")
+            raise ValueError(f"Invalid build metadata '+{explicit_build}'. Expected [0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*.")
         return explicit_build
 
     existing_build: str | None = None
     if existing_raw_val:
-        _, bpart, ok = _split_valid_build_metadata(existing_raw_val)
+        _, bpart, ok = _split_valid_build_metadata(existing_raw_val.strip())
         if ok and bpart:
             existing_build = bpart
 
@@ -349,18 +385,57 @@ def _resolve_build_metadata_for_prepare(
 _CHANGELOG_REF_LINK_RE = re.compile(r"^\s*\[[^\]]+\]:\s*\S+.*$")
 
 
+def _advance_markdown_fence(
+    line: str,
+    fence_state: tuple[str, int] | None,
+) -> tuple[tuple[str, int] | None, bool]:
+    """Track CommonMark ``` / ~~~ fenced code blocks; returns (new_state, line_is_fenced)."""
+    if fence_state is None:
+        m_open = re.match(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$", line)
+        if m_open:
+            seq, rest = m_open.group(1), m_open.group(2)
+            if not (seq[0] == "`" and "`" in rest):
+                return (seq[0], len(seq)), True
+        return None, False
+    f_ch, f_len = fence_state
+    if re.match(rf"^[ ]{{0,3}}{re.escape(f_ch)}{{{f_len},}}[ \t]*$", line):
+        return None, True
+    return fence_state, True
+
+
+def _strip_markdown_code_for_placeholder_scan(body: str) -> tuple[str, str]:
+    """Return (non_fenced_text, non_fenced_without_inline_code)."""
+    kept_lines: list[str] = []
+    fence_state: tuple[str, int] | None = None
+    for line in body.splitlines():
+        fence_state, is_fenced = _advance_markdown_fence(line, fence_state)
+        if not is_fenced:
+            kept_lines.append(line)
+    non_fenced = "\n".join(kept_lines)
+    no_inline_code = re.sub(r"(`+)(?!`)(.*?)(?<!`)\1(?!`)", " ", non_fenced, flags=re.DOTALL)
+    return non_fenced, no_inline_code
+
+
 def extract_changelog_section(changelog_text: str, target_version: str) -> dict[str, str] | None:
     _, clean_text = _split_bom(changelog_text)
     lines = clean_text.replace("\r\n", "\n").split("\n")
     ver_esc = re.escape(target_version)
     heading_re = re.compile(
-        rf"^##\s+(?:\[\s*v?{ver_esc}\s*\]|v?{ver_esc})\s*"
+        rf"^##\s+(?:\[\s*v?{ver_esc}\s*\](?:\([^)\r\n]+\))?|v?{ver_esc})\s*"
         rf"(?:[-–—]\s*(\d{{4}}-\d{{2}}-\d{{2}})|\(\s*(\d{{4}}-\d{{2}}-\d{{2}})\s*\))\s*$"
     )
     start_idx = -1
     heading = ""
     date_str = ""
+    fence_state: tuple[str, int] | None = None
+    non_fenced_flags: list[bool] = []
+    for line in lines:
+        fence_state, is_fenced = _advance_markdown_fence(line, fence_state)
+        non_fenced_flags.append(not is_fenced)
+
     for idx, line in enumerate(lines):
+        if not non_fenced_flags[idx]:
+            continue
         match = heading_re.match(line)
         if match:
             start_idx = idx
@@ -372,13 +447,18 @@ def extract_changelog_section(changelog_text: str, target_version: str) -> dict[
 
     end_idx = len(lines)
     for idx in range(start_idx + 1, len(lines)):
-        if re.match(r"^##\s+", lines[idx]):
+        if non_fenced_flags[idx] and re.match(r"^##\s+", lines[idx]):
             end_idx = idx
             break
 
     section_lines = lines[start_idx + 1 : end_idx]
-    while section_lines and (not section_lines[-1].strip() or _CHANGELOG_REF_LINK_RE.match(section_lines[-1])):
+    section_flags = non_fenced_flags[start_idx + 1 : end_idx]
+    while section_lines and (
+        not section_lines[-1].strip()
+        or (section_flags[-1] and _CHANGELOG_REF_LINK_RE.match(section_lines[-1]))
+    ):
         section_lines.pop()
+        section_flags.pop()
 
     body = "\n".join(section_lines).strip()
     return {"heading": heading, "date": date_str, "body": body}
@@ -389,10 +469,11 @@ def validate_changelog_body(body: str) -> list[str]:
     trimmed = (body or "").strip()
     if not trimmed:
         return ["CHANGELOG.md section for this version is empty."]
-    if not re.search(r"^\s*[-*]\s+\S+", trimmed, re.MULTILINE):
+    non_fenced, clean_for_placeholders = _strip_markdown_code_for_placeholder_scan(trimmed)
+    if not re.search(r"^\s*[-*]\s+\S+", non_fenced, re.MULTILINE):
         errors.append("CHANGELOG.md section must contain at least one bullet point describing changes.")
     for pattern in PLACEHOLDER_PATTERNS:
-        if pattern.search(trimmed):
+        if pattern.search(clean_for_placeholders):
             errors.append(f"CHANGELOG.md section still contains placeholder text matching {pattern.pattern}.")
             break
     return errors
@@ -410,28 +491,66 @@ def _update_changelog_for_prepare(
     eol = "\r\n" if "\r\n" in body else "\n"
     norm = body.replace("\r\n", "\n")
 
-    uses_brackets = bool(re.search(r"(?m)^##\s+\[(?:Unreleased|v?\d+\.\d+\.\d+)\]", norm))
-    uses_v_prefix = bool(re.search(r"(?m)^##\s+\[?v\d+\.\d+\.\d+\]?", norm))
+    non_fenced_h2: list[tuple[int, int, str]] = []
+    pos = 0
+    fence_state: tuple[str, int] | None = None
+    for raw_ln in norm.splitlines(keepends=True):
+        ln_no_nl = raw_ln[:-1] if raw_ln.endswith("\n") else raw_ln
+        fence_state, is_fenced = _advance_markdown_fence(ln_no_nl, fence_state)
+        if not is_fenced and re.match(r"^##\s+", ln_no_nl):
+            non_fenced_h2.append((pos, pos + len(ln_no_nl), ln_no_nl))
+        pos += len(raw_ln)
 
+    uses_brackets = any(
+        re.match(r"^##\s+\[\s*(?:Unreleased|v?\d+\.\d+\.\d+[^\]]*)\s*\]", h_ln, re.IGNORECASE)
+        for _, _, h_ln in non_fenced_h2
+    )
+    uses_v_prefix = any(
+        re.match(r"^##\s+\[?\s*v\d+\.\d+\.\d+", h_ln)
+        for _, _, h_ln in non_fenced_h2
+    )
+
+    new_tag = f"{tag_prefix}v{base_ver}"
     ver_label = f"v{base_ver}" if uses_v_prefix else base_ver
     ver_heading_tok = f"[{ver_label}]" if uses_brackets else ver_label
     unrel_heading = "## [Unreleased]" if uses_brackets else "## Unreleased"
     release_heading = f"## {ver_heading_tok} - {effective_date}"
 
-    unrel_re = re.compile(r"(?m)^##\s+\[?Unreleased\]?[ \t]*$")
-    m_unrel = unrel_re.search(norm)
+    unrel_re = re.compile(
+        r"^##\s+(?:\[\s*Unreleased\s*\](?:\((?P<unrel_url>[^)\r\n]+)\))?|Unreleased)[ \t]*$",
+        re.IGNORECASE,
+    )
+    unrel_entry_idx = -1
+    m_unrel: re.Match[str] | None = None
+    for h_idx, (_, _, h_ln) in enumerate(non_fenced_h2):
+        m_candidate = unrel_re.match(h_ln)
+        if m_candidate:
+            unrel_entry_idx = h_idx
+            m_unrel = m_candidate
+            break
+
     needs_placeholder = True
 
-    if m_unrel:
-        after_unrel_pos = m_unrel.end()
-        next_h2 = re.search(r"(?m)^##\s+", norm[after_unrel_pos:])
-        block_end = after_unrel_pos + next_h2.start() if next_h2 else len(norm)
+    if m_unrel is not None and unrel_entry_idx >= 0:
+        unrel_start, after_unrel_pos, _ = non_fenced_h2[unrel_entry_idx]
+        unrel_url = (m_unrel.group("unrel_url") or "").strip()
+        if unrel_url:
+            m_cmp = re.match(r"^(https?://[^\s)]+/compare/)(.+?)(\.{2,3})HEAD$", unrel_url)
+            if m_cmp:
+                cmp_base, prev_t, cmp_dots = m_cmp.group(1), m_cmp.group(2), m_cmp.group(3)
+                unrel_heading = f"## [Unreleased]({cmp_base}{new_tag}{cmp_dots}HEAD)"
+                release_heading = f"## [{ver_label}]({cmp_base}{prev_t}{cmp_dots}{new_tag}) - {effective_date}"
+            else:
+                unrel_heading = f"## [Unreleased]({unrel_url})"
+
+        has_next_h2 = (unrel_entry_idx + 1) < len(non_fenced_h2)
+        block_end = non_fenced_h2[unrel_entry_idx + 1][0] if has_next_h2 else len(norm)
         raw_unrel_block = norm[after_unrel_pos:block_end]
 
         # Separate real unreleased content from trailing reference link definitions if at EOF
         block_lines = raw_unrel_block.split("\n")
         footer_lines: list[str] = []
-        if not next_h2:
+        if not has_next_h2:
             while block_lines and (
                 not block_lines[-1].strip() or _CHANGELOG_REF_LINK_RE.match(block_lines[-1])
             ):
@@ -449,13 +568,13 @@ def _update_changelog_for_prepare(
         tail = norm[block_end:].lstrip("\n")
         if footer_lines and not tail:
             tail = "\n".join(f for f in footer_lines if f.strip()) + "\n"
-        rebuilt = norm[: m_unrel.start()] + unrel_heading + replacement_mid + tail
+        rebuilt = norm[:unrel_start] + unrel_heading + replacement_mid + tail
     else:
-        first_h2 = re.search(r"(?m)^##\s+", norm)
         stub_block = f"{unrel_heading}\n\n{release_heading}\n\n- {CHANGELOG_PLACEHOLDER}"
-        if first_h2:
-            prefix_part = norm[: first_h2.start()].rstrip()
-            suffix_part = norm[first_h2.start() :]
+        if non_fenced_h2:
+            first_h2_start = non_fenced_h2[0][0]
+            prefix_part = norm[:first_h2_start].rstrip()
+            suffix_part = norm[first_h2_start:]
             if prefix_part:
                 rebuilt = f"{prefix_part}\n\n{stub_block}\n\n{suffix_part}"
             else:
@@ -468,7 +587,6 @@ def _update_changelog_for_prepare(
             rebuilt = f"# Changelog\n\n{stub_block}{tail_part}"
 
     # Update Keep-a-Changelog [Unreleased]: https://.../compare/<prev>...HEAD footer link if present
-    new_tag = f"{tag_prefix}v{base_ver}"
     footer_unrel_re = re.compile(
         r"(?m)^(\[\s*[Uu]nreleased\s*\]:\s*)(https?://[^\s]+/compare/)(.+?)(\.{2,3})HEAD([ \t]*)$"
     )
@@ -499,13 +617,20 @@ def format_release_notes(
     archive_prefix: str = "",
     repo_slug: str = "",
     tag: str = "",
+    tag_prefix: str = "",
 ) -> str:
-    effective_tag = tag or f"v{release_version}"
+    effective_prefix = tag_prefix
+    if not effective_prefix and tag:
+        expected_suffix = f"v{release_version}"
+        if tag.endswith(expected_suffix) and len(tag) > len(expected_suffix):
+            effective_prefix = tag[: -len(expected_suffix)]
+    effective_tag = tag or f"{effective_prefix}v{release_version}"
+    stable_target_tag = f"{effective_prefix}v{base_version}"
     parts: list[str] = []
     if is_prerelease:
         parts.extend([
             "> [!WARNING]",
-            f"> This is a **pre-release candidate** (`{effective_tag}`) for validation before `v{base_version}`. Stable auto-update checks ignore pre-releases.",
+            f"> This is a **pre-release candidate** (`{effective_tag}`) for validation before `{stable_target_tag}`. Stable auto-update checks ignore pre-releases.",
             "",
         ])
     parts.extend([f"## What's Changed in {release_version}", "", changelog_body.strip(), ""])
@@ -610,8 +735,17 @@ def _strip_toml_inline_comment(line: str) -> str:
                 continue
             qlen = len(in_quote)
             if line[idx : idx + qlen] == in_quote:
-                in_quote = None
-                idx += qlen
+                if qlen == 3:
+                    qch = in_quote[0]
+                    k = idx
+                    while k < n and line[k] == qch:
+                        k += 1
+                    run = min(5, k - idx)
+                    in_quote = None
+                    idx += run
+                else:
+                    in_quote = None
+                    idx += qlen
                 continue
             idx += 1
         else:
@@ -702,8 +836,13 @@ def _advance_toml_state(
                 idx += 2
                 continue
             if line[idx : idx + 3] == state:
+                qch = state[0]
+                k = idx
+                while k < n and line[k] == qch:
+                    k += 1
+                run = min(5, k - idx)
                 state = None
-                idx += 3
+                idx += run
                 continue
             idx += 1
         else:
@@ -788,7 +927,7 @@ def _toml_read_or_update(
                 m_kv = m_dq or m_sq
                 assert m_kv is not None
                 qchar = '"' if m_dq else "'"
-                matched_values.append(m_kv.group("val").strip())
+                matched_values.append(m_kv.group("val"))
                 if new_value is not None:
                     rebuilt = f"{m_kv.group('prefix')}{qchar}{new_value}{qchar}{m_kv.group('suffix')}{eol}"
                     out_lines.append(rebuilt)
@@ -840,6 +979,40 @@ def _toml_project_has_dynamic_version(raw_text: str) -> bool:
         return False
     items = m_dyn.group(1)
     return bool(re.search(r"""['"]version['"]""", items))
+
+
+def _cargo_package_inherits_workspace_version(raw_text: str) -> bool:
+    _, body_text = _split_bom(raw_text)
+    current_section = ""
+    multiline_delim: str | None = None
+    bracket_depth = 0
+    pkg_chunks: list[str] = []
+    pkg_ver_chunks: list[str] = []
+
+    for full_line in body_text.splitlines():
+        if multiline_delim is not None:
+            multiline_delim, bracket_depth = _advance_toml_state(full_line, multiline_delim, bracket_depth)
+            continue
+        cleaned = _strip_toml_inline_comment(full_line)
+        if bracket_depth == 0:
+            hdr = _parse_toml_header(cleaned.strip())
+            if hdr is not None:
+                current_section = hdr[0]
+                continue
+        if current_section == "package":
+            pkg_chunks.append(cleaned)
+        elif current_section == "package.version":
+            pkg_ver_chunks.append(cleaned)
+        multiline_delim, bracket_depth = _advance_toml_state(full_line, multiline_delim, bracket_depth)
+
+    pkg_joined = "\n".join(pkg_chunks)
+    if re.search(r"(?m)^\s*version\s*\.\s*workspace\s*=\s*true\b", pkg_joined):
+        return True
+    if re.search(r"(?m)^\s*version\s*=\s*\{[^}]*\bworkspace\s*=\s*true\b", pkg_joined):
+        return True
+    if pkg_ver_chunks and re.search(r"(?m)^\s*workspace\s*=\s*true\b", "\n".join(pkg_ver_chunks)):
+        return True
+    return False
 
 
 def _yaml_read_or_update(
@@ -898,21 +1071,23 @@ def _yaml_read_or_update(
                 continue
             block_indent = None
 
-        if in_sequence_at_indent is not None and indent <= in_sequence_at_indent:
-            if not stripped.startswith("- ") and stripped != "-":
-                in_sequence_at_indent = None
+        is_seq_item = stripped == "-" or stripped.startswith(("- ", "-\t"))
+        if is_seq_item:
+            while stack and stack[-1][0] > indent:
+                stack.pop()
+            if in_sequence_at_indent is None or indent < in_sequence_at_indent:
+                in_sequence_at_indent = indent
+            out_lines.append(full_line)
+            continue
+
+        if in_sequence_at_indent is not None:
+            if indent > in_sequence_at_indent:
+                out_lines.append(full_line)
+                continue
+            in_sequence_at_indent = None
 
         while stack and stack[-1][0] >= indent:
             stack.pop()
-
-        if stripped.startswith("- ") or stripped == "-":
-            in_sequence_at_indent = indent
-            out_lines.append(full_line)
-            continue
-
-        if in_sequence_at_indent is not None and indent > in_sequence_at_indent:
-            out_lines.append(full_line)
-            continue
 
         if not target_parts:
             in_scope = indent == 0 and len(stack) == 0
@@ -924,14 +1099,14 @@ def _yaml_read_or_update(
             m_sq = sq_re.match(body) if not m_dq else None
             m_uq = uq_re.match(body) if (not m_dq and not m_sq) else None
             if m_dq:
-                matched_val = m_dq.group("val").strip()
+                matched_val = m_dq.group("val")
                 if new_value is not None:
                     out_lines.append(f'{m_dq.group("prefix")}"{new_value}"{m_dq.group("suffix")}{eol}')
                 else:
                     out_lines.append(full_line)
                 continue
             if m_sq:
-                matched_val = m_sq.group("val").strip()
+                matched_val = m_sq.group("val")
                 if new_value is not None:
                     out_lines.append(f"{m_sq.group('prefix')}'{new_value}'{m_sq.group('suffix')}{eol}")
                 else:
@@ -1152,9 +1327,14 @@ def _xml_read_or_update(
 
 
 def _extract_regex_match_versions(match: re.Match[str]) -> list[str]:
-    group_dict = match.groupdict()
-    if "version" in group_dict and group_dict["version"] is not None:
-        return [group_dict["version"].strip()]
+    named_versions: list[str] = []
+    for gname, gidx in sorted(match.re.groupindex.items(), key=lambda kv: kv[1]):
+        if gname == "version" or gname.startswith("version_"):
+            val = match.group(gidx)
+            if val is not None:
+                named_versions.append(val)
+    if named_versions:
+        return named_versions
     return [xm.group(0) for xm in EXTRACTED_VER_RE.finditer(match.group(0))]
 
 
@@ -1162,25 +1342,63 @@ def _extract_regex_match_versions(match: re.Match[str]) -> list[str]:
 # Spec Expansion (`glob`), Lockfile Sync/Verify & Go Module Checks
 # ---------------------------------------------------------------------------
 
-def _expand_version_file_specs(repo_root: Path, raw_specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _validate_spec_fields(spec: dict[str, Any]) -> None:
+    kind = spec.get("type", "raw")
+    if not isinstance(kind, str) or not kind.strip():
+        raise ValueError("versionFiles.type must be a non-empty string.")
+    if kind == "json":
+        keys = spec.get("keys", ["version"])
+        if not isinstance(keys, list) or not keys or not all(isinstance(k, str) and k.strip() for k in keys):
+            raise ValueError("versionFiles.keys for type='json' must be a non-empty array of strings.")
+    elif kind == "regex":
+        pat = spec.get("pattern")
+        if not isinstance(pat, str) or not pat:
+            raise ValueError("versionFiles.pattern for type='regex' must be a non-empty string.")
+        if "replacement" in spec and spec["replacement"] is not None and not isinstance(spec["replacement"], str):
+            raise ValueError("versionFiles.replacement for type='regex' must be a string.")
+        if "count" in spec and spec["count"] is not None:
+            cnt = spec["count"]
+            if isinstance(cnt, bool) or not isinstance(cnt, int) or cnt < 1:
+                raise ValueError("versionFiles.count for type='regex' must be a positive integer.")
+
+
+def _expand_version_file_specs(repo_root: Path, raw_specs: Any) -> list[dict[str, Any]]:
+    if raw_specs is None:
+        raw_specs = []
+    if not isinstance(raw_specs, list):
+        raise ValueError("Configuration 'versionFiles' must be a JSON array.")
     expanded: list[dict[str, Any]] = []
     root_real = Path(os.path.realpath(str(repo_root)))
 
     for spec in raw_specs:
         if not isinstance(spec, dict):
             raise ValueError("Each entry in versionFiles must be a JSON object.")
+        _validate_spec_fields(spec)
         if "glob" in spec and spec["glob"] is not None:
-            pattern = str(spec["glob"]).strip()
+            if not isinstance(spec["glob"], str):
+                raise ValueError("versionFiles.glob must be a string.")
+            pattern = spec["glob"].strip()
             if not pattern:
                 raise ValueError("Empty versionFiles.glob pattern.")
             if (
                 Path(pattern).is_absolute()
                 or pattern.startswith(("/", "\\"))
+                or "\\" in pattern
                 or (len(pattern) >= 2 and pattern[1] == ":")
                 or ".." in Path(pattern).parts
+                or ".git" in Path(pattern).parts
             ):
-                raise ValueError(f"Unsafe versionFiles.glob '{pattern}': must be a relative pattern without '..'.")
-            excludes = [str(x).strip() for x in (spec.get("exclude") or []) if str(x).strip()]
+                raise ValueError(
+                    f"Unsafe versionFiles.glob '{pattern}': must be a '/' relative pattern without '..' or '.git'."
+                )
+            raw_excludes = spec.get("exclude")
+            if raw_excludes is not None and not isinstance(raw_excludes, list):
+                raise ValueError("versionFiles.exclude must be a JSON array.")
+            excludes = [str(x).strip() for x in (raw_excludes or []) if str(x).strip()]
+            explicit_skip_overrides = {
+                seg for seg in pattern.split("/")[:-1] if seg and seg in INSPECT_SKIP_DIRS and seg != ".git"
+            }
+            effective_skip_dirs = INSPECT_SKIP_DIRS - explicit_skip_overrides
             matched_rels: list[str] = []
             for candidate in sorted(root_real.glob(pattern)):
                 if candidate.is_symlink() or not candidate.is_file():
@@ -1188,7 +1406,7 @@ def _expand_version_file_specs(repo_root: Path, raw_specs: list[dict[str, Any]])
                 rel_posix = candidate.relative_to(root_real).as_posix()
                 _resolve_contained_path(root_real, rel_posix, label="versionFiles.glob")
                 rel_parts = rel_posix.split("/")
-                if any(seg in INSPECT_SKIP_DIRS for seg in rel_parts[:-1]):
+                if any(seg in effective_skip_dirs for seg in rel_parts[:-1]):
                     continue
                 if any(fnmatch.fnmatch(rel_posix, ex) or rel_posix == ex for ex in excludes):
                     continue
@@ -1202,7 +1420,10 @@ def _expand_version_file_specs(repo_root: Path, raw_specs: list[dict[str, Any]])
                 item["path"] = rel_posix
                 expanded.append(item)
         else:
-            rel = str(spec.get("path") or "").strip()
+            raw_rel = spec.get("path")
+            if raw_rel is not None and not isinstance(raw_rel, str):
+                raise ValueError("versionFiles.path must be a string.")
+            rel = str(raw_rel or "").strip()
             _resolve_contained_path(root_real, rel, label="versionFiles.path")
             item = dict(spec)
             item["path"] = Path(rel).as_posix()
@@ -1221,10 +1442,13 @@ def _collect_managed_lockfile_targets(
     canonical_release_ver: str,
     prerelease_mode: str,
     base_ver: str,
-) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
-    """Return (cargo_pkg_versions, uv_pkg_versions, npm_pkg_dir_versions)."""
+    staged_texts: dict[Path, str] | None = None,
+) -> tuple[dict[str, str], list[str], dict[str, str], list[str], dict[str, str]]:
+    """Return (cargo_targets, cargo_lock_rels, uv_targets, uv_lock_rels, npm_dir_targets)."""
     cargo_targets: dict[str, str] = {}
+    cargo_dirs: list[str] = []
     uv_targets: dict[str, str] = {}
+    uv_dirs: list[str] = []
     npm_dir_targets: dict[str, str] = {}
     updates_cargo_workspace_ver = False
     cargo_workspace_expected = ""
@@ -1232,21 +1456,23 @@ def _collect_managed_lockfile_targets(
     for spec in expanded_specs:
         rel = spec["path"]
         p = Path(rel)
+        parent_rel = "" if p.parent == Path(".") else p.parent.as_posix()
         expected = (
             format_version_for_spec(canonical_release_ver, spec)
             if prerelease_mode == "manifest"
             else base_ver
         )
         target_file = _resolve_contained_path(repo_root, rel)
-        if not target_file.is_file():
+        if target_file not in (staged_texts or {}) and not target_file.is_file():
             continue
 
         if p.name == "Cargo.toml" and spec.get("type") == "toml":
             try:
-                raw = _read_text_preserve_eol(target_file)
+                raw = _read_staged_or_disk(target_file, staged_texts)
             except (OSError, UnicodeDecodeError):
                 continue
             sec = str(spec.get("section") or "")
+            cargo_dirs.append(parent_rel)
             if sec == "package":
                 pkg_name, _ = _toml_read_or_update(raw, section="package", key="name")
                 if pkg_name:
@@ -1257,17 +1483,17 @@ def _collect_managed_lockfile_targets(
 
         elif p.name == "pyproject.toml" and spec.get("type") == "toml":
             try:
-                raw = _read_text_preserve_eol(target_file)
+                raw = _read_staged_or_disk(target_file, staged_texts)
             except (OSError, UnicodeDecodeError):
                 continue
             sec = str(spec.get("section") or "project")
+            uv_dirs.append(parent_rel)
             pkg_name, _ = _toml_read_or_update(raw, section=sec, key="name")
             if pkg_name:
                 uv_targets[_norm_pep503(pkg_name)] = expected
 
         elif p.name == "package.json" and spec.get("type") == "json":
             if "version" in spec.get("keys", ["version"]):
-                parent_rel = "" if p.parent == Path(".") else p.parent.as_posix()
                 npm_dir_targets[parent_rel] = expected
 
     if updates_cargo_workspace_ver:
@@ -1275,15 +1501,69 @@ def _collect_managed_lockfile_targets(
             if fpath.name != "Cargo.toml":
                 continue
             try:
-                raw = _read_text_preserve_eol(fpath)
+                raw = _read_staged_or_disk(fpath, staged_texts)
             except (OSError, UnicodeDecodeError):
                 continue
-            if re.search(r"(?m)^\s*version\s*\.\s*workspace\s*=\s*true\b", raw):
+            if _cargo_package_inherits_workspace_version(raw):
                 pkg_name, _ = _toml_read_or_update(raw, section="package", key="name")
                 if pkg_name and pkg_name not in cargo_targets:
                     cargo_targets[pkg_name] = cargo_workspace_expected
 
-    return cargo_targets, uv_targets, npm_dir_targets
+    # Support pyproject.toml with dynamic = ["version"] when its version file (e.g. _version.py / VERSION) is managed
+    if expanded_specs:
+        expected_pep440 = (
+            format_version_for_spec(canonical_release_ver, {"pep440": True})
+            if prerelease_mode == "manifest"
+            else base_ver
+        )
+        candidate_py_dirs: list[str] = []
+        for spec in expanded_specs:
+            cur_p = Path(spec["path"]).parent
+            while True:
+                d_rel = "" if cur_p == Path(".") else cur_p.as_posix()
+                if d_rel not in candidate_py_dirs:
+                    candidate_py_dirs.append(d_rel)
+                if cur_p == Path(".") or cur_p.parent == cur_p:
+                    break
+                cur_p = cur_p.parent
+
+        for d_rel in candidate_py_dirs:
+            py_rel = f"{d_rel}/pyproject.toml" if d_rel else "pyproject.toml"
+            try:
+                py_path = _resolve_contained_path(repo_root, py_rel, label="pyproject.toml")
+            except ValueError:
+                continue
+            if py_path not in (staged_texts or {}) and not py_path.is_file():
+                continue
+            try:
+                py_raw = _read_staged_or_disk(py_path, staged_texts)
+            except (OSError, UnicodeDecodeError):
+                continue
+            if _toml_project_has_dynamic_version(py_raw):
+                pkg_name, _ = _toml_read_or_update(py_raw, section="project", key="name")
+                if pkg_name:
+                    norm_name = _norm_pep503(pkg_name)
+                    if norm_name not in uv_targets:
+                        uv_targets[norm_name] = expected_pep440
+                    uv_dirs.append(d_rel)
+
+    cargo_lock_rels: list[str] = []
+    if cargo_targets:
+        cargo_lock_rels.append("Cargo.lock")
+        for d in cargo_dirs:
+            rel_lock = f"{d}/Cargo.lock" if d else "Cargo.lock"
+            if rel_lock not in cargo_lock_rels:
+                cargo_lock_rels.append(rel_lock)
+
+    uv_lock_rels: list[str] = []
+    if uv_targets:
+        uv_lock_rels.append("uv.lock")
+        for d in uv_dirs:
+            rel_lock = f"{d}/uv.lock" if d else "uv.lock"
+            if rel_lock not in uv_lock_rels:
+                uv_lock_rels.append(rel_lock)
+
+    return cargo_targets, cargo_lock_rels, uv_targets, uv_lock_rels, npm_dir_targets
 
 
 def _sync_or_verify_lockfile_packages(
@@ -1292,6 +1572,7 @@ def _sync_or_verify_lockfile_packages(
     targets: dict[str, str],
     mode: str,
     update: bool,
+    lock_label: str = "",
 ) -> tuple[list[str], str, bool]:
     """Scan [[package]] blocks in Cargo.lock (mode='cargo') or uv.lock (mode='uv')."""
     bom, body = _split_bom(raw_text)
@@ -1315,7 +1596,7 @@ def _sync_or_verify_lockfile_packages(
     errors: list[str] = []
     changed = False
     out_chunks: list[str] = []
-    lock_label = "Cargo.lock" if mode == "cargo" else "uv.lock"
+    effective_label = lock_label or ("Cargo.lock" if mode == "cargo" else "uv.lock")
 
     for blk in blocks:
         if not blk or not re.match(r"^\s*\[\[package\]\]\s*$", blk[0]):
@@ -1328,7 +1609,12 @@ def _sync_or_verify_lockfile_packages(
         source_val: str | None = None
 
         for idx, full_ln in enumerate(blk):
+            if idx == 0:
+                continue
             clean_ln = full_ln.rstrip("\r\n")
+            stripped_no_comment = _strip_toml_inline_comment(clean_ln).strip()
+            if _parse_toml_header(stripped_no_comment) is not None:
+                break
             m_n = name_re.match(clean_ln)
             if m_n and pkg_name is None:
                 pkg_name = m_n.group(1)
@@ -1340,15 +1626,15 @@ def _sync_or_verify_lockfile_packages(
                 continue
             m_s = src_re.match(clean_ln)
             if m_s and source_val is None:
-                source_val = m_s.group("sval")
+                source_val = _strip_toml_inline_comment(m_s.group("sval")).strip()
 
         lookup_key = _norm_pep503(pkg_name) if (mode == "uv" and pkg_name) else (pkg_name or "")
         is_local = False
         if mode == "cargo":
             is_local = source_val is None
         else:
-            is_local = source_val is None or any(
-                tok in source_val for tok in ("editable", "virtual", "directory")
+            is_local = source_val is None or bool(
+                re.search(r"\{\s*(?:editable|virtual|directory)\s*=", source_val)
             )
 
         if pkg_name and is_local and lookup_key in targets and ver_idx >= 0 and pkg_ver is not None:
@@ -1363,7 +1649,7 @@ def _sync_or_verify_lockfile_packages(
                     changed = True
                 else:
                     errors.append(
-                        f"{lock_label} package '{pkg_name}' version is '{pkg_ver}', expected '{expected_ver}'."
+                        f"{effective_label} package '{pkg_name}' version is '{pkg_ver}', expected '{expected_ver}'."
                     )
         out_chunks.extend(blk)
 
@@ -1375,49 +1661,68 @@ def _sync_or_verify_package_lock(
     npm_dir_targets: dict[str, str],
     *,
     update: bool,
+    staged_texts: dict[Path, str] | None = None,
 ) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     touched: list[str] = []
     if not npm_dir_targets:
         return errors, touched
 
-    root_lock = repo_root / "package-lock.json"
-    if root_lock.is_file() and not root_lock.is_symlink():
+    def _check_or_stage_single_lock(
+        lock_rel: str,
+        *,
+        root_expected: str | None,
+        workspace_subdirs: dict[str, str],
+    ) -> None:
         try:
-            raw = _read_text_preserve_eol(root_lock)
+            lock_path = _resolve_contained_path(repo_root, lock_rel, label="lockfile")
+        except ValueError as exc:
+            if update:
+                raise
+            errors.append(str(exc))
+            return
+
+        if lock_path not in (staged_texts or {}) and not lock_path.is_file():
+            return
+
+        try:
+            raw = _read_staged_or_disk(lock_path, staged_texts)
             _, clean_json = _split_bom(raw)
             data = json.loads(clean_json)
+            if not isinstance(data, dict):
+                raise ValueError("root value must be a JSON object")
         except (OSError, UnicodeDecodeError, ValueError) as exc:
-            return [f"package-lock.json parse error: {exc}"], touched
+            msg = f"{lock_rel} parse error: {exc}"
+            if update:
+                raise ValueError(msg)
+            errors.append(msg)
+            return
 
         changed = False
-        if "" in npm_dir_targets:
-            exp_root = npm_dir_targets[""]
-            if isinstance(data.get("version"), str) and data["version"] != exp_root:
+        if root_expected is not None:
+            if isinstance(data.get("version"), str) and data["version"] != root_expected:
                 if update:
-                    data["version"] = exp_root
+                    data["version"] = root_expected
                     changed = True
                 else:
                     errors.append(
-                        f"package-lock.json [version] is '{data['version']}', expected '{exp_root}'."
+                        f"{lock_rel} [version] is '{data['version']}', expected '{root_expected}'."
                     )
             pkgs_obj = data.get("packages")
             if isinstance(pkgs_obj, dict) and isinstance(pkgs_obj.get(""), dict):
                 root_entry = pkgs_obj[""]
-                if isinstance(root_entry.get("version"), str) and root_entry["version"] != exp_root:
+                if isinstance(root_entry.get("version"), str) and root_entry["version"] != root_expected:
                     if update:
-                        root_entry["version"] = exp_root
+                        root_entry["version"] = root_expected
                         changed = True
                     else:
                         errors.append(
-                            f"package-lock.json [packages..version] is '{root_entry['version']}', expected '{exp_root}'."
+                            f"{lock_rel} [packages..version] is '{root_entry['version']}', expected '{root_expected}'."
                         )
 
         pkgs_map = data.get("packages")
-        if isinstance(pkgs_map, dict):
-            for subdir, exp_ver in sorted(npm_dir_targets.items()):
-                if not subdir:
-                    continue
+        if workspace_subdirs and isinstance(pkgs_map, dict):
+            for subdir, exp_ver in sorted(workspace_subdirs.items()):
                 entry = pkgs_map.get(subdir)
                 if isinstance(entry, dict) and isinstance(entry.get("version"), str):
                     if entry["version"] != exp_ver:
@@ -1426,12 +1731,29 @@ def _sync_or_verify_package_lock(
                             changed = True
                         else:
                             errors.append(
-                                f"package-lock.json [packages.{subdir}.version] is '{entry['version']}', expected '{exp_ver}'."
+                                f"{lock_rel} [packages.{subdir}.version] is '{entry['version']}', expected '{exp_ver}'."
                             )
 
         if update and changed:
-            _write_text_preserve_eol(root_lock, _dump_json_preserve_style(data, raw))
-            touched.append("package-lock.json")
+            serialized = _dump_json_preserve_style(data, raw)
+            if staged_texts is not None:
+                staged_texts[lock_path] = serialized
+            else:
+                _write_text_preserve_eol(lock_path, serialized)
+            touched.append(lock_rel)
+
+    ws_subdirs = {k: v for k, v in npm_dir_targets.items() if k}
+    _check_or_stage_single_lock(
+        "package-lock.json",
+        root_expected=npm_dir_targets.get(""),
+        workspace_subdirs=ws_subdirs,
+    )
+    for subdir, exp_ver in sorted(ws_subdirs.items()):
+        _check_or_stage_single_lock(
+            f"{subdir}/package-lock.json",
+            root_expected=exp_ver,
+            workspace_subdirs={},
+        )
 
     return errors, touched
 
@@ -1453,6 +1775,18 @@ def _verify_go_module_major_path(
         go_mod_path = _resolve_contained_path(repo_root, go_mod_rel, label="go.mod")
     except ValueError as exc:
         return [str(exc)]
+
+    if not go_mod_path.is_file() and effective_prefix.endswith("/"):
+        sub = effective_prefix.rstrip("/")
+        root_posix = Path(os.path.realpath(str(repo_root))).as_posix()
+        if sub and root_posix.endswith("/" + sub):
+            try:
+                fallback_go_mod = _resolve_contained_path(repo_root, "go.mod", label="go.mod")
+            except ValueError as exc:
+                return [str(exc)]
+            if fallback_go_mod.is_file():
+                go_mod_rel = "go.mod"
+                go_mod_path = fallback_go_mod
 
     if not go_mod_path.is_file():
         return []
@@ -1512,8 +1846,54 @@ def _detect_toml_sections_for_file(path: Path, candidate_sections: tuple[str, ..
     return found
 
 
+_TEST_CSPROJ_DIRS = {
+    "test",
+    "tests",
+    "testing",
+    "fixture",
+    "fixtures",
+    "example",
+    "examples",
+    "sample",
+    "samples",
+    "bench",
+    "benchmarks",
+}
+_TEST_CSPROJ_STEM_RE = re.compile(
+    r"(?:^|[._-])(?:unit|integration|functional)?tests?$",
+    re.IGNORECASE,
+)
+
+
+def _is_non_test_csproj(rel_posix: str) -> bool:
+    if not rel_posix.endswith(".csproj") or rel_posix.count("/") > 3:
+        return False
+    parts = rel_posix.split("/")
+    if any(seg.lower() in _TEST_CSPROJ_DIRS for seg in parts[:-1]):
+        return False
+    stem = Path(parts[-1]).stem
+    if _TEST_CSPROJ_STEM_RE.search(stem):
+        return False
+    return True
+
+
+def _is_inside_git_worktree(repo_root: Path) -> bool:
+    if (repo_root / ".git").exists():
+        return True
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--is-inside-work-tree"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return res.returncode == 0 and res.stdout.strip().lower() == "true"
+    except OSError:
+        return False
+
+
 def _infer_git_repo_slug(repo_root: Path) -> str:
-    if not (repo_root / ".git").exists():
+    if not _is_inside_git_worktree(repo_root):
         return ""
     try:
         res = subprocess.run(
@@ -1529,10 +1909,40 @@ def _infer_git_repo_slug(repo_root: Path) -> str:
         return ""
 
 
+def _repo_has_archive_packaging_signals(
+    repo_root: Path,
+    rel_map: dict[str, Path],
+    *,
+    has_other_ecosystems: bool,
+) -> bool:
+    gitattributes_text = ""
+    if (repo_root / ".gitattributes").is_file():
+        try:
+            gitattributes_text = _read_text_preserve_eol(repo_root / ".gitattributes")
+        except (OSError, UnicodeDecodeError):
+            gitattributes_text = ""
+    has_plugin_or_skill = (
+        any(Path(k).name in ("paseo-plugin.json", "plugin.json") for k in rel_map)
+        or ".claude-plugin/plugin.json" in rel_map
+        or "profiles.json" in rel_map
+        or any(k.startswith("skills/") and k.endswith("/SKILL.md") for k in rel_map)
+    )
+    return (
+        "export-ignore" in gitattributes_text
+        or has_plugin_or_skill
+        or ".goreleaser.yaml" in rel_map
+        or ".goreleaser.yml" in rel_map
+        or (not has_other_ecosystems and "VERSION" in rel_map)
+    )
+
+
 def load_release_config(repo_root: Path, config_path: Path | None = None) -> dict[str, Any]:
     candidate = config_path if config_path is not None else repo_root / "release.config.json"
     if candidate.is_file():
-        return json.loads(candidate.read_text(encoding="utf-8-sig"))
+        loaded = json.loads(candidate.read_text(encoding="utf-8-sig"))
+        if not isinstance(loaded, dict):
+            raise ValueError("Release configuration root must be a JSON object.")
+        return loaded
 
     version_files: list[dict[str, Any]] = []
     if (repo_root / "VERSION").is_file():
@@ -1540,7 +1950,7 @@ def load_release_config(repo_root: Path, config_path: Path | None = None) -> dic
     if (repo_root / "package.json").is_file():
         try:
             pkg_data = json.loads((repo_root / "package.json").read_text(encoding="utf-8-sig"))
-            if isinstance(pkg_data.get("version"), str):
+            if isinstance(pkg_data, dict) and isinstance(pkg_data.get("version"), str):
                 version_files.append({"path": "package.json", "type": "json", "keys": ["version"]})
         except (OSError, UnicodeDecodeError, ValueError):
             pass
@@ -1633,10 +2043,51 @@ def load_release_config(repo_root: Path, config_path: Path | None = None) -> dic
         except (OSError, UnicodeDecodeError, ET.ParseError):
             pass
 
+    all_files = _walk_repo_bounded(repo_root, max_depth=4)
+    rel_map = {p.relative_to(repo_root).as_posix(): p for p in all_files}
+    seen_auto = {s["path"] for s in version_files}
+    for rel_k, fpath in sorted(rel_map.items()):
+        if rel_k not in seen_auto and _is_non_test_csproj(rel_k):
+            try:
+                v, _ = _xml_read_or_update(_read_text_preserve_eol(fpath), tag="Version")
+                if v and not v.startswith("$("):
+                    version_files.append({"path": rel_k, "type": "xml", "tag": "Version"})
+                    seen_auto.add(rel_k)
+            except (OSError, UnicodeDecodeError, ET.ParseError):
+                pass
+
+    has_other_ecosystems = any(
+        k in rel_map
+        for k in (
+            "package.json",
+            "plugin/package.json",
+            "pyproject.toml",
+            "setup.py",
+            "setup.cfg",
+            "Cargo.toml",
+            "src-tauri/Cargo.toml",
+            "go.mod",
+            "pom.xml",
+            "build.gradle",
+            "build.gradle.kts",
+            "gradle.properties",
+            "Directory.Build.props",
+            "Chart.yaml",
+            "pubspec.yaml",
+            "Dockerfile",
+            "Containerfile",
+        )
+    ) or any(_is_non_test_csproj(k) for k in rel_map)
+    has_archive = _repo_has_archive_packaging_signals(
+        repo_root,
+        rel_map,
+        has_other_ecosystems=has_other_ecosystems,
+    )
+
     cfg: dict[str, Any] = {
         "projectName": repo_root.name,
         "repoSlug": _infer_git_repo_slug(repo_root),
-        "archivePrefix": repo_root.name,
+        "archivePrefix": repo_root.name if has_archive else "",
         "changelog": "CHANGELOG.md",
         "prereleaseMode": "tag-only",
         "tagPrefix": "",
@@ -1655,12 +2106,17 @@ def _is_tag_only_version_source(repo_root: Path, cfg: dict[str, Any]) -> bool:
     return False
 
 
-def _read_spec_values(repo_root: Path, spec: dict[str, Any]) -> list[str]:
+def _read_spec_values(
+    repo_root: Path,
+    spec: dict[str, Any],
+    *,
+    staged_texts: dict[Path, str] | None = None,
+) -> list[str]:
     target = _resolve_contained_path(repo_root, str(spec["path"]), label="versionFiles.path")
-    if not target.is_file():
+    if target not in (staged_texts or {}) and not target.is_file():
         return []
     kind = spec.get("type", "raw")
-    raw_text = _read_text_preserve_eol(target)
+    raw_text = _read_staged_or_disk(target, staged_texts)
     _, no_bom = _split_bom(raw_text)
     if kind == "raw":
         val = no_bom.strip()
@@ -1671,7 +2127,7 @@ def _read_spec_values(repo_root: Path, spec: dict[str, Any]) -> list[str]:
         for key in spec.get("keys", ["version"]):
             val = _get_json_key(data, key)
             if isinstance(val, str):
-                out.append(val.strip())
+                out.append(val)
         return out
     if kind == "toml":
         val, _ = _toml_read_or_update(
@@ -1745,7 +2201,7 @@ def _walk_repo_bounded(repo_root: Path, max_depth: int = 4) -> list[Path]:
                 continue
             if entry.is_dir():
                 if entry.name in INSPECT_SKIP_DIRS or entry.name.startswith("."):
-                    if entry.name != ".github":
+                    if entry.name not in (".github", ".claude-plugin"):
                         continue
                 if depth < max_depth:
                     _recurse(entry, depth + 1)
@@ -1793,17 +2249,48 @@ def _detect_stdio_protocol_server(
     if any(tok in pkg_name for tok in ("mcp-server", "lsp-server", "-mcp", "mcp-")):
         return True
 
-    for manifest_name in ("pyproject.toml", "Cargo.toml"):
-        if manifest_name in rel_map:
-            try:
-                txt = _read_text_preserve_eol(rel_map[manifest_name]).lower()
-            except (OSError, UnicodeDecodeError):
-                continue
+    if "pyproject.toml" in rel_map:
+        try:
+            raw_py = _read_text_preserve_eol(rel_map["pyproject.toml"])
+        except (OSError, UnicodeDecodeError):
+            raw_py = ""
+        if raw_py:
+            cleaned_py = "\n".join(_strip_toml_inline_comment(ln) for ln in raw_py.splitlines()).lower()
             if any(
-                re.search(rf'(?<![a-z0-9_-]){re.escape(pkg)}(?![a-z0-9_-])', txt)
-                for pkg in ("fastmcp", "modelcontextprotocol", "pygls", "lsprotocol", "tower-lsp", "lsp-server")
+                re.search(rf"(?<![a-z0-9_-]){re.escape(pkg)}(?![a-z0-9_-])", cleaned_py)
+                for pkg in ("fastmcp", "modelcontextprotocol", "pygls", "lsprotocol")
             ):
                 return True
+            py_no_kw = re.sub(r"keywords\s*=\s*\[[^\]]*\]", "", cleaned_py, flags=re.DOTALL)
+            if re.search(r"""['"]mcp(?:\s*\[[^\]]*\])?\s*(?:[~=!<>@;\s][^'"]*)?['"]""", py_no_kw):
+                return True
+            if re.search(r"(?m)^\[tool\.poetry(?:\.[^\]]*)?\.dependencies\][\s\S]*?(?:^\s*mcp\s*=)", cleaned_py):
+                return True
+
+    for cargo_key in sorted(k for k in rel_map if Path(k).name == "Cargo.toml"):
+        try:
+            raw_cargo = _read_text_preserve_eol(rel_map[cargo_key])
+        except (OSError, UnicodeDecodeError):
+            continue
+        cleaned_cargo = "\n".join(_strip_toml_inline_comment(ln) for ln in raw_cargo.splitlines()).lower()
+        if any(
+            re.search(rf"(?<![a-z0-9_-]){re.escape(pkg)}(?![a-z0-9_-])", cleaned_cargo)
+            for pkg in ("rmcp", "modelcontextprotocol", "tower-lsp", "lsp-server")
+        ):
+            return True
+
+    for gomod_key in sorted(k for k in rel_map if Path(k).name == "go.mod"):
+        try:
+            raw_go = _read_text_preserve_eol(rel_map[gomod_key])
+        except (OSError, UnicodeDecodeError):
+            continue
+        cleaned_go = "\n".join(ln.split("//", 1)[0] for ln in raw_go.splitlines()).lower()
+        if any(
+            re.search(rf"(?<![a-z0-9_-]){re.escape(pkg)}(?![a-z0-9_-])", cleaned_go)
+            for pkg in ("mcp-go", "modelcontextprotocol")
+        ):
+            return True
+
     return False
 
 
@@ -1822,9 +2309,11 @@ def inspect_repository(repo_root: Path) -> dict[str, Any]:
     has_maven_gradle = any(
         k in rel_map for k in ("pom.xml", "build.gradle", "build.gradle.kts", "gradle.properties")
     )
-    csproj_files = [k for k in rel_map if k.endswith(".csproj") and "/" not in k]
-    has_dotnet = bool(csproj_files) or "Directory.Build.props" in rel_map or any(
-        k.endswith(".sln") and "/" not in k for k in rel_map
+    csproj_files = sorted(k for k in rel_map if _is_non_test_csproj(k))
+    has_dotnet = (
+        bool(csproj_files)
+        or "Directory.Build.props" in rel_map
+        or any(k.endswith((".sln", ".slnx")) and k.count("/") <= 2 for k in rel_map)
     )
     has_docker = any(
         Path(k).name in ("Dockerfile", "Containerfile", "docker-compose.yml", "compose.yaml", "compose.yml")
@@ -1835,14 +2324,22 @@ def inspect_repository(repo_root: Path) -> dict[str, Any]:
         k.startswith("charts/") and k.endswith("/Chart.yaml") for k in rel_map
     )
     has_flutter = "pubspec.yaml" in rel_map
-    has_plugin_manifest = any(
-        Path(k).name in ("paseo-plugin.json", "plugin.json") for k in rel_map
+    has_skill_pack = (
+        any(k.startswith("skills/") and k.endswith("/SKILL.md") for k in rel_map)
+        or "profiles.json" in rel_map
+        or ".claude-plugin/plugin.json" in rel_map
+    )
+    has_runtime_plugin_manifest = any(
+        Path(k).name in ("paseo-plugin.json", "plugin.json") and k != ".claude-plugin/plugin.json"
+        for k in rel_map
     )
 
     pkg_data: dict[str, Any] = {}
     if "package.json" in rel_map:
         try:
-            pkg_data = json.loads(rel_map["package.json"].read_text(encoding="utf-8-sig"))
+            loaded_pkg = json.loads(rel_map["package.json"].read_text(encoding="utf-8-sig"))
+            if isinstance(loaded_pkg, dict):
+                pkg_data = loaded_pkg
         except (OSError, UnicodeDecodeError, ValueError):
             pkg_data = {}
 
@@ -1852,6 +2349,27 @@ def inspect_repository(repo_root: Path) -> dict[str, Any]:
         or "electron" in (pkg_data.get("devDependencies") or {})
         or "electron" in (pkg_data.get("dependencies") or {})
     )
+
+    has_flutter_app = False
+    has_dart_cli = False
+    if has_flutter:
+        pubspec_raw = ""
+        try:
+            pubspec_raw = _read_text_preserve_eol(rel_map["pubspec.yaml"])
+        except (OSError, UnicodeDecodeError):
+            pubspec_raw = ""
+        _, pubspec_body = _split_bom(pubspec_raw)
+        has_flutter_app = (
+            "lib/main.dart" in rel_map
+            or any(
+                (repo_root / plat).is_dir() and not (repo_root / plat).is_symlink()
+                for plat in ("android", "ios", "macos", "windows", "linux", "web")
+            )
+        )
+        has_dart_cli = (
+            bool(re.search(r"(?m)^executables\s*:\s*(?:#.*)?$", pubspec_body))
+            or any(k.startswith("bin/") and k.endswith(".dart") for k in rel_map)
+        )
 
     if has_pkg_json:
         ecosystems.append("npm")
@@ -1904,19 +2422,10 @@ def inspect_repository(repo_root: Path) -> dict[str, Any]:
     if is_monorepo:
         ecosystems.append("monorepo")
 
-    gitattributes_text = ""
-    if (repo_root / ".gitattributes").is_file():
-        try:
-            gitattributes_text = _read_text_preserve_eol(repo_root / ".gitattributes")
-        except (OSError, UnicodeDecodeError):
-            gitattributes_text = ""
-
-    has_archive = (
-        "export-ignore" in gitattributes_text
-        or has_plugin_manifest
-        or ".goreleaser.yaml" in rel_map
-        or ".goreleaser.yml" in rel_map
-        or "VERSION" in rel_map
+    has_archive = _repo_has_archive_packaging_signals(
+        repo_root,
+        rel_map,
+        has_other_ecosystems=bool(ecosystems),
     )
     if has_archive:
         ecosystems.append("archive")
@@ -1933,13 +2442,26 @@ def inspect_repository(repo_root: Path) -> dict[str, Any]:
             pass
     if any(k.startswith("cmd/") and k.endswith("/main.go") for k in rel_map) or "src/main.rs" in rel_map:
         has_cli_entry = True
+    if has_dart_cli:
+        has_cli_entry = True
+    for csproj_rel in csproj_files:
+        try:
+            csproj_txt = _read_text_preserve_eol(rel_map[csproj_rel])
+        except (OSError, UnicodeDecodeError):
+            continue
+        if (
+            re.search(r"<\s*OutputType\s*>\s*Exe\s*<\s*/\s*OutputType\s*>", csproj_txt, re.IGNORECASE)
+            or re.search(r"<\s*PackAsTool\s*>\s*true\s*<\s*/\s*PackAsTool\s*>", csproj_txt, re.IGNORECASE)
+        ):
+            has_cli_entry = True
+            break
 
     is_stdio_server = _detect_stdio_protocol_server(pkg_data, rel_map)
 
-    if has_electron or has_flutter:
+    if has_electron or has_flutter_app:
         project_role = "desktop"
         shapes.append("desktop_app")
-    elif has_plugin_manifest or (
+    elif has_runtime_plugin_manifest or (
         isinstance(pkg_data.get("engines"), dict) and "vscode" in pkg_data.get("engines", {})
     ):
         project_role = "plugin"
@@ -1952,9 +2474,11 @@ def inspect_repository(repo_root: Path) -> dict[str, Any]:
         shapes.append("container_service")
     else:
         project_role = "library"
-        if any(e in ecosystems for e in ("npm", "pypi", "cargo", "go", "maven_gradle", "dotnet")):
+        if has_skill_pack:
+            shapes.append("plugin_archive")
+        if any(e in ecosystems for e in ("npm", "pypi", "cargo", "go", "maven_gradle", "dotnet", "flutter")):
             shapes.append("registry_library")
-        elif has_archive:
+        elif has_archive and "plugin_archive" not in shapes:
             shapes.append("plugin_archive")
 
     if is_monorepo and "monorepo" not in shapes:
@@ -1967,11 +2491,11 @@ def inspect_repository(repo_root: Path) -> dict[str, Any]:
     discovered_specs: list[dict[str, Any]] = list(base_cfg.get("versionFiles", []))
     seen_paths = {s["path"] for s in discovered_specs}
 
-    for extra_pkg in ("plugin/package.json",):
+    for extra_pkg in ("plugin/package.json", ".claude-plugin/plugin.json", "paseo-plugin.json", "plugin.json"):
         if extra_pkg in rel_map and extra_pkg not in seen_paths:
             try:
                 d = json.loads(rel_map[extra_pkg].read_text(encoding="utf-8-sig"))
-                if isinstance(d.get("version"), str):
+                if isinstance(d, dict) and isinstance(d.get("version"), str):
                     discovered_specs.append({"path": extra_pkg, "type": "json", "keys": ["version"]})
                     seen_paths.add(extra_pkg)
             except (OSError, UnicodeDecodeError, ValueError):
@@ -2185,10 +2709,11 @@ def inspect_repository(repo_root: Path) -> dict[str, Any]:
         else "tag-only"
     )
 
+    default_archive_prefix = repo_root.name if ("plugin_archive" in shapes or has_archive) else ""
     suggested_cfg: dict[str, Any] = {
         "projectName": pkg_data.get("name") or repo_root.name,
         "repoSlug": _infer_git_repo_slug(repo_root),
-        "archivePrefix": repo_root.name,
+        "archivePrefix": default_archive_prefix,
         "changelog": "CHANGELOG.md",
         "prereleaseMode": "tag-only",
         "tagPrefix": "",
@@ -2198,7 +2723,13 @@ def inspect_repository(repo_root: Path) -> dict[str, Any]:
         suggested_cfg["versionSource"] = "git-tag"
 
     existing_cfg_path = repo_root / "release.config.json"
-    active_cfg = load_release_config(repo_root) if existing_cfg_path.is_file() else suggested_cfg
+    if existing_cfg_path.is_file():
+        try:
+            active_cfg = load_release_config(repo_root)
+        except (OSError, UnicodeDecodeError, ValueError):
+            active_cfg = suggested_cfg
+    else:
+        active_cfg = suggested_cfg
     detected_ver = detect_primary_version(repo_root, active_cfg)
 
     return {
@@ -2238,7 +2769,9 @@ def verify_release_metadata(
     errors: list[str] = []
     try:
         cfg = load_release_config(repo_root, config_path)
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        if not isinstance(cfg, dict):
+            raise ValueError("Release configuration root must be a JSON object.")
+    except (OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
         return {
             "ok": False,
             "errors": [f"Failed to load release configuration: {exc}"],
@@ -2412,7 +2945,7 @@ def verify_release_metadata(
                                 _check_actual(fv, f"{rel} pattern match '{m.group(0)}'")
                 else:
                     errors.append(f"Unsupported versionFiles type '{kind}' for {rel}.")
-            except (OSError, UnicodeDecodeError, ValueError, ET.ParseError, re.error) as exc:
+            except (OSError, UnicodeDecodeError, ValueError, TypeError, ET.ParseError, re.error) as exc:
                 errors.append(f"{rel} parse error: {exc}")
 
     # Go Semantic Import Versioning (v2+ module path) check
@@ -2426,40 +2959,52 @@ def verify_release_metadata(
             )
         )
 
-    # Lockfile drift verification (Cargo.lock, uv.lock, package-lock.json)
+    # Lockfile drift verification (Cargo.lock, uv.lock, package-lock.json across root & managed subdirs)
     if primary_parsed and expanded_specs and cfg.get("checkLockfiles", True) is not False:
-        cargo_t, uv_t, npm_t = _collect_managed_lockfile_targets(
+        cargo_t, cargo_lock_rels, uv_t, uv_lock_rels, npm_t = _collect_managed_lockfile_targets(
             repo_root,
             expanded_specs,
             canonical_release_ver=primary_parsed["releaseVersion"],
             prerelease_mode=prerelease_mode,
             base_ver=primary_parsed["baseVersion"],
         )
-        cargo_lock = repo_root / "Cargo.lock"
-        if cargo_t and cargo_lock.is_file() and not cargo_lock.is_symlink():
+        for lock_rel in cargo_lock_rels:
             try:
-                c_errs, _, _ = _sync_or_verify_lockfile_packages(
-                    _read_text_preserve_eol(cargo_lock),
-                    targets=cargo_t,
-                    mode="cargo",
-                    update=False,
-                )
-                errors.extend(c_errs)
-            except (OSError, UnicodeDecodeError) as exc:
-                errors.append(f"Cargo.lock read error: {exc}")
+                cargo_lock = _resolve_contained_path(repo_root, lock_rel, label="lockfile")
+            except ValueError as exc:
+                errors.append(str(exc))
+                continue
+            if cargo_lock.is_file():
+                try:
+                    c_errs, _, _ = _sync_or_verify_lockfile_packages(
+                        _read_text_preserve_eol(cargo_lock),
+                        targets=cargo_t,
+                        mode="cargo",
+                        update=False,
+                        lock_label=lock_rel,
+                    )
+                    errors.extend(c_errs)
+                except (OSError, UnicodeDecodeError) as exc:
+                    errors.append(f"{lock_rel} read error: {exc}")
 
-        uv_lock = repo_root / "uv.lock"
-        if uv_t and uv_lock.is_file() and not uv_lock.is_symlink():
+        for lock_rel in uv_lock_rels:
             try:
-                u_errs, _, _ = _sync_or_verify_lockfile_packages(
-                    _read_text_preserve_eol(uv_lock),
-                    targets=uv_t,
-                    mode="uv",
-                    update=False,
-                )
-                errors.extend(u_errs)
-            except (OSError, UnicodeDecodeError) as exc:
-                errors.append(f"uv.lock read error: {exc}")
+                uv_lock = _resolve_contained_path(repo_root, lock_rel, label="lockfile")
+            except ValueError as exc:
+                errors.append(str(exc))
+                continue
+            if uv_lock.is_file():
+                try:
+                    u_errs, _, _ = _sync_or_verify_lockfile_packages(
+                        _read_text_preserve_eol(uv_lock),
+                        targets=uv_t,
+                        mode="uv",
+                        update=False,
+                        lock_label=lock_rel,
+                    )
+                    errors.extend(u_errs)
+                except (OSError, UnicodeDecodeError) as exc:
+                    errors.append(f"{lock_rel} read error: {exc}")
 
         if npm_t:
             n_errs, _ = _sync_or_verify_package_lock(repo_root, npm_t, update=False)
@@ -2567,16 +3112,17 @@ def prepare_release_files(
     if not expanded_specs and not tag_only_source:
         raise ValueError("No version files configured or auto-detected.")
 
+    staged_texts: dict[Path, str] = {}
     updated_files: list[str] = []
     for spec in expanded_specs:
         rel = spec["path"]
         target = _resolve_contained_path(repo_root, rel, label="versionFiles.path")
-        if not target.is_file():
+        if target not in staged_texts and not target.is_file():
             raise FileNotFoundError(f"Configured version file not found: {rel}")
 
         file_ver = format_version_for_spec(parsed_ver["releaseVersion"], spec)
         if _spec_preserves_build_metadata(spec):
-            existing_vals = _read_spec_values(repo_root, spec)
+            existing_vals = _read_spec_values(repo_root, spec, staged_texts=staged_texts)
             resolved_build = _resolve_build_metadata_for_prepare(
                 existing_vals[0] if existing_vals else None,
                 explicit_build=explicit_build,
@@ -2587,55 +3133,57 @@ def prepare_release_files(
 
         kind = spec.get("type", "raw")
         if kind == "raw":
-            raw_existing = _read_text_preserve_eol(target)
+            raw_existing = _read_staged_or_disk(target, staged_texts)
             bom, body = _split_bom(raw_existing)
             eol = "\r\n" if "\r\n" in body else "\n"
-            _write_text_preserve_eol(target, f"{bom}{file_ver}{eol}")
+            staged_texts[target] = f"{bom}{file_ver}{eol}"
         elif kind == "json":
-            raw_text = _read_text_preserve_eol(target)
+            raw_text = _read_staged_or_disk(target, staged_texts)
             _, no_bom = _split_bom(raw_text)
             data = json.loads(no_bom)
             for key in spec.get("keys", ["version"]):
                 if not _set_json_key(data, key, file_ver):
                     raise ValueError(f"Key '{key}' not found in {rel}")
-            _write_text_preserve_eol(target, _dump_json_preserve_style(data, raw_text))
+            staged_texts[target] = _dump_json_preserve_style(data, raw_text)
         elif kind == "toml":
-            raw_text = _read_text_preserve_eol(target)
+            raw_text = _read_staged_or_disk(target, staged_texts)
             _, updated_text = _toml_read_or_update(
                 raw_text,
                 section=str(spec.get("section") or ""),
                 key=str(spec.get("key") or "version"),
                 new_value=file_ver,
             )
-            _write_text_preserve_eol(target, updated_text)
+            staged_texts[target] = updated_text
         elif kind == "yaml":
-            raw_text = _read_text_preserve_eol(target)
+            raw_text = _read_staged_or_disk(target, staged_texts)
             _, updated_text = _yaml_read_or_update(
                 raw_text,
                 key=str(spec.get("key") or "version"),
                 section=str(spec.get("section") or ""),
                 new_value=file_ver,
             )
-            _write_text_preserve_eol(target, updated_text)
+            staged_texts[target] = updated_text
         elif kind == "properties":
-            raw_text = _read_text_preserve_eol(target)
+            raw_text = _read_staged_or_disk(target, staged_texts)
             _, updated_text = _properties_read_or_update(
                 raw_text,
                 key=str(spec.get("key") or "version"),
                 new_value=file_ver,
             )
-            _write_text_preserve_eol(target, updated_text)
+            staged_texts[target] = updated_text
         elif kind == "xml":
-            raw_text = _read_text_preserve_eol(target)
+            raw_text = _read_staged_or_disk(target, staged_texts)
             _, updated_text = _xml_read_or_update(
                 raw_text,
                 tag=str(spec.get("tag") or ""),
                 xpath=str(spec.get("xpath") or ""),
                 new_value=file_ver,
             )
-            _write_text_preserve_eol(target, updated_text)
+            staged_texts[target] = updated_text
         elif kind == "regex":
-            raw_text = _read_text_preserve_eol(target)
+            if not isinstance(spec.get("replacement"), str):
+                raise ValueError(f"Missing string 'replacement' for regex spec {rel}.")
+            raw_text = _read_staged_or_disk(target, staged_texts)
             bom, body = _split_bom(raw_text)
             pattern = re.compile(spec["pattern"])
             matches = list(pattern.finditer(body))
@@ -2646,46 +3194,56 @@ def prepare_release_files(
                 raise ValueError(f"Pattern did not match in {rel}.")
             replacement = spec["replacement"].replace("{version}", file_ver)
             updated_body = pattern.sub(replacement, body)
-            _write_text_preserve_eol(target, bom + updated_body)
+            staged_texts[target] = bom + updated_body
         else:
             raise ValueError(f"Unsupported versionFiles type '{kind}' for {rel}.")
         updated_files.append(rel)
 
-    # Sync root lockfiles (Cargo.lock, uv.lock, package-lock.json) unless disabled
+    # Stage lockfiles (Cargo.lock, uv.lock, package-lock.json across root & managed subdirs) unless disabled
     if expanded_specs and cfg.get("syncLockfiles", True) is not False:
-        cargo_t, uv_t, npm_t = _collect_managed_lockfile_targets(
+        cargo_t, cargo_lock_rels, uv_t, uv_lock_rels, npm_t = _collect_managed_lockfile_targets(
             repo_root,
             expanded_specs,
             canonical_release_ver=parsed_ver["releaseVersion"],
             prerelease_mode=prerelease_mode,
             base_ver=parsed_ver["baseVersion"],
+            staged_texts=staged_texts,
         )
-        cargo_lock = repo_root / "Cargo.lock"
-        if cargo_t and cargo_lock.is_file() and not cargo_lock.is_symlink():
-            _, new_cargo_lock, changed = _sync_or_verify_lockfile_packages(
-                _read_text_preserve_eol(cargo_lock),
-                targets=cargo_t,
-                mode="cargo",
-                update=True,
-            )
-            if changed:
-                _write_text_preserve_eol(cargo_lock, new_cargo_lock)
-                updated_files.append("Cargo.lock")
+        for lock_rel in cargo_lock_rels:
+            cargo_lock = _resolve_contained_path(repo_root, lock_rel, label="lockfile")
+            if cargo_lock in staged_texts or cargo_lock.is_file():
+                _, new_cargo_lock, changed = _sync_or_verify_lockfile_packages(
+                    _read_staged_or_disk(cargo_lock, staged_texts),
+                    targets=cargo_t,
+                    mode="cargo",
+                    update=True,
+                    lock_label=lock_rel,
+                )
+                if changed:
+                    staged_texts[cargo_lock] = new_cargo_lock
+                    updated_files.append(lock_rel)
 
-        uv_lock = repo_root / "uv.lock"
-        if uv_t and uv_lock.is_file() and not uv_lock.is_symlink():
-            _, new_uv_lock, changed = _sync_or_verify_lockfile_packages(
-                _read_text_preserve_eol(uv_lock),
-                targets=uv_t,
-                mode="uv",
-                update=True,
-            )
-            if changed:
-                _write_text_preserve_eol(uv_lock, new_uv_lock)
-                updated_files.append("uv.lock")
+        for lock_rel in uv_lock_rels:
+            uv_lock = _resolve_contained_path(repo_root, lock_rel, label="lockfile")
+            if uv_lock in staged_texts or uv_lock.is_file():
+                _, new_uv_lock, changed = _sync_or_verify_lockfile_packages(
+                    _read_staged_or_disk(uv_lock, staged_texts),
+                    targets=uv_t,
+                    mode="uv",
+                    update=True,
+                    lock_label=lock_rel,
+                )
+                if changed:
+                    staged_texts[uv_lock] = new_uv_lock
+                    updated_files.append(lock_rel)
 
         if npm_t:
-            _, npm_touched = _sync_or_verify_package_lock(repo_root, npm_t, update=True)
+            _, npm_touched = _sync_or_verify_package_lock(
+                repo_root,
+                npm_t,
+                update=True,
+                staged_texts=staged_texts,
+            )
             updated_files.extend(npm_touched)
 
     base_ver = parsed_ver["baseVersion"]
@@ -2694,8 +3252,8 @@ def prepare_release_files(
     changelog_path = _resolve_contained_path(repo_root, changelog_rel, label="changelog")
     changelog_created = False
 
-    if changelog_path.is_file():
-        raw_cl = _read_text_preserve_eol(changelog_path)
+    if changelog_path in staged_texts or changelog_path.is_file():
+        raw_cl = _read_staged_or_disk(changelog_path, staged_texts)
         has_section = (
             extract_changelog_section(raw_cl, base_ver) is not None
             or extract_changelog_section(raw_cl, rel_ver) is not None
@@ -2707,19 +3265,22 @@ def prepare_release_files(
                 effective_date=effective_date,
                 tag_prefix=tag_prefix,
             )
-            _write_text_preserve_eol(changelog_path, new_cl)
+            staged_texts[changelog_path] = new_cl
             updated_files.append(changelog_rel)
             changelog_created = needs_placeholder
     else:
-        _write_text_preserve_eol(
-            changelog_path,
-            f"# Changelog\n\n## Unreleased\n\n## {base_ver} - {effective_date}\n\n- {CHANGELOG_PLACEHOLDER}\n",
+        staged_texts[changelog_path] = (
+            f"# Changelog\n\n## Unreleased\n\n## {base_ver} - {effective_date}\n\n- {CHANGELOG_PLACEHOLDER}\n"
         )
         updated_files.append(changelog_rel)
         changelog_created = True
 
+    # Flush all staged file updates to disk only after every check and transformation succeeded
+    for target_path, content in staged_texts.items():
+        _write_text_preserve_eol(target_path, content)
+
     deduped_files = list(dict.fromkeys(updated_files))
-    return {"updatedFiles": deduped_files, "changelogCreated": changelog_created}
+    return {"updatedFiles": deduped_files, "changelogCreated": changelog_created, "tagPrefix": tag_prefix}
 
 
 def build_version_manifest(
@@ -2820,10 +3381,11 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     if args.write_config:
         out_path = args.config.resolve() if args.config else (repo_root / "release.config.json")
         if out_path.exists() and not args.force:
-            print(
-                f"Refusing to overwrite existing {out_path} (pass --force to overwrite).",
-                file=sys.stderr,
-            )
+            msg = f"Refusing to overwrite existing {out_path} (pass --force to overwrite)."
+            if args.json:
+                print(json.dumps({"ok": False, "errors": [msg]}, ensure_ascii=False, indent=2))
+            else:
+                print(msg, file=sys.stderr)
             return 1
         _write_json_atomic(out_path, report["suggestedConfig"])
         report["writtenConfigPath"] = str(out_path)
@@ -2848,16 +3410,27 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 
 def cmd_prepare(args: argparse.Namespace) -> int:
     repo_root = args.repo.resolve()
-    if (repo_root / ".git").exists():
+    hint_prefix = ""
+    try:
+        cfg_for_hint = load_release_config(repo_root, args.config)
+        if isinstance(cfg_for_hint, dict):
+            hint_prefix = str(cfg_for_hint.get("tagPrefix") or "")
+    except (OSError, UnicodeDecodeError, ValueError):
+        hint_prefix = ""
+
+    if _is_inside_git_worktree(repo_root):
         branch = _git_current_branch(repo_root)
         if not args.allow_main and branch in ("main", "master"):
             print(
                 f"Refusing to prepare a release directly on '{branch}'. Create a release branch first:\n"
-                f"  git checkout -b release/v{args.version}",
+                f"  git checkout -b release/{hint_prefix}v{args.version}",
                 file=sys.stderr,
             )
             return 1
-        dirty = _git_output(repo_root, "status", "--porcelain")
+        try:
+            dirty = _git_output(repo_root, "status", "--porcelain")
+        except (OSError, subprocess.CalledProcessError):
+            dirty = ""
         if not args.allow_dirty and dirty:
             print("Working tree has uncommitted changes. Commit or stash first (or pass --allow-dirty).", file=sys.stderr)
             return 1
@@ -2871,12 +3444,14 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         bump_build=bool(args.bump_build),
     )
     parsed = parse_target_version(args.version)
-    print(f"Updated {len(res['updatedFiles'])} file(s) for v{parsed['releaseVersion']}:")
+    effective_tag_prefix = str(res.get("tagPrefix") or "")
+    full_tag = f"{effective_tag_prefix}v{parsed['releaseVersion']}"
+    print(f"Updated {len(res['updatedFiles'])} file(s) for {full_tag}:")
     for rel in res["updatedFiles"]:
         print(f"  - {rel}")
     if res["changelogCreated"]:
         print(f"\nNext: fill in release highlights under '## {parsed['baseVersion']}' in CHANGELOG.md, then run:")
-        print(f"  python3 {Path(__file__).name} verify --repo {repo_root} --tag v{parsed['releaseVersion']}")
+        print(f"  python3 {Path(__file__).name} verify --repo {repo_root} --tag {full_tag}")
     return 0
 
 
@@ -2890,7 +3465,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     )
     if not result["ok"]:
         if args.json:
-            print(json.dumps(result, indent=2), file=sys.stderr)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
         else:
             print("Release metadata verification failed:", file=sys.stderr)
             for err in result["errors"]:
@@ -2898,73 +3473,85 @@ def cmd_verify(args: argparse.Namespace) -> int:
         return 1
 
     info = result["releaseInfo"]
-    if args.write_version_manifest:
-        manifest = build_version_manifest(
-            result,
-            allow_prerelease=bool(args.allow_prerelease_manifest),
-            published_at=args.published_at or "",
-        )
-        _write_json_atomic(Path(args.write_version_manifest), manifest)
+    try:
+        if args.write_version_manifest:
+            manifest = build_version_manifest(
+                result,
+                allow_prerelease=bool(args.allow_prerelease_manifest),
+                published_at=args.published_at or "",
+            )
+            _write_json_atomic(Path(args.write_version_manifest), manifest)
 
-    if args.write_notes:
-        notes = format_release_notes(
-            base_version=info["baseVersion"],
-            release_version=info["releaseVersion"],
-            is_prerelease=info["isPrerelease"],
-            changelog_body=result["changelog"]["body"],
-            archive_prefix=result["config"]["archivePrefix"],
-            repo_slug=result["config"]["repoSlug"],
-            tag=info["tag"],
-        )
-        notes_path = Path(args.write_notes)
-        _write_text_preserve_eol(notes_path, notes)
+        if args.write_notes:
+            notes = format_release_notes(
+                base_version=info["baseVersion"],
+                release_version=info["releaseVersion"],
+                is_prerelease=info["isPrerelease"],
+                changelog_body=result["changelog"]["body"],
+                archive_prefix=result["config"]["archivePrefix"],
+                repo_slug=result["config"]["repoSlug"],
+                tag=info["tag"],
+                tag_prefix=info.get("tagPrefix", ""),
+            )
+            notes_path = Path(args.write_notes)
+            _write_text_preserve_eol(notes_path, notes)
 
-    pre_channel = info.get("prereleaseType") or "stable"
-    npm_dist_tag = info.get("npmDistTag") or ("next" if info["isPrerelease"] else "latest")
-    build_meta = result.get("buildMetadata") or ""
+        pre_channel = info.get("prereleaseType") or "stable"
+        npm_dist_tag = info.get("npmDistTag") or ("next" if info["isPrerelease"] else "latest")
+        build_meta = result.get("buildMetadata") or ""
+        archive_prefix = result["config"].get("archivePrefix") or ""
 
-    if args.github_env:
-        env_path = Path(args.github_env)
-        env_path.parent.mkdir(parents=True, exist_ok=True)
-        env_lines = [
-            f"BASE_VERSION={_sanitize_env_val(info['baseVersion'])}",
-            f"RELEASE_VERSION={_sanitize_env_val(info['releaseVersion'])}",
-            f"PEP440_VERSION={_sanitize_env_val(info['pep440Version'])}",
-            f"RELEASE_TAG={_sanitize_env_val(info['tag'])}",
-            f"TAG_PREFIX={_sanitize_env_val(info['tagPrefix'])}",
-            f"PRERELEASE_MODE={_sanitize_env_val(result['config']['prereleaseMode'])}",
-            f"IS_PRERELEASE={'true' if info['isPrerelease'] else 'false'}",
-            f"PRERELEASE_CHANNEL={_sanitize_env_val(pre_channel)}",
-            f"NPM_DIST_TAG={_sanitize_env_val(npm_dist_tag)}",
-            f"RELEASE_TITLE={_sanitize_env_val(info['title'])}",
-            f"BUILD_METADATA={_sanitize_env_val(build_meta)}",
-            "",
-        ]
-        with open(env_path, "a", encoding="utf-8") as handle:
-            handle.write("\n".join(env_lines))
+        if args.github_env:
+            env_path = Path(args.github_env)
+            env_path.parent.mkdir(parents=True, exist_ok=True)
+            env_lines = [
+                f"BASE_VERSION={_sanitize_env_val(info['baseVersion'])}",
+                f"RELEASE_VERSION={_sanitize_env_val(info['releaseVersion'])}",
+                f"PEP440_VERSION={_sanitize_env_val(info['pep440Version'])}",
+                f"RELEASE_TAG={_sanitize_env_val(info['tag'])}",
+                f"TAG_PREFIX={_sanitize_env_val(info['tagPrefix'])}",
+                f"PRERELEASE_MODE={_sanitize_env_val(result['config']['prereleaseMode'])}",
+                f"IS_PRERELEASE={'true' if info['isPrerelease'] else 'false'}",
+                f"PRERELEASE_CHANNEL={_sanitize_env_val(pre_channel)}",
+                f"NPM_DIST_TAG={_sanitize_env_val(npm_dist_tag)}",
+                f"RELEASE_TITLE={_sanitize_env_val(info['title'])}",
+                f"BUILD_METADATA={_sanitize_env_val(build_meta)}",
+                f"ARCHIVE_PREFIX={_sanitize_env_val(archive_prefix)}",
+                "",
+            ]
+            with open(env_path, "a", encoding="utf-8") as handle:
+                handle.write("\n".join(env_lines))
 
-    if args.github_output:
-        out_path = Path(args.github_output)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_lines = [
-            f"base_version={_sanitize_env_val(info['baseVersion'])}",
-            f"release_version={_sanitize_env_val(info['releaseVersion'])}",
-            f"pep440_version={_sanitize_env_val(info['pep440Version'])}",
-            f"release_tag={_sanitize_env_val(info['tag'])}",
-            f"tag_prefix={_sanitize_env_val(info['tagPrefix'])}",
-            f"prerelease_mode={_sanitize_env_val(result['config']['prereleaseMode'])}",
-            f"is_prerelease={'true' if info['isPrerelease'] else 'false'}",
-            f"prerelease_channel={_sanitize_env_val(pre_channel)}",
-            f"npm_dist_tag={_sanitize_env_val(npm_dist_tag)}",
-            f"release_title={_sanitize_env_val(info['title'])}",
-            f"build_metadata={_sanitize_env_val(build_meta)}",
-            "",
-        ]
-        with open(out_path, "a", encoding="utf-8") as handle:
-            handle.write("\n".join(out_lines))
+        if args.github_output:
+            out_path = Path(args.github_output)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_lines = [
+                f"base_version={_sanitize_env_val(info['baseVersion'])}",
+                f"release_version={_sanitize_env_val(info['releaseVersion'])}",
+                f"pep440_version={_sanitize_env_val(info['pep440Version'])}",
+                f"release_tag={_sanitize_env_val(info['tag'])}",
+                f"tag_prefix={_sanitize_env_val(info['tagPrefix'])}",
+                f"prerelease_mode={_sanitize_env_val(result['config']['prereleaseMode'])}",
+                f"is_prerelease={'true' if info['isPrerelease'] else 'false'}",
+                f"prerelease_channel={_sanitize_env_val(pre_channel)}",
+                f"npm_dist_tag={_sanitize_env_val(npm_dist_tag)}",
+                f"release_title={_sanitize_env_val(info['title'])}",
+                f"build_metadata={_sanitize_env_val(build_meta)}",
+                f"archive_prefix={_sanitize_env_val(archive_prefix)}",
+                "",
+            ]
+            with open(out_path, "a", encoding="utf-8") as handle:
+                handle.write("\n".join(out_lines))
+    except (ValueError, OSError) as exc:
+        err_payload = {**result, "ok": False, "errors": [*result["errors"], str(exc)]}
+        if args.json:
+            print(json.dumps(err_payload, ensure_ascii=False, indent=2))
+        else:
+            print(str(exc), file=sys.stderr)
+        return 1
 
     if args.json:
-        print(json.dumps(result, indent=2))
+        print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         mode = "pre-release" if info["isPrerelease"] else "stable"
         print(f"Release metadata verified: {info['tag']} ({mode}, base version {info['baseVersion']}).")
@@ -2980,16 +3567,32 @@ def cmd_emit_manifest(args: argparse.Namespace) -> int:
         tag_prefix=args.tag_prefix,
     )
     if not result["ok"]:
-        print("Release metadata verification failed:", file=sys.stderr)
-        for err in result["errors"]:
-            print(f"  - {err}", file=sys.stderr)
+        if args.json:
+            print(
+                json.dumps(
+                    {"ok": False, "errors": result["errors"]},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print("Release metadata verification failed:", file=sys.stderr)
+            for err in result["errors"]:
+                print(f"  - {err}", file=sys.stderr)
         return 1
-    manifest = build_version_manifest(
-        result,
-        allow_prerelease=bool(args.allow_prerelease),
-        published_at=args.published_at or "",
-    )
-    _write_json_atomic(Path(args.output), manifest)
+    try:
+        manifest = build_version_manifest(
+            result,
+            allow_prerelease=bool(args.allow_prerelease),
+            published_at=args.published_at or "",
+        )
+        _write_json_atomic(Path(args.output), manifest)
+    except (ValueError, OSError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "errors": [str(exc)]}, ensure_ascii=False, indent=2))
+        else:
+            print(str(exc), file=sys.stderr)
+        return 1
     if args.json:
         print(json.dumps(manifest, ensure_ascii=False, indent=2))
     else:
@@ -3068,7 +3671,10 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_emit_manifest(args)
         return cmd_verify(args)
     except Exception as exc:
-        print(str(exc), file=sys.stderr)
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "errors": [str(exc)]}, ensure_ascii=False, indent=2))
+        else:
+            print(str(exc), file=sys.stderr)
         return 1
 
 

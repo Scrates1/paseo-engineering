@@ -31,11 +31,14 @@ git ls-remote --tags https://github.com/actions/attest-build-provenance refs/tag
            release_version: ${{ steps.meta.outputs.release_version }}
            pep440_version: ${{ steps.meta.outputs.pep440_version }}
            release_tag: ${{ steps.meta.outputs.release_tag }}
+           tag_prefix: ${{ steps.meta.outputs.tag_prefix }}
            prerelease_mode: ${{ steps.meta.outputs.prerelease_mode }}
            is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+           prerelease_channel: ${{ steps.meta.outputs.prerelease_channel }}
            npm_dist_tag: ${{ steps.meta.outputs.npm_dist_tag }}
            release_title: ${{ steps.meta.outputs.release_title }}
            build_metadata: ${{ steps.meta.outputs.build_metadata }}
+           archive_prefix: ${{ steps.meta.outputs.archive_prefix }}
          steps:
            - uses: actions/checkout@<40-hex-sha> # v6
              with:
@@ -48,7 +51,7 @@ git ls-remote --tags https://github.com/actions/attest-build-provenance refs/tag
                  --github-output "${GITHUB_OUTPUT}"
      ```
    - Run full test suites, lockfile parity checks, dependency audits, privacy checks, and assert `git status --porcelain --ignore-submodules=none` is empty after build.
-   - Inside single-job or per-job `publish` steps, `--write-notes "${RUNNER_TEMP}/release-notes.md"` and `--github-env "${GITHUB_ENV}"` export uppercase `BASE_VERSION`, `RELEASE_VERSION`, `PEP440_VERSION`, `RELEASE_TAG`, `TAG_PREFIX`, `PRERELEASE_MODE`, `IS_PRERELEASE`, `PRERELEASE_CHANNEL`, `NPM_DIST_TAG`, `RELEASE_TITLE`, and `BUILD_METADATA`.
+   - Inside single-job or per-job `publish` steps, `--write-notes "${RUNNER_TEMP}/release-notes.md"` and `--github-env "${GITHUB_ENV}"` export uppercase `BASE_VERSION`, `RELEASE_VERSION`, `PEP440_VERSION`, `RELEASE_TAG`, `TAG_PREFIX`, `PRERELEASE_MODE`, `IS_PRERELEASE`, `PRERELEASE_CHANNEL`, `NPM_DIST_TAG`, `RELEASE_TITLE`, `BUILD_METADATA`, and `ARCHIVE_PREFIX`.
 
 ---
 
@@ -109,9 +112,9 @@ git ls-remote --tags https://github.com/actions/attest-build-provenance refs/tag
 - **Floating Tag Isolation**: Never move `:latest`, `:X`, or `:X.Y` on a pre-release tag:
   ```yaml
   tags: |
-    type=semver,pattern={{version}},value=${{ env.RELEASE_TAG }}
-    type=semver,pattern={{major}}.{{minor}},value=${{ env.RELEASE_TAG }},enable=${{ env.IS_PRERELEASE == 'false' }}
-    type=semver,pattern={{major}},value=${{ env.RELEASE_TAG }},enable=${{ env.IS_PRERELEASE == 'false' }}
+    type=semver,pattern={{version}},value=v${{ env.RELEASE_VERSION }}
+    type=semver,pattern={{major}}.{{minor}},value=v${{ env.RELEASE_VERSION }},enable=${{ env.IS_PRERELEASE == 'false' }}
+    type=semver,pattern={{major}},value=v${{ env.RELEASE_VERSION }},enable=${{ env.IS_PRERELEASE == 'false' }}
     type=raw,value=latest,enable=${{ env.IS_PRERELEASE == 'false' }}
   ```
 - Attest the pushed multi-arch manifest digest (`subject-name` + `subject-digest`, `push-to-registry: true`). For Helm charts, sync both `version` and `appVersion` in `Chart.yaml`.
