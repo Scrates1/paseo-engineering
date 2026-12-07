@@ -98,6 +98,7 @@ class PrivacyScannerTest(unittest.TestCase):
             [sys.executable, str(script), "--repo", str(REPO_ROOT), "--json"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=False,
         )
         self.assertEqual(res.returncode, 0, f"stderr={res.stderr}\nstdout={res.stdout}")
@@ -1837,6 +1838,7 @@ class ShowcaseVerifierTest(unittest.TestCase):
             [sys.executable, str(script), "--repo", str(REPO_ROOT), "--json"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=False,
         )
         self.assertEqual(res.returncode, 0, f"stderr={res.stderr}\nstdout={res.stdout}")

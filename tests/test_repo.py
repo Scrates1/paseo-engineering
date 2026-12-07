@@ -204,7 +204,7 @@ class RepoValidationTest(unittest.TestCase):
                 self.assertEqual(prompt.count("<!-- paseo-engineering:start -->"), 1)
                 self.assertEqual(prompt.count("<!-- paseo-engineering:end -->"), 1)
                 self.assertIn("<!-- paseo-shared:start -->\nexisting shared rule\n<!-- paseo-shared:end -->", prompt)
-                self.assertIn(str(canonical), prompt)
+                self.assertIn(str(canonical.resolve()), prompt)
 
                 profile_ids = [p["id"] for p in updated["daemon"]["agentProfiles"]]
                 self.assertEqual(len(profile_ids), len(set(profile_ids)))

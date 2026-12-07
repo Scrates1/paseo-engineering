@@ -69,7 +69,7 @@ def list_target_files(repo_root: Path, include_untracked: bool) -> list[str]:
         cmd = ["git", "-C", str(repo_root), "ls-files"]
         if include_untracked:
             cmd.extend(["--cached", "--others", "--exclude-standard"])
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", check=False)
         if res.returncode == 0:
             return [line for line in res.stdout.splitlines() if line.strip()]
 
