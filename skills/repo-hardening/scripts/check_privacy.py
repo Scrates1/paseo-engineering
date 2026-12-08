@@ -24,12 +24,13 @@ SENSITIVE_PATH_RE = re.compile(
 
 # Built from small segments so this scanner file never self-triggers external pattern checks.
 PRIVATE_KEY_HEADER_RE = re.compile(
-    r"-----" + r"BEGIN ((OPENSSH|RSA|DSA|EC|ENCRYPTED) )?PRIVATE KEY-----"
+    r"-----" + r"BEGIN (?:(?:OPENSSH|RSA|DSA|EC|ENCRYPTED|PGP) )?PRIVATE KEY(?: BLOCK)?-----"
 )
 TOKEN_PATTERNS = [
     ("private_key_header", PRIVATE_KEY_HEADER_RE),
     ("openai_key", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b")),
     ("github_token", re.compile(r"\bgh" + r"[pousr]_[A-Za-z0-9_]{20,}\b")),
+    ("github_fine_grained_pat", re.compile(r"\bgithub" + r"_pat_[A-Za-z0-9_]{20,}\b")),
     ("gitlab_token", re.compile(r"\bgl" + r"pat-[A-Za-z0-9_-]{12,}\b")),
     ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     (
@@ -46,8 +47,14 @@ PRIVATE_IPV4_RE = re.compile(
     r")([^0-9]|$)"
 )
 
-ABS_HOME_PATH_RE = re.compile(
+POSIX_HOME_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9])/(?:Users|home|data)/[A-Za-z0-9._-]+/"
+)
+WIN_HOME_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9])[A-Za-z]:(?:\\+|/)Users(?:\\+|/)"
+    r"(?!(?:Public|Default|Default User|All Users|Administrator|ContainerAdministrator|WDAGUtilityAccount|"
+    r"runneradmin|RUNNER~\d+|developer|user|username|example|test|demo)(?:\\+|/))"
+    r"[A-Za-z0-9][A-Za-z0-9._-]*(?:\\+|/)"
 )
 
 BINARY_EXTENSIONS = {
@@ -56,28 +63,55 @@ BINARY_EXTENSIONS = {
     ".woff", ".woff2", ".ttf", ".eot", ".pyc", ".pyo",
 }
 
-DEFAULT_EXCLUDES = {
+# Exempted from filename-only `sensitive_path`, while file contents are STILL scanned for real secrets/IPs/paths.
+SAFE_TEMPLATE_FILENAMES = {
     ".env.example",
     ".env.sample",
     ".env.template",
 }
 
+SKIPPED_WALK_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv"}
+
+
+def _is_contained_regular_file(path: Path, repo_root: Path) -> bool:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        resolved_root = repo_root.resolve()
+        resolved_file = path.resolve()
+        return resolved_file == resolved_root or resolved_root in resolved_file.parents
+    except OSError:
+        return False
+
 
 def list_target_files(repo_root: Path, include_untracked: bool) -> list[str]:
+    repo_root = repo_root.resolve()
     git_dir = repo_root / ".git"
     if git_dir.exists():
-        cmd = ["git", "-C", str(repo_root), "ls-files"]
+        cmd = ["git", "-C", str(repo_root), "ls-files", "-z"]
         if include_untracked:
             cmd.extend(["--cached", "--others", "--exclude-standard"])
-        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", check=False)
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", check=False)
         if res.returncode == 0:
-            return [line for line in res.stdout.splitlines() if line.strip()]
+            entries = [item for item in res.stdout.split("\0") if item]
+            # Deduplicate (`--cached` + `--others` is disjoint, but keep deterministic order)
+            seen: set[str] = set()
+            ordered: list[str] = []
+            for entry in entries:
+                if entry not in seen:
+                    seen.add(entry)
+                    ordered.append(entry)
+            return ordered
 
     files: list[str] = []
     for path in repo_root.rglob("*"):
-        if not path.is_file():
+        try:
+            rel_parts = path.relative_to(repo_root).parts
+        except ValueError:
             continue
-        if any(part in {".git", "node_modules", "__pycache__", ".venv", "venv"} for part in path.parts):
+        if any(part in SKIPPED_WALK_DIRS for part in rel_parts):
+            continue
+        if not _is_contained_regular_file(path, repo_root):
             continue
         files.append(path.relative_to(repo_root).as_posix())
     return sorted(files)
@@ -91,24 +125,26 @@ def scan_repository(
     allow_home_paths: bool = False,
     exclude_paths: set[str] | None = None,
 ) -> dict:
-    excludes = set(DEFAULT_EXCLUDES)
+    repo_root = repo_root.resolve()
+    user_excludes: set[str] = set()
     if exclude_paths:
         for raw_exclude in exclude_paths:
             cleaned = raw_exclude.strip().replace("\\", "/")
             while cleaned.startswith("./"):
                 cleaned = cleaned[2:]
             if cleaned:
-                excludes.add(cleaned)
+                user_excludes.add(cleaned)
 
     findings: list[dict] = []
     rel_files = list_target_files(repo_root, include_untracked=include_untracked)
 
     for rel in rel_files:
         norm_rel = rel.replace("\\", "/")
-        if norm_rel in excludes or Path(norm_rel).name in DEFAULT_EXCLUDES:
+        if norm_rel in user_excludes:
             continue
 
-        if SENSITIVE_PATH_RE.search(norm_rel):
+        is_safe_template = Path(norm_rel).name.lower() in SAFE_TEMPLATE_FILENAMES
+        if not is_safe_template and SENSITIVE_PATH_RE.search(norm_rel):
             findings.append({
                 "path": norm_rel,
                 "line": 0,
@@ -118,16 +154,20 @@ def scan_repository(
             continue
 
         full_path = repo_root / norm_rel
-        if not full_path.is_file() or full_path.suffix.lower() in BINARY_EXTENSIONS:
+        if not _is_contained_regular_file(full_path, repo_root) or full_path.suffix.lower() in BINARY_EXTENSIONS:
             continue
 
         try:
             raw_bytes = full_path.read_bytes()
         except OSError:
             continue
-        if b"\x00" in raw_bytes[:4096]:
-            continue
-        text = raw_bytes.decode("utf-8", errors="ignore")
+
+        if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+            text = raw_bytes.decode("utf-16", errors="ignore")
+        else:
+            if b"\x00" in raw_bytes[:4096]:
+                continue
+            text = raw_bytes.decode("utf-8", errors="ignore")
 
         for lineno, line in enumerate(text.splitlines(), start=1):
             for rule_name, pattern in TOKEN_PATTERNS:
@@ -145,7 +185,7 @@ def scan_repository(
                     "rule": "private_ipv4",
                     "detail": "Possible machine-specific RFC 1918 private IPv4 address (use RFC 5737 doc IPs instead).",
                 })
-            if not allow_home_paths and ABS_HOME_PATH_RE.search(line):
+            if not allow_home_paths and (POSIX_HOME_PATH_RE.search(line) or WIN_HOME_PATH_RE.search(line)):
                 findings.append({
                     "path": norm_rel,
                     "line": lineno,
@@ -182,7 +222,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.json:
-        print(json.dumps(result, indent=2))
+        print(json.dumps(result, ensure_ascii=False, indent=2))
     elif result["ok"]:
         print(f"Privacy checks passed ({result['scannedFiles']} file(s) scanned).")
     else:

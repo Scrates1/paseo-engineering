@@ -58,6 +58,8 @@ jobs:
               "paseo-engineering/README.zh-CN.md",
               "paseo-engineering/profiles.json",
               "paseo-engineering/profiles.zh-CN.json",
+              "paseo-engineering/profiles/paseo-profiles.en.json",
+              "paseo-engineering/profiles/paseo-profiles.zh-CN.json",
               "paseo-engineering/scripts/install.py",
               "paseo-engineering/skills/paseo-engineering/SKILL.md",
               "paseo-engineering/skills/paseo-engineering/scripts/flow.py",

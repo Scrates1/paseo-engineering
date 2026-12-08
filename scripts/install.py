@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 SKILL_NAME = "paseo-engineering"
@@ -117,22 +118,29 @@ def upsert_profiles(existing: list[dict] | None, managed: list[dict]) -> list[di
 
 
 def write_file_atomic_mode(path: Path, content: str, mode: int) -> None:
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    fd = os.open(str(tmp_path), flags, mode)
+    if path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlinked target: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_raw = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_raw)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
     except Exception:
         if tmp_path.exists():
             tmp_path.unlink()
         raise
-    tmp_path.replace(path)
 
 
 def update_paseo_config(paseo_home: Path, skill_md_path: Path, lang: str, dry_run: bool) -> bool:
     cfg_path = paseo_home / "config.json"
+    if cfg_path.is_symlink():
+        print(f"Error: {cfg_path} is a symlink; refusing to modify symlinked config.json.", file=sys.stderr)
+        return False
     if not cfg_path.is_file():
         print(f"Paseo config not found at {cfg_path}; skipping config.json update (skill files still installed).")
         return False

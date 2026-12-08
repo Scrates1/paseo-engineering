@@ -53,7 +53,9 @@ FORBIDDEN_PATTERNS = [
     re.compile(r"(?<![A-Za-z0-9])/(?:Users|home|data)/[A-Za-z0-9._-]+/"),
     re.compile(r"\b192\.168\.\d{1,3}\.\d{1,3}\b"),
     re.compile(r"\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b"),
+    re.compile(r"\b172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{16,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
     re.compile(r"\bglpat-[A-Za-z0-9_-]{12,}\b"),
 ]
 
@@ -115,6 +117,7 @@ class RepoValidationTest(unittest.TestCase):
             "mount /" + "data/runner/cache",
             "host 192.168" + ".10.25",
             "secret ghp_" + ("A" * 28),
+            "fine_pat github" + "_pat_" + ("B" * 24),
         ]:
             self.assertTrue(scan_text_violations(bad), f"Scanner failed to flag: {bad}")
 
@@ -335,10 +338,19 @@ class RepoValidationTest(unittest.TestCase):
 
         uses_re = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)", re.MULTILINE)
         sha_re = re.compile(r"^[^@]+@[0-9a-f]{40}$")
-        for wf in sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")):
+        wf_files = sorted(
+            p for p in (REPO_ROOT / ".github" / "workflows").glob("*")
+            if p.is_file() and p.suffix.lower() in (".yml", ".yaml")
+        )
+        self.assertGreater(len(wf_files), 0)
+        for wf in wf_files:
             raw = wf.read_text(encoding="utf-8")
             rel = wf.relative_to(REPO_ROOT)
-            self.assertRegex(raw, r"(?m)^permissions:\s*\n\s+contents:\s*read\b", f"Missing least-privilege permissions in {rel}")
+            self.assertRegex(
+                raw,
+                r"(?m)^permissions:\s*(?:\{\s*\}|\{\s*contents:\s*read\s*\}|\n\s+contents:\s*read\b)",
+                f"Missing least-privilege permissions in {rel}",
+            )
             self.assertIn("timeout-minutes:", raw, f"Missing timeout-minutes in {rel}")
             matches = list(uses_re.finditer(raw))
             self.assertGreater(len(matches), 0, f"Expected at least one uses: step in {rel}")
@@ -348,11 +360,15 @@ class RepoValidationTest(unittest.TestCase):
                 if ref.startswith(("./", "docker://")):
                     continue
                 self.assertRegex(ref, sha_re, f"Unpinned GitHub Action '{ref}' in {rel}")
-                if ref.startswith("actions/checkout@"):
+                if ref.lower().startswith("actions/checkout@"):
                     checkout_count += 1
             if checkout_count:
+                persist_false_hits = re.findall(
+                    r"(?m)(?:^\s*persist-credentials:\s*false\b|\{[^}\n]*\bpersist-credentials:\s*false\b)",
+                    raw,
+                )
                 self.assertEqual(
-                    len(re.findall(r"(?m)^\s*persist-credentials:\s*false\b", raw)),
+                    len(persist_false_hits),
                     checkout_count,
                     f"Every actions/checkout in {rel} must set persist-credentials: false",
                 )

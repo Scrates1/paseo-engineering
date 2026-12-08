@@ -39,7 +39,7 @@
       "provider": "antigravity",
       "model": "claude-opus-5-5-high",
       "modeId": "full-access",
-      "notes": "物理绑定独立 Git worktree (--cwd) 与隔离包缓存：首步先动态实证根因假设（推翻则带数据退单重诊），再完成源头实现、反例测试（或轻量探针）并在隔离分支提交。"
+      "notes": "物理绑定独立 Git worktree (--workspace + --cwd) 与隔离包缓存：首步先动态实证根因假设（推翻则带数据退单重诊），再完成源头实现、反例测试（或轻量探针）并在隔离分支提交。"
     },
     {
       "id": "paseo_eng_reviewer_gemini",
@@ -56,7 +56,7 @@
       "model": "gpt-6.1-sol",
       "modeId": "full-access",
       "thinkingOptionId": "high",
-      "notes": "物理绑定独立 Git worktree (--cwd) 与隔离包缓存：先验证根因假设，再执行源头修复与反例单测、完成分支提交并返回原始验证证据。"
+      "notes": "物理绑定独立 Git worktree (--workspace + --cwd) 与隔离包缓存：先验证根因假设，再执行源头修复与反例单测、完成分支提交并返回原始验证证据。"
     },
     {
       "id": "paseo_eng_reviewer_codex",

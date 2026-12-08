@@ -174,6 +174,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@<40-char-sha>
+        with:
+          persist-credentials: false
       - name: Setup Pages
         uses: actions/configure-pages@<40-char-sha>
       - name: Upload artifact

@@ -17,15 +17,16 @@ git ls-remote --tags https://github.com/actions/attest-build-provenance refs/tag
 1. **Tag Trigger & Non-Cancelling Concurrency**:
    - Trigger on `on: push: tags: ['v*']` (or `['sdk/v*']` / `['*-v*']` matching `tagPrefix`).
    - Use `concurrency: { group: release-${{ github.ref }}, cancel-in-progress: false }`—**never** set `cancel-in-progress: true` on publish workflows (cancelling mid-publish leaves registries half-published).
-2. **Hardened `actions/checkout` & Least-Privilege Permissions**:
-   - Always pass `persist-credentials: false` on `actions/checkout` so `GITHUB_TOKEN` is never written to `.git/config` where build scripts or third-party package hooks could read it (add `fetch-depth: 0` if running `git describe` or branch ancestry checks).
-   - Set top-level `permissions: contents: read`. Elevate permissions (`contents: write`, `packages: write`, `id-token: write`, `attestations: write`) **only** on the narrowest publish job(s) gated by `needs: [validate]`.
+2. **Hardened `actions/checkout`, Explicit `timeout-minutes` & Least-Privilege Permissions**:
+   - Always pass `persist-credentials: false` on `actions/checkout` so `GITHUB_TOKEN` is never written to `.git/config` where build scripts or third-party package hooks could read it (add `fetch-depth: 0` if running `git describe` or branch ancestry checks). When invoking `gh release` in `run:` steps, explicitly declare `env: { GH_TOKEN: ${{ github.token }} }` on that step (GitHub Actions does not auto-export `GH_TOKEN` into shell steps).
+   - Set explicit `timeout-minutes` on every job (e.g. `15`–`30`), and declare top-level `permissions: contents: read`. Elevate permissions (`contents: write`, `packages: write`, `id-token: write`, `attestations: write`) **only** on the narrowest publish job(s) gated by `needs: [validate]`.
 3. **Deterministic Metadata Gate & Multi-Job `$GITHUB_OUTPUT` (`validate` job)**:
    - Run the vendored `python3 scripts/release_tool.py verify` in `validate` and expose job `outputs` so separate downstream registry/tap jobs gate cleanly at the **job `if:` level** (avoiding unnecessary OIDC token minting or runner startup when skipped):
      ```yaml
      jobs:
        validate:
          runs-on: ubuntu-latest
+         timeout-minutes: 15
          outputs:
            base_version: ${{ steps.meta.outputs.base_version }}
            release_version: ${{ steps.meta.outputs.release_version }}
@@ -122,36 +123,43 @@ git ls-remote --tags https://github.com/actions/attest-build-provenance refs/tag
 ### Shape 5 · Source, Plugin & Skill Archives (`git archive`)
 
 - Configure `.gitattributes` `export-ignore` on dev-only paths (`.github`, `tests`, `scripts`, `release.config.json`, linter configs, heavy docs media).
-- Build deterministic archive, assert zero dev-path leaks, generate portable `.sha256`, attest with `actions/attest-build-provenance`, and publish using an **idempotent rerun-safe GitHub Release step**:
-  ```bash
-  git archive --format=zip --prefix="${ARCHIVE_PREFIX}-${RELEASE_VERSION}/" --output="${RELEASE_ARCHIVE}" HEAD
-  python3 -c '
-  import hashlib, pathlib, sys, zipfile
-  archive = pathlib.Path(sys.argv[1])
-  forbidden = {".github", "tests", "release.config.json"}
-  with zipfile.ZipFile(archive) as zf:
-      names = zf.namelist()
-      assert names, "empty archive"
-      for n in names:
-          parts = n.strip("/").split("/")[1:]
-          if parts and parts[0] in forbidden:
-              raise SystemExit(f"Dev path leaked into release archive: {n}")
-  digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-  pathlib.Path(f"{archive}.sha256").write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
-  ' "${RELEASE_ARCHIVE}"
+- Build deterministic archive, assert zero dev-path leaks, generate portable `.sha256`, attest with `actions/attest-build-provenance`, and publish using an **idempotent rerun-safe GitHub Release step** (with `env: { GH_TOKEN: ${{ github.token }} }`):
+  ```yaml
+  - name: Build & publish verified GitHub Release
+    env:
+      GH_TOKEN: ${{ github.token }}
+    run: |
+      git archive --format=zip --prefix="${ARCHIVE_PREFIX}-${RELEASE_VERSION}/" --output="${RELEASE_ARCHIVE}" HEAD
+      python3 -c '
+      import hashlib, pathlib, sys, zipfile
+      archive = pathlib.Path(sys.argv[1])
+      forbidden = {".github", "tests", "release.config.json"}
+      with zipfile.ZipFile(archive) as zf:
+          names = zf.namelist()
+          assert names, "empty archive"
+          for n in names:
+              parts = n.strip("/").split("/")[1:]
+              if parts and parts[0] in forbidden:
+                  raise SystemExit(f"Dev path leaked into release archive: {n}")
+      digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+      pathlib.Path(f"{archive}.sha256").write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+      ' "${RELEASE_ARCHIVE}"
 
-  GH_FLAGS=(--title "${RELEASE_TITLE}" --notes-file "${RUNNER_TEMP}/release-notes.md")
-  if [[ "${IS_PRERELEASE}" == "true" ]]; then
-    GH_FLAGS+=(--prerelease)
-  else
-    GH_FLAGS+=(--latest)
-  fi
-  if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-    gh release upload "${RELEASE_TAG}" "${RELEASE_ARCHIVE}" "${RELEASE_ARCHIVE}.sha256" --clobber
-    gh release edit "${RELEASE_TAG}" "${GH_FLAGS[@]}"
-  else
-    gh release create "${RELEASE_TAG}" "${RELEASE_ARCHIVE}" "${RELEASE_ARCHIVE}.sha256" --verify-tag "${GH_FLAGS[@]}"
-  fi
+      COMMON_FLAGS=(--title "${RELEASE_TITLE}" --notes-file "${RUNNER_TEMP}/release-notes.md")
+      if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+        gh release upload "${RELEASE_TAG}" "${RELEASE_ARCHIVE}" "${RELEASE_ARCHIVE}.sha256" --clobber
+        if [[ "${IS_PRERELEASE}" == "true" ]]; then
+          gh release edit "${RELEASE_TAG}" "${COMMON_FLAGS[@]}" --prerelease
+        else
+          gh release edit "${RELEASE_TAG}" "${COMMON_FLAGS[@]}" --prerelease=false --latest
+        fi
+      else
+        if [[ "${IS_PRERELEASE}" == "true" ]]; then
+          gh release create "${RELEASE_TAG}" "${RELEASE_ARCHIVE}" "${RELEASE_ARCHIVE}.sha256" --verify-tag "${COMMON_FLAGS[@]}" --prerelease
+        else
+          gh release create "${RELEASE_TAG}" "${RELEASE_ARCHIVE}" "${RELEASE_ARCHIVE}.sha256" --verify-tag "${COMMON_FLAGS[@]}" --latest
+        fi
+      fi
   ```
 - **Optional Static `version.json` for GitHub Pages / CDN**: When `IS_PRERELEASE == "false"`, run `python3 scripts/release_tool.py emit-manifest --repo . --tag "${GITHUB_REF_NAME}" --output version.json` (fails closed automatically on pre-release tags).
 

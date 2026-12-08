@@ -224,7 +224,7 @@ python3 scripts/install.py --lang zh-CN --skills repo-hardening,oss-showcase,rel
 ## 仓库校验测试
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 -B -m unittest discover -s tests -p "test_*.py" -v
 ```
 
 ---

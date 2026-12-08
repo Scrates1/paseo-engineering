@@ -18,10 +18,10 @@ Apply this skill whenever initializing a new repository, upgrading CI/typecheck/
 
 ## Bundled Zero-Dependency Engines (`<skill-dir>/scripts/`)
 
-| Script | Responsibility |
+| Script | Responsibility & Key Flags |
 | :--- | :--- |
-| `check_privacy.py` | Scans tracked (and optional `--include-untracked`) files for sensitive filenames (`.env`, private keys, `authorized_keys`, `credentials.json`), secret tokens, RFC 1918 private IPs, and developer home paths. |
-| `sync_branch_rules.py` | **`audit`**: Enforces 40-char Action commit SHAs, `permissions: contents: read`, `persist-credentials: false`, `timeout-minutes`, non-cancelling release concurrency, and governance baseline.<br>**`inspect`**: Detects Git host (GitHub / GitLab / Gitea) and discovers PR-eligible required status checks while excluding `push`-only deploy/release workflows and `paths:`-filtered partial workflows so PRs never deadlock.<br>**`apply`**: Verifies live green check-runs on GitHub first (expanding matrix job names and binding official `github-actions` `app_id=15368`), then idempotently creates/updates two layered Rulesets (`--mode solo\|team`, `--dry-run`) with graceful manual fallback on GitLab/Gitea or non-admin tokens. |
+| `check_privacy.py` | Scans tracked (and `--include-untracked`) files including non-ASCII paths, UTF-16 BOM text, and `.env.example` contents for sensitive filenames, classic/fine-grained tokens (`ghp_*`, `github_pat_*`, `sk-*`, `glpat-*`, PGP/SSH keys), RFC 1918 private IPs (`--allow-private-ips`), and POSIX/Windows developer home paths (`--allow-home-paths`, `--exclude <path>`, `--json`). |
+| `sync_branch_rules.py` | **`audit`** (`--skip-governance-files`, `--remote`, `--json`): Enforces 40-char Action commit SHAs, least-privilege top-level `permissions: contents: read` (or `{}`), `persist-credentials: false`, `timeout-minutes`, non-cancelling release concurrency, and governance baseline.<br>**`inspect`** (`--remote`, `--json`): Detects Git host (GitHub / GHES / GitLab / Gitea) and discovers PR-eligible required status checks while excluding `push`-only deploy/release workflows, `branches-ignore`/`!branch` exclusions, non-sync PR `types`, and `paths:`-filtered partial workflows so PRs never deadlock.<br>**`apply`** (`--mode solo\|team`, `--approvals <0-10>`, `--check <name>`, `--ref <sha>`, `--branch <name>`, `--repo-slug <owner/repo>`, `--api-base <url>`, `--allow-unverified-checks`, `--dry-run`, `--no-network`, `--json`): Verifies live green check-runs on GitHub first (expanding matrix/reusable job names per workflow, picking newest re-runs, and binding `github-actions` `app_id=15368`), then idempotently creates/updates two layered Rulesets with host-isolated token routing and graceful manual fallback. |
 
 ---
 
@@ -34,7 +34,7 @@ python3 <skill-dir>/scripts/check_privacy.py --repo . --include-untracked
 ```
 1. **Language & Runtime Stacks**: Node/TypeScript (`package.json`, `tsconfig.json`), Python (`pyproject.toml`, `tests/`), Go (`go.mod`), Rust (`Cargo.toml`), JVM, .NET, PowerShell (`*.ps1`), Shell (`*.sh`), Docker (`Dockerfile`).
 2. **Distribution Shape**: Package registry (`npm`, `PyPI`, `crates.io`), source/plugin/skill archive (`git archive`, binary installer), or container/web service.
-3. **Existing Required Checks & Git Host**: Identify the remote host (`github`, `gitlab`, `gitea`, etc.) and preserve existing required CI job **names** if branch protection already references them.
+3. **Existing Required Checks & Git Host**: Identify the remote host (`github`, `gitlab`, `gitea`, etc.) and, if remote branch rules already exist (e.g. `gh api repos/<owner>/<repo>/rules/branches/<default>`), preserve existing required CI job **names** when refactoring workflows.
 
 ---
 
