@@ -117,7 +117,26 @@ def _default_file_mode() -> int:
     return 0o666 & ~cur_umask
 
 
-def _write_bytes_atomic(target: Path, data: bytes) -> None:
+def _assert_no_symlink_target_or_parents(target: Path, *, repo_root: Path | None = None) -> None:
+    if target.is_symlink():
+        raise ValueError(f"Refusing to write to symlinked path: {target}")
+    root_real = Path(os.path.realpath(str(repo_root))) if repo_root is not None else None
+    cur = Path(os.path.abspath(str(target))).parent
+    while True:
+        if sys.platform == "darwin" and str(cur) in ("/var", "/tmp", "/etc"):
+            break
+        if cur.is_symlink():
+            raise ValueError(f"Refusing to write inside symlinked directory: {cur}")
+        if root_real is not None and cur.exists() and Path(os.path.realpath(str(cur))) == root_real:
+            break
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+
+
+def _write_bytes_atomic(target: Path, data: bytes, *, repo_root: Path | None = None) -> None:
+    _assert_no_symlink_target_or_parents(target, repo_root=repo_root)
     target.parent.mkdir(parents=True, exist_ok=True)
     desired_mode: int | None = None
     if os.name != "nt":
@@ -147,8 +166,8 @@ def _read_text_preserve_eol(path: Path) -> str:
     return path.read_bytes().decode("utf-8")
 
 
-def _write_text_preserve_eol(path: Path, content: str) -> None:
-    _write_bytes_atomic(path, content.encode("utf-8"))
+def _write_text_preserve_eol(path: Path, content: str, *, repo_root: Path | None = None) -> None:
+    _write_bytes_atomic(path, content.encode("utf-8"), repo_root=repo_root)
 
 
 def _read_staged_or_disk(path: Path, staged_texts: dict[Path, str] | None = None) -> str:
@@ -606,6 +625,117 @@ def _update_changelog_for_prepare(
     if eol == "\r\n":
         rebuilt = rebuilt.replace("\n", "\r\n")
     return bom + rebuilt, needs_placeholder
+
+
+def _promote_existing_changelog_for_stable(
+    raw_cl: str,
+    *,
+    base_ver: str,
+    release_date: str | None,
+) -> str:
+    """When promoting an existing RC changelog section to stable, fold any new Unreleased bullets and update date."""
+    bom, body = _split_bom(raw_cl)
+    eol = "\r\n" if "\r\n" in body else "\n"
+    norm = body.replace("\r\n", "\n")
+
+    non_fenced_h2: list[tuple[int, int, str]] = []
+    pos = 0
+    fence_state: tuple[str, int] | None = None
+    for raw_ln in norm.splitlines(keepends=True):
+        ln_no_nl = raw_ln[:-1] if raw_ln.endswith("\n") else raw_ln
+        fence_state, is_fenced = _advance_markdown_fence(ln_no_nl, fence_state)
+        if not is_fenced and re.match(r"^##\s+", ln_no_nl):
+            non_fenced_h2.append((pos, pos + len(ln_no_nl), ln_no_nl))
+        pos += len(raw_ln)
+
+    ver_esc = re.escape(base_ver)
+    ver_heading_re = re.compile(
+        rf"^(?P<prefix>##\s+(?:\[\s*v?{ver_esc}\s*\](?:\([^)\r\n]+\))?|v?{ver_esc})\s*)"
+        rf"(?:(?P<dash>[-–—]\s*)(?P<d1>\d{{4}}-\d{{2}}-\d{{2}})|(?P<lp>\(\s*)(?P<d2>\d{{4}}-\d{{2}}-\d{{2}})(?P<rp>\s*\)))(?P<trail>[ \t]*)$"
+    )
+    unrel_re = re.compile(
+        r"^##\s+(?:\[\s*Unreleased\s*\](?:\([^)\r\n]+\))?|Unreleased)[ \t]*$",
+        re.IGNORECASE,
+    )
+
+    ver_h_idx = -1
+    m_ver_h: re.Match[str] | None = None
+    unrel_h_idx = -1
+    for idx, (_, _, h_ln) in enumerate(non_fenced_h2):
+        if unrel_h_idx == -1 and unrel_re.match(h_ln):
+            unrel_h_idx = idx
+        if ver_h_idx == -1:
+            m_cand = ver_heading_re.match(h_ln)
+            if m_cand:
+                ver_h_idx = idx
+                m_ver_h = m_cand
+
+    if ver_h_idx == -1 or m_ver_h is None:
+        return raw_cl
+
+    folded_bullets = ""
+    unrel_span: tuple[int, int, str] | None = None
+    if unrel_h_idx != -1 and unrel_h_idx < ver_h_idx:
+        u_start, u_line_end, u_heading_ln = non_fenced_h2[unrel_h_idx]
+        u_block_end = non_fenced_h2[unrel_h_idx + 1][0]
+        u_raw_body = norm[u_line_end:u_block_end].strip()
+        if u_raw_body and len(validate_changelog_body(u_raw_body)) == 0:
+            folded_bullets = u_raw_body
+            unrel_span = (u_start, u_block_end, f"{u_heading_ln}\n\n")
+
+    v_start, v_line_end, v_heading_ln = non_fenced_h2[ver_h_idx]
+    new_v_heading_ln = v_heading_ln
+    if release_date:
+        if m_ver_h.group("d1") is not None:
+            new_v_heading_ln = (
+                f"{m_ver_h.group('prefix')}{m_ver_h.group('dash')}{release_date}{m_ver_h.group('trail')}"
+            )
+        elif m_ver_h.group("d2") is not None:
+            new_v_heading_ln = (
+                f"{m_ver_h.group('prefix')}{m_ver_h.group('lp')}{release_date}"
+                f"{m_ver_h.group('rp')}{m_ver_h.group('trail')}"
+            )
+
+    if not folded_bullets and new_v_heading_ln == v_heading_ln:
+        return raw_cl
+
+    has_after_ver = (ver_h_idx + 1) < len(non_fenced_h2)
+    v_block_end = non_fenced_h2[ver_h_idx + 1][0] if has_after_ver else len(norm)
+    v_raw_rest = norm[v_line_end:v_block_end]
+
+    if folded_bullets:
+        v_lines = v_raw_rest.split("\n")
+        v_footer: list[str] = []
+        if not has_after_ver:
+            while v_lines and (
+                not v_lines[-1].strip() or _CHANGELOG_REF_LINK_RE.match(v_lines[-1])
+            ):
+                v_footer.insert(0, v_lines.pop())
+        v_existing_body = "\n".join(v_lines).strip()
+        if not v_existing_body or v_existing_body == f"- {CHANGELOG_PLACEHOLDER}":
+            merged_body = folded_bullets
+        else:
+            merged_body = f"{folded_bullets}\n\n{v_existing_body}"
+
+        if has_after_ver:
+            new_v_chunk = f"{new_v_heading_ln}\n\n{merged_body}\n\n"
+        else:
+            clean_footer = "\n".join(f for f in v_footer if f.strip())
+            footer_suffix = f"\n\n{clean_footer}\n" if clean_footer else "\n"
+            new_v_chunk = f"{new_v_heading_ln}\n\n{merged_body}{footer_suffix}"
+    else:
+        new_v_chunk = new_v_heading_ln + v_raw_rest
+
+    rebuilt = norm[:v_start] + new_v_chunk + norm[v_block_end:]
+    if unrel_span is not None:
+        u_s, u_e, u_repl = unrel_span
+        rebuilt = rebuilt[:u_s] + u_repl + rebuilt[u_e:]
+
+    if not rebuilt.endswith("\n"):
+        rebuilt += "\n"
+    if eol == "\r\n":
+        rebuilt = rebuilt.replace("\n", "\r\n")
+    return bom + rebuilt
 
 
 def format_release_notes(
@@ -1885,11 +2015,47 @@ def _is_inside_git_worktree(repo_root: Path) -> bool:
             ["git", "-C", str(repo_root), "rev-parse", "--is-inside-work-tree"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         return res.returncode == 0 and res.stdout.strip().lower() == "true"
     except OSError:
         return False
+
+
+def _extract_github_repo_slug_from_url(raw_url: str) -> str:
+    trimmed = (raw_url or "").strip().rstrip("/")
+    if not trimmed:
+        return ""
+    owner = ""
+    repo = ""
+    if "://" in trimmed:
+        m_scheme = re.match(
+            r"^(?:https?|ssh|git\+ssh|git)://(?:[^/@\s]+@)?github\.com(?::\d+)?/([^/\s]+)/([^/\s]+?)(?:\.git)?$",
+            trimmed,
+            re.IGNORECASE,
+        )
+        if m_scheme:
+            owner, repo = m_scheme.group(1), m_scheme.group(2)
+    else:
+        m_scp = re.match(
+            r"^(?:[^/@:\s]+@)?github\.com:([^/\s:][^/\s]*)/([^/\s]+?)(?:\.git)?$",
+            trimmed,
+            re.IGNORECASE,
+        )
+        if m_scp:
+            owner, repo = m_scp.group(1), m_scp.group(2)
+    if (
+        owner
+        and repo
+        and owner not in (".", "..")
+        and repo not in (".", "..")
+        and re.match(r"^[A-Za-z0-9_.-]+$", owner)
+        and re.match(r"^[A-Za-z0-9_.-]+$", repo)
+    ):
+        return f"{owner}/{repo}"
+    return ""
 
 
 def _infer_git_repo_slug(repo_root: Path) -> str:
@@ -1900,11 +2066,11 @@ def _infer_git_repo_slug(repo_root: Path) -> str:
             ["git", "-C", str(repo_root), "config", "--get", "remote.origin.url"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
-        url = (res.stdout or "").strip()
-        m = re.search(r"github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?$", url)
-        return m.group(1) if m else ""
+        return _extract_github_repo_slug_from_url(res.stdout or "")
     except OSError:
         return ""
 
@@ -3268,6 +3434,15 @@ def prepare_release_files(
             staged_texts[changelog_path] = new_cl
             updated_files.append(changelog_rel)
             changelog_created = needs_placeholder
+        elif not parsed_ver["isPrerelease"] and extract_changelog_section(raw_cl, base_ver) is not None:
+            promoted_cl = _promote_existing_changelog_for_stable(
+                raw_cl,
+                base_ver=base_ver,
+                release_date=date_str,
+            )
+            if promoted_cl != raw_cl:
+                staged_texts[changelog_path] = promoted_cl
+                updated_files.append(changelog_rel)
     else:
         staged_texts[changelog_path] = (
             f"# Changelog\n\n## Unreleased\n\n## {base_ver} - {effective_date}\n\n- {CHANGELOG_PLACEHOLDER}\n"
@@ -3277,7 +3452,7 @@ def prepare_release_files(
 
     # Flush all staged file updates to disk only after every check and transformation succeeded
     for target_path, content in staged_texts.items():
-        _write_text_preserve_eol(target_path, content)
+        _write_text_preserve_eol(target_path, content, repo_root=repo_root)
 
     deduped_files = list(dict.fromkeys(updated_files))
     return {"updatedFiles": deduped_files, "changelogCreated": changelog_created, "tagPrefix": tag_prefix}
@@ -3298,7 +3473,7 @@ def build_version_manifest(
     if info["isPrerelease"] and not allow_prerelease:
         raise ValueError(
             f"Refusing to emit static version.json for pre-release tag '{info['tag']}' "
-            "(prevents overwriting production stable update feeds; pass --allow-prerelease-manifest only for isolated preview feeds)."
+            "(prevents overwriting production stable update feeds; pass --allow-prerelease only for isolated preview feeds)."
         )
 
     cfg = verify_result["config"]
@@ -3342,9 +3517,9 @@ def build_version_manifest(
     }
 
 
-def _write_json_atomic(target: Path, payload: dict[str, Any]) -> None:
+def _write_json_atomic(target: Path, payload: dict[str, Any], *, repo_root: Path | None = None) -> None:
     serialized = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-    _write_bytes_atomic(target, serialized.encode("utf-8"))
+    _write_bytes_atomic(target, serialized.encode("utf-8"), repo_root=repo_root)
 
 
 def _sanitize_env_val(val: Any) -> str:
@@ -3352,19 +3527,31 @@ def _sanitize_env_val(val: Any) -> str:
 
 
 def _git_current_branch(repo_root: Path) -> str:
-    res = subprocess.run(
-        ["git", "-C", str(repo_root), "symbolic-ref", "--quiet", "--short", "HEAD"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo_root), "symbolic-ref", "--quiet", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except OSError:
+        return ""
     if res.returncode == 0:
         return res.stdout.strip()
     return ""
 
 
 def _git_output(repo_root: Path, *args: str) -> str:
-    res = subprocess.run(["git", "-C", str(repo_root), *args], capture_output=True, text=True, check=True)
+    res = subprocess.run(
+        ["git", "-C", str(repo_root), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+    )
     return res.stdout.strip()
 
 
@@ -3379,15 +3566,33 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         report["suggestedConfig"]["prereleaseMode"] = args.prerelease_mode
 
     if args.write_config:
-        out_path = args.config.resolve() if args.config else (repo_root / "release.config.json")
-        if out_path.exists() and not args.force:
+        repo_abs = Path(os.path.abspath(str(args.repo)))
+        if args.config is None:
+            out_path = _resolve_contained_path(repo_root, "release.config.json", label="config")
+        else:
+            cfg_abs = Path(os.path.abspath(str(args.config)))
+            rel_inside: str | None = None
+            for base_cand in (repo_abs, repo_root):
+                try:
+                    rel_inside = cfg_abs.relative_to(base_cand).as_posix()
+                    break
+                except ValueError:
+                    continue
+            if rel_inside is not None:
+                out_path = _resolve_contained_path(repo_root, rel_inside, label="config")
+            elif not args.config.is_absolute() and Path.cwd().resolve() == repo_root:
+                out_path = _resolve_contained_path(repo_root, args.config.as_posix(), label="config")
+            else:
+                out_path = cfg_abs
+
+        if (out_path.exists() or out_path.is_symlink()) and not args.force:
             msg = f"Refusing to overwrite existing {out_path} (pass --force to overwrite)."
             if args.json:
                 print(json.dumps({"ok": False, "errors": [msg]}, ensure_ascii=False, indent=2))
             else:
                 print(msg, file=sys.stderr)
             return 1
-        _write_json_atomic(out_path, report["suggestedConfig"])
+        _write_json_atomic(out_path, report["suggestedConfig"], repo_root=repo_root)
         report["writtenConfigPath"] = str(out_path)
 
     if args.json:
@@ -3480,7 +3685,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 allow_prerelease=bool(args.allow_prerelease_manifest),
                 published_at=args.published_at or "",
             )
-            _write_json_atomic(Path(args.write_version_manifest), manifest)
+            _write_json_atomic(Path(args.write_version_manifest), manifest, repo_root=repo_root)
 
         if args.write_notes:
             notes = format_release_notes(
@@ -3494,7 +3699,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 tag_prefix=info.get("tagPrefix", ""),
             )
             notes_path = Path(args.write_notes)
-            _write_text_preserve_eol(notes_path, notes)
+            _write_text_preserve_eol(notes_path, notes, repo_root=repo_root)
 
         pre_channel = info.get("prereleaseType") or "stable"
         npm_dist_tag = info.get("npmDistTag") or ("next" if info["isPrerelease"] else "latest")
@@ -3586,7 +3791,7 @@ def cmd_emit_manifest(args: argparse.Namespace) -> int:
             allow_prerelease=bool(args.allow_prerelease),
             published_at=args.published_at or "",
         )
-        _write_json_atomic(Path(args.output), manifest)
+        _write_json_atomic(Path(args.output), manifest, repo_root=repo_root)
     except (ValueError, OSError) as exc:
         if args.json:
             print(json.dumps({"ok": False, "errors": [str(exc)]}, ensure_ascii=False, indent=2))
@@ -3641,6 +3846,8 @@ def main(argv: list[str] | None = None) -> int:
     p_ver.add_argument("--write-version-manifest", default="", help="Write static version.json manifest to FILE")
     p_ver.add_argument(
         "--allow-prerelease-manifest",
+        "--allow-prerelease",
+        dest="allow_prerelease_manifest",
         action="store_true",
         help="Allow writing a prerelease-channel version.json (latestStable remains null)",
     )

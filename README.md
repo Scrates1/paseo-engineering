@@ -60,7 +60,7 @@ Prompts alone cannot stop a tired agent from skipping a gate. Paseo Engineering 
 | :--- | :--- | :--- |
 | **Soft protocol** | The Skill (`SKILL.md` + `references/`) | Role boundaries, essence triage, gear routing, domain lenses, and *judgment* (which root is real, which counterexample is valid). |
 | **Hard gatekeeper** | `scripts/flow.py` — a stdlib-only (Python 3.8+) state machine | Atomically maintains `$PASEO_HOME/runs/<task-id>/state.json` + `status.md` and **rejects illegal transitions with deterministic code**. |
-| **Native isolation** | Paseo managed worktree (`paseo workspace create --isolation worktree --mode branch-off`) | Every write slice gets its own `workspaceId` **and** physical directory; roles launch with `paseo run --workspace <workspaceId> --cwd <wt>`, so metadata and filesystem are both isolated (passing only `--cwd` can leave a session attached to the parent's workspace). Falls back to `git worktree add` only for external repos or when Paseo is unavailable. |
+| **Native isolation** | Paseo managed worktree (`paseo workspace create --isolation worktree --mode branch-off --no-background`) | Every write slice gets its own `workspaceId` **and** physical directory; roles launch with `paseo run --workspace <workspaceId> --cwd <wt>`, so metadata and filesystem are both isolated (passing only `--cwd` can leave a session attached to the parent's workspace). `--backend auto` falls back to native `git worktree add` when the Paseo CLI/daemon is unavailable (or use `--backend git` explicitly). |
 
 ### Five Deterministic Code Gates
 

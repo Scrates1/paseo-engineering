@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -21,17 +23,24 @@ SUPPORTED_MERMAID_TYPES = (
     "xychart-beta",
 )
 
-FENCED_BLOCK_RE = re.compile(r"(`{3,}|~{3,})[^\n]*\n[\s\S]*?\1", re.MULTILINE)
-MERMAID_BLOCK_RE = re.compile(r"(`{3,})mermaid[ \t]*\r?\n([\s\S]*?)\1", re.MULTILINE)
-MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
-HTML_ATTR_PATH_RE = re.compile(r"""\b(?:src|poster)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
-DATA_I18N_RE = re.compile(r"""\bdata-i18n\s*=\s*["']([A-Za-z0-9_.-]+)["']""")
+FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+MD_TITLE_SUFFIX_RE = re.compile(r"""^(\S+)\s+(?:"[^"]*"|'[^']*')$""")
+HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+HTML_ATTR_PATH_RE = re.compile(r"""\b(?:src|poster)\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE)
+HTML_HREF_RE = re.compile(r"""<(?:a|link)\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE)
+DATA_I18N_RE = re.compile(r"""\bdata-i18n\s*=\s*(?:"([A-Za-z0-9_.-]+)"|'([A-Za-z0-9_.-]+)')""")
 SCRIPT_BLOCK_RE = re.compile(r"<script\b[^>]*>([\s\S]*?)</script>", re.IGNORECASE)
 STYLE_BLOCK_RE = re.compile(r"<style\b[^>]*>([\s\S]*?)</style>", re.IGNORECASE)
 PLACEHOLDER_RE = re.compile(r"(?:\bTODO\s*:|\bFIXME\s*:|Lorem ipsum)", re.IGNORECASE)
-UNQUOTED_MERMAID_PAREN_RE = re.compile(r"""\b[A-Za-z0-9_-]+\[(?!")[^\]\n]*\([^\]\n]*\)(?<!")\]""")
+MERMAID_DIRECTIVE_RE = re.compile(r"^(?:style|classDef|linkStyle|click)\b")
+MERMAID_NODE_ID_RE = re.compile(r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_-]+)([\[{(])")
 
 ABS_HOME_PATH_RE = re.compile(r"(?<![A-Za-z0-9])/(?:Users|home|data)/[A-Za-z0-9._-]+/")
+WIN_HOME_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]Users[\\/]"
+    r"(?!Public\b|Default\b|All Users\b|RUNNER~1\b|runneradmin\b)"
+    r"[A-Za-z0-9._-]+[\\/]"
+)
 PRIVATE_IPV4_RE = re.compile(
     r"(^|[^0-9])("
     r"10\.(?:\d{1,3}\.){2}\d{1,3}|"
@@ -40,69 +49,380 @@ PRIVATE_IPV4_RE = re.compile(
     r")([^0-9]|$)"
 )
 SECRET_TOKEN_RE = re.compile(
-    r"\b(?:gh" + r"[pousr]_[A-Za-z0-9_]{20,}|gl" + r"pat-[A-Za-z0-9_-]{12,}|sk-(?:proj-)?[A-Za-z0-9_-]{20,})\b"
+    r"\b(?:"
+    + r"gh"
+    + r"[pousr]_[A-Za-z0-9_]{20,}|"
+    + r"github"
+    + r"_pat_[A-Za-z0-9_]{20,}|"
+    + r"gl"
+    + r"pat-[A-Za-z0-9_-]{12,}|"
+    + r"sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|"
+    + r"AK"
+    + r"IA[0-9A-Z]{16}"
+    + r")\b"
+)
+PRIVATE_KEY_HEADER_RE = re.compile(
+    r"-----BEG" + r"IN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----"
 )
 
-EXTERNAL_SCHEMES = ("http://", "https://", "mailto:", "data:", "javascript:", "tel:", "#")
+EXTERNAL_SCHEMES = ("http://", "https://", "//", "mailto:", "data:", "javascript:", "tel:", "#")
 LARGE_MEDIA_BYTES = 256 * 1024
 
 
-def _is_external_or_anchor(raw_target: str) -> bool:
-    trimmed = raw_target.strip()
-    if not trimmed:
-        return True
-    return trimmed.lower().startswith(EXTERNAL_SCHEMES)
+def _read_text_safe(path: Path) -> str:
+    return path.read_text(encoding="utf-8-sig", errors="replace")
 
 
-def _clean_rel_target(raw_target: str) -> str:
+def _extract_target_url(raw_target: str) -> str:
     trimmed = raw_target.strip()
-    # Handle optional Markdown link titles: path/to/file "Title"
-    if " " in trimmed and (trimmed.endswith('"') or trimmed.endswith("'")):
-        trimmed = trimmed.split(" ", 1)[0].strip()
-    trimmed = trimmed.split("#", 1)[0].split("?", 1)[0].strip()
+    if trimmed.startswith("<") and ">" in trimmed:
+        return trimmed[1 : trimmed.find(">")].strip()
+    m_title = MD_TITLE_SUFFIX_RE.match(trimmed)
+    if m_title:
+        return m_title.group(1).strip()
     return trimmed
 
 
-def _find_matching_brace(text: str, open_idx: int) -> int:
-    """Return index of matching '}' for '{' at open_idx, skipping JS strings and comments."""
-    depth = 0
-    i = open_idx
+def _is_external_or_anchor(raw_target: str) -> bool:
+    url = _extract_target_url(raw_target)
+    if not url:
+        return True
+    return url.lower().startswith(EXTERNAL_SCHEMES)
+
+
+def _clean_rel_target(raw_target: str) -> str:
+    trimmed = _extract_target_url(raw_target)
+    trimmed = trimmed.split("#", 1)[0].split("?", 1)[0].strip()
+    return urllib.parse.unquote(trimmed)
+
+
+def _is_valid_repo_target(repo_root: Path, base_dir: Path, clean_target: str) -> bool:
+    if (
+        clean_target.startswith(("/", "\\"))
+        or (len(clean_target) >= 2 and clean_target[1] == ":" and clean_target[0].isalpha())
+    ):
+        return False
+    norm_candidate = Path(os.path.normpath(str(base_dir / clean_target)))
+    try:
+        rel_parts = norm_candidate.relative_to(repo_root).parts
+    except ValueError:
+        return False
+
+    cur = repo_root
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            try:
+                cur.resolve().relative_to(repo_root)
+            except (OSError, ValueError):
+                return False
+
+    try:
+        resolved = (base_dir / clean_target).resolve()
+        resolved.relative_to(repo_root)
+    except (OSError, ValueError):
+        return False
+    return resolved.exists()
+
+
+def _parse_markdown_fences(md_text: str) -> tuple[str, list[tuple[str, str]]]:
+    """Scan CommonMark line-anchored fenced code blocks; returns (prose_without_fences, [(info, content)])."""
+    prose_lines: list[str] = []
+    fenced_blocks: list[tuple[str, str]] = []
+    open_fence: tuple[str, int, str] | None = None
+    block_lines: list[str] = []
+
+    for line in md_text.splitlines():
+        if open_fence is None:
+            m_open = FENCE_OPEN_RE.match(line)
+            if m_open:
+                seq, rest = m_open.group(1), m_open.group(2)
+                f_char = seq[0]
+                if f_char == "`" and "`" in rest:
+                    prose_lines.append(line)
+                else:
+                    open_fence = (f_char, len(seq), rest.strip())
+                    block_lines = []
+                continue
+            prose_lines.append(line)
+        else:
+            f_char, f_len, info = open_fence
+            if re.match(rf"^[ \t]{{0,3}}{re.escape(f_char)}{{{f_len},}}[ \t]*$", line):
+                fenced_blocks.append((info, "\n".join(block_lines)))
+                open_fence = None
+                block_lines = []
+            else:
+                block_lines.append(line)
+
+    if open_fence is not None:
+        fenced_blocks.append((open_fence[2], "\n".join(block_lines)))
+
+    return "\n".join(prose_lines), fenced_blocks
+
+
+def _strip_inline_code_and_html_comments(text: str) -> str:
+    """Remove inline backtick code spans and HTML comments from non-fenced Markdown prose."""
+    out: list[str] = []
+    i = 0
     n = len(text)
     while i < n:
+        if text[i] == "\\" and i + 1 < n:
+            out.append(text[i : i + 2])
+            i += 2
+            continue
+        if text[i] == "`":
+            k = i
+            while k < n and text[k] == "`":
+                k += 1
+            tick_len = k - i
+            ticks = "`" * tick_len
+            search_from = k
+            closed_end = -1
+            while True:
+                pos = text.find(ticks, search_from)
+                if pos == -1:
+                    break
+                before_ok = pos == 0 or text[pos - 1] != "`"
+                after_idx = pos + tick_len
+                after_ok = after_idx == n or text[after_idx] != "`"
+                if before_ok and after_ok:
+                    closed_end = after_idx
+                    break
+                while after_idx < n and text[after_idx] == "`":
+                    after_idx += 1
+                search_from = after_idx
+            if closed_end != -1:
+                out.append(" ")
+                i = closed_end
+                continue
+            out.append(ticks)
+            i = k
+            continue
+        if text.startswith("<!--", i):
+            end_c = text.find("-->", i + 4)
+            if end_c == -1:
+                break
+            out.append(" ")
+            i = end_c + 3
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _extract_markdown_link_targets(text: str) -> list[str]:
+    """Extract Markdown link and image destinations, including nested linked badges [![alt](img)](href)."""
+    targets: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if text[i] != "[":
+            i += 1
+            continue
+        depth = 1
+        j = i + 1
+        while j < n and depth > 0:
+            if text[j] == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if text[j] == "\n" and j + 1 < n and text[j + 1] == "\n":
+                break
+            if text[j] == "[":
+                depth += 1
+            elif text[j] == "]":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if depth != 0 or j + 1 >= n or text[j + 1] != "(":
+            i += 1
+            continue
+
+        label_inner = text[i + 1 : j]
+        if "[" in label_inner:
+            targets.extend(_extract_markdown_link_targets(label_inner))
+
+        k = j + 2
+        while k < n and text[k] in " \t":
+            k += 1
+        dest_start = j + 2
+        close_paren = -1
+        if k < n and text[k] == "<":
+            gt = k + 1
+            while gt < n and text[gt] not in ">\r\n":
+                if text[gt] == "\\" and gt + 1 < n:
+                    gt += 2
+                    continue
+                gt += 1
+            if gt < n and text[gt] == ">":
+                p = gt + 1
+                in_quote: str | None = None
+                while p < n and text[p] not in "\r\n":
+                    if text[p] == "\\" and p + 1 < n:
+                        p += 2
+                        continue
+                    if in_quote:
+                        if text[p] == in_quote:
+                            in_quote = None
+                    elif text[p] in ('"', "'"):
+                        in_quote = text[p]
+                    elif text[p] == ")":
+                        close_paren = p
+                        break
+                    p += 1
+        else:
+            p = k
+            paren_depth = 1
+            in_quote = None
+            while p < n and text[p] not in "\r\n":
+                if text[p] == "\\" and p + 1 < n:
+                    p += 2
+                    continue
+                if in_quote:
+                    if text[p] == in_quote:
+                        in_quote = None
+                elif text[p] in ('"', "'") and p > k and text[p - 1] in " \t":
+                    in_quote = text[p]
+                elif text[p] == "(":
+                    paren_depth += 1
+                elif text[p] == ")":
+                    paren_depth -= 1
+                    if paren_depth == 0:
+                        close_paren = p
+                        break
+                p += 1
+
+        if close_paren == -1:
+            i += 1
+            continue
+        raw_dest = text[dest_start:close_paren].strip()
+        if raw_dest:
+            targets.append(raw_dest)
+        i = close_paren + 1
+    return targets
+
+
+def _transform_js_lexemes(text: str, *, mask_strings: bool) -> str:
+    """Strip JS // and /* */ comments while preserving exact 1-to-1 character offsets (optionally masking strings)."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    tpl_brace_stack: list[int] = []
+    in_template_str = False
+
+    while i < n:
+        if in_template_str:
+            ch = text[i]
+            if ch == "\\" and i + 1 < n:
+                if mask_strings:
+                    out.append(" ")
+                    out.append("\n" if text[i + 1] == "\n" else " ")
+                else:
+                    out.append(text[i : i + 2])
+                i += 2
+                continue
+            if ch == "`":
+                out.append("`")
+                i += 1
+                in_template_str = False
+                continue
+            if ch == "$" and i + 1 < n and text[i + 1] == "{":
+                out.append(" (" if mask_strings else "${")
+                i += 2
+                tpl_brace_stack.append(0)
+                in_template_str = False
+                continue
+            out.append(("\n" if ch == "\n" else " ") if mask_strings else ch)
+            i += 1
+            continue
+
         ch = text[i]
         nxt = text[i + 1] if i + 1 < n else ""
         if ch == "/" and nxt == "/":
             nl = text.find("\n", i + 2)
-            i = n if nl == -1 else nl + 1
+            end = n if nl == -1 else nl
+            out.append(" " * (end - i))
+            i = end
             continue
         if ch == "/" and nxt == "*":
             end_c = text.find("*/", i + 2)
-            i = n if end_c == -1 else end_c + 2
+            end = n if end_c == -1 else end_c + 2
+            out.append("".join("\n" if c == "\n" else " " for c in text[i:end]))
+            i = end
             continue
-        if ch in ('"', "'", "`"):
+        if ch in ('"', "'"):
             quote = ch
+            out.append(quote)
             i += 1
             while i < n:
-                if text[i] == "\\":
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    if mask_strings:
+                        out.append(" ")
+                        out.append("\n" if text[i + 1] == "\n" else " ")
+                    else:
+                        out.append(text[i : i + 2])
                     i += 2
                     continue
-                if text[i] == quote:
+                if c == quote:
+                    out.append(quote)
                     i += 1
                     break
+                if c == "\n":
+                    out.append("\n")
+                    i += 1
+                    break
+                out.append(" " if mask_strings else c)
                 i += 1
             continue
+        if ch == "`":
+            out.append("`")
+            i += 1
+            in_template_str = True
+            continue
+        if ch == "{":
+            if tpl_brace_stack:
+                tpl_brace_stack[-1] += 1
+            out.append("{")
+            i += 1
+            continue
+        if ch == "}":
+            if tpl_brace_stack:
+                if tpl_brace_stack[-1] == 0:
+                    tpl_brace_stack.pop()
+                    out.append(")" if mask_strings else "}")
+                    i += 1
+                    in_template_str = True
+                    continue
+                tpl_brace_stack[-1] -= 1
+            out.append("}")
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _find_matching_brace(text: str, open_idx: int) -> int:
+    """Return index of matching '}' for '{' at open_idx, skipping JS strings and comments."""
+    masked = _transform_js_lexemes(text, mask_strings=True)
+    depth = 0
+    for i in range(open_idx, len(masked)):
+        ch = masked[i]
         if ch == "{":
             depth += 1
         elif ch == "}":
             depth -= 1
             if depth == 0:
                 return i
-        i += 1
     return -1
 
 
 def _extract_top_level_object_keys(obj_body: str) -> list[str]:
-    """Extract top-level property keys from inside '{ ... }' of a flat JS dictionary."""
+    """Extract top-level property keys from inside '{ ... }' of a comment-stripped JS dictionary."""
     keys: list[str] = []
     depth = 0
     i = 0
@@ -112,15 +432,6 @@ def _extract_top_level_object_keys(obj_body: str) -> list[str]:
 
     while i < n:
         ch = obj_body[i]
-        nxt = obj_body[i + 1] if i + 1 < n else ""
-        if ch == "/" and nxt == "/":
-            nl = obj_body.find("\n", i + 2)
-            i = n if nl == -1 else nl + 1
-            continue
-        if ch == "/" and nxt == "*":
-            end_c = obj_body.find("*/", i + 2)
-            i = n if end_c == -1 else end_c + 2
-            continue
         if depth == 0 and at_prop_start:
             if ch in " \t\r\n,":
                 i += 1
@@ -156,28 +467,79 @@ def _extract_top_level_object_keys(obj_body: str) -> list[str]:
 
 
 def extract_i18n_locale_keys(script_text: str) -> dict[str, set[str]] | None:
-    match = re.search(r"\bI18N\s*=\s*\{", script_text)
+    clean_js = _transform_js_lexemes(script_text, mask_strings=False)
+    masked_js = _transform_js_lexemes(script_text, mask_strings=True)
+    match = re.search(r"\bI18N\s*=\s*\{", masked_js)
     if not match:
         return None
-    open_brace = script_text.find("{", match.start())
-    close_brace = _find_matching_brace(script_text, open_brace)
+    open_brace = masked_js.find("{", match.start())
+    close_brace = _find_matching_brace(masked_js, open_brace)
     if close_brace == -1:
         return None
-    outer = script_text[open_brace + 1 : close_brace]
+
+    outer_clean = clean_js[open_brace + 1 : close_brace]
+    outer_masked = masked_js[open_brace + 1 : close_brace]
     locales: dict[str, set[str]] = {}
-    for loc_match in re.finditer(r"""(?:^|[,{\s])(["']?(?:en|zh(?:-CN)?)["']?)\s*:\s*\{""", outer):
-        raw_loc = loc_match.group(1).strip("\"'")
-        loc_open = outer.find("{", loc_match.start(1))
-        loc_close = _find_matching_brace(outer, loc_open)
-        if loc_close == -1:
-            continue
-        norm_loc = "zh" if raw_loc.startswith("zh") else raw_loc
-        locales[norm_loc] = set(_extract_top_level_object_keys(outer[loc_open + 1 : loc_close]))
+    loc_prop_re = re.compile(r"""^\s*(?:["'](en|zh(?:-CN)?)["']|(en|zh))\s*:\s*\{""")
+    depth = 0
+    at_prop_start = True
+    i = 0
+    n = len(outer_masked)
+    while i < n:
+        ch = outer_masked[i]
+        if depth == 0 and at_prop_start:
+            if ch in " \t\r\n,":
+                i += 1
+                continue
+            m_loc = loc_prop_re.match(outer_clean[i:])
+            if m_loc:
+                raw_loc = m_loc.group(1) or m_loc.group(2) or ""
+                loc_open = i + m_loc.end() - 1
+                loc_close = _find_matching_brace(outer_masked, loc_open)
+                if loc_close == -1:
+                    break
+                norm_loc = "zh" if raw_loc.startswith("zh") else raw_loc
+                locales[norm_loc] = set(_extract_top_level_object_keys(outer_clean[loc_open + 1 : loc_close]))
+                i = loc_close + 1
+                at_prop_start = False
+                continue
+            at_prop_start = False
+        if ch in "{[(":
+            depth += 1
+        elif ch in "}])":
+            depth = max(0, depth - 1)
+        elif depth == 0 and ch == ",":
+            at_prop_start = True
+        i += 1
+
     return locales if locales else None
 
 
+def _has_unguarded_local_storage(script_text: str) -> bool:
+    """Return True if any non-comment, non-string localStorage access lies outside a try { ... } catch block."""
+    masked = _transform_js_lexemes(script_text, mask_strings=True)
+    if not re.search(r"\blocalStorage\b", masked):
+        return False
+
+    try_catch_ranges: list[tuple[int, int]] = []
+    for m_try in re.finditer(r"\btry\s*\{", masked):
+        open_b = masked.find("{", m_try.start())
+        close_b = _find_matching_brace(masked, open_b)
+        if close_b != -1 and re.match(r"^\s*catch\b", masked[close_b + 1 :]):
+            try_catch_ranges.append((open_b, close_b))
+
+    for m_ls in re.finditer(r"\blocalStorage\b", masked):
+        # Ignore object-literal property keys `{ localStorage: ... }`
+        if re.search(r"[{,]\s*$", masked[: m_ls.start()]) and re.match(r"^\s*:", masked[m_ls.end() :]):
+            continue
+        pos = m_ls.start()
+        if not any(t_open < pos < t_close for t_open, t_close in try_catch_ranges):
+            return True
+    return False
+
+
 def _check_privacy_text(rel_path: str, text: str, errors: list[dict[str, str]]) -> None:
-    if ABS_HOME_PATH_RE.search(text):
+    if ABS_HOME_PATH_RE.search(text) or WIN_HOME_PATH_RE.search(text):
         errors.append({
             "rule": "privacy_home_path",
             "path": rel_path,
@@ -189,17 +551,90 @@ def _check_privacy_text(rel_path: str, text: str, errors: list[dict[str, str]]) 
             "path": rel_path,
             "message": "Found RFC 1918 private IPv4 address (use RFC 5737 doc IPs like 203.0.113.10).",
         })
-    if SECRET_TOKEN_RE.search(text):
+    if SECRET_TOKEN_RE.search(text) or PRIVATE_KEY_HEADER_RE.search(text):
         errors.append({
             "rule": "privacy_secret_token",
             "path": rel_path,
-            "message": "Found credential/API token pattern in showcase file.",
+            "message": "Found credential/API token or private key pattern in showcase file.",
         })
 
 
-def _verify_mermaid_blocks(rel_path: str, md_text: str, errors: list[dict[str, str]]) -> None:
-    for match in MERMAID_BLOCK_RE.finditer(md_text):
-        block = match.group(2)
+def _find_mermaid_shape_end(line: str, start_idx: int, close_tok: str) -> int:
+    idx = start_idx
+    n = len(line)
+    while idx < n:
+        if line[idx] == '"':
+            idx += 1
+            while idx < n:
+                if line[idx] == "\\" and idx + 1 < n:
+                    idx += 2
+                    continue
+                if line[idx] == '"':
+                    idx += 1
+                    break
+                idx += 1
+            continue
+        if line.startswith(close_tok, idx):
+            return idx
+        idx += 1
+    return -1
+
+
+def _has_unquoted_mermaid_parens(block: str) -> bool:
+    shape_delims = (
+        ("[(", ")]"),
+        ("[[", "]]"),
+        ("([", "])"),
+        ("(((", ")))"),
+        ("((", "))"),
+        ("{{", "}}"),
+        ("[", "]"),
+        ("{", "}"),
+    )
+    for raw_line in block.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("%%") or MERMAID_DIRECTIVE_RE.match(stripped):
+            continue
+        pos = 0
+        n = len(stripped)
+        while pos < n:
+            m_node = MERMAID_NODE_ID_RE.search(stripped, pos)
+            if not m_node:
+                break
+            open_pos = m_node.start(2)
+            matched_delim: tuple[str, str] | None = None
+            for open_tok, close_tok in shape_delims:
+                if stripped.startswith(open_tok, open_pos):
+                    matched_delim = (open_tok, close_tok)
+                    break
+            if matched_delim is None:
+                pos = open_pos + 1
+                continue
+            open_tok, close_tok = matched_delim
+            inner_start = open_pos + len(open_tok)
+            close_pos = _find_mermaid_shape_end(stripped, inner_start, close_tok)
+            if close_pos == -1:
+                pos = inner_start
+                continue
+            inner = stripped[inner_start:close_pos].strip()
+            if open_tok == "[" and len(inner) >= 2 and inner[0] in "/\\" and inner[-1] in "/\\":
+                inner = inner[1:-1].strip()
+            is_quoted = len(inner) >= 2 and inner[0] == '"' and inner[-1] == '"'
+            if not is_quoted and ("(" in inner or ")" in inner):
+                return True
+            pos = close_pos + len(close_tok)
+    return False
+
+
+def _verify_mermaid_blocks(
+    rel_path: str,
+    fenced_blocks: list[tuple[str, str]],
+    errors: list[dict[str, str]],
+) -> None:
+    for info, block in fenced_blocks:
+        tokens = info.split()
+        if not tokens or tokens[0] != "mermaid":
+            continue
         first_line = ""
         for line in block.splitlines():
             stripped = line.strip()
@@ -213,34 +648,47 @@ def _verify_mermaid_blocks(rel_path: str, md_text: str, errors: list[dict[str, s
                 "path": rel_path,
                 "message": f"Unsupported or empty Mermaid diagram header: '{first_line or '<empty>'}'.",
             })
-        if UNQUOTED_MERMAID_PAREN_RE.search(block):
+        if (not first_line or first_line.startswith(("flowchart", "graph"))) and _has_unquoted_mermaid_parens(block):
             errors.append({
                 "rule": "unquoted_mermaid_label",
                 "path": rel_path,
-                "message": "Mermaid rectangular label contains parentheses without quotes; use id[\"Label (Detail)\"].",
+                "message": "Mermaid node label contains parentheses without quotes; use id[\"Label (Detail)\"].",
             })
+
+
+def _extract_regex_attr_values(pattern: re.Pattern[str], text: str) -> list[str]:
+    values: list[str] = []
+    for match in pattern.finditer(text):
+        val = match.group(1) if match.group(1) is not None else match.group(2)
+        if val is not None:
+            values.append(val)
+    return values
 
 
 def _verify_readme_file(repo_root: Path, readme_path: Path, errors: list[dict[str, str]]) -> None:
     rel = str(readme_path.relative_to(repo_root)).replace("\\", "/")
-    text = readme_path.read_text(encoding="utf-8")
+    text = _read_text_safe(readme_path)
     if not text.strip():
         errors.append({"rule": "empty_readme", "path": rel, "message": f"{rel} is empty."})
         return
 
     _check_privacy_text(rel, text, errors)
-    _verify_mermaid_blocks(rel, text, errors)
+    prose_no_fences, fenced_blocks = _parse_markdown_fences(text)
+    _verify_mermaid_blocks(rel, fenced_blocks, errors)
 
-    stripped = FENCED_BLOCK_RE.sub("", text)
-    if PLACEHOLDER_RE.search(stripped):
+    prose_clean = _strip_inline_code_and_html_comments(prose_no_fences)
+    prose_no_inline_only = _strip_inline_code_and_html_comments(
+        HTML_COMMENT_RE.sub(lambda m: m.group(0).replace("`", " "), prose_no_fences)
+    )
+    if PLACEHOLDER_RE.search(prose_clean) or PLACEHOLDER_RE.search(prose_no_inline_only):
         errors.append({
             "rule": "unfinished_placeholder",
             "path": rel,
             "message": f"{rel} contains unfinished TODO/FIXME/Lorem ipsum placeholder text.",
         })
 
-    open_details = len(re.findall(r"<details\b", stripped, re.IGNORECASE))
-    close_details = len(re.findall(r"</details\s*>", stripped, re.IGNORECASE))
+    open_details = len(re.findall(r"<details\b", prose_clean, re.IGNORECASE))
+    close_details = len(re.findall(r"</details\s*>", prose_clean, re.IGNORECASE))
     if open_details != close_details:
         errors.append({
             "rule": "unbalanced_details_tag",
@@ -248,11 +696,9 @@ def _verify_readme_file(repo_root: Path, readme_path: Path, errors: list[dict[st
             "message": f"{rel} has {open_details} <details> tag(s) vs {close_details} </details> tag(s).",
         })
 
-    targets: list[str] = []
-    for m in MD_LINK_RE.finditer(stripped):
-        targets.append(m.group(1))
-    for m in HTML_ATTR_PATH_RE.finditer(stripped):
-        targets.append(m.group(1))
+    targets = _extract_markdown_link_targets(prose_clean)
+    targets.extend(_extract_regex_attr_values(HTML_ATTR_PATH_RE, prose_clean))
+    targets.extend(_extract_regex_attr_values(HTML_HREF_RE, prose_clean))
 
     for raw_target in targets:
         if _is_external_or_anchor(raw_target):
@@ -260,56 +706,64 @@ def _verify_readme_file(repo_root: Path, readme_path: Path, errors: list[dict[st
         clean = _clean_rel_target(raw_target)
         if not clean:
             continue
-        resolved = (readme_path.parent / clean).resolve()
-        if not resolved.exists():
+        if not _is_valid_repo_target(repo_root, readme_path.parent, clean):
             errors.append({
                 "rule": "broken_relative_link",
                 "path": rel,
-                "message": f"Broken relative path '{raw_target}' in {rel}.",
+                "message": f"Broken or unsafe relative path '{raw_target}' in {rel}.",
             })
 
 
 def _verify_docs_site(repo_root: Path, index_path: Path, errors: list[dict[str, str]]) -> None:
     rel = str(index_path.relative_to(repo_root)).replace("\\", "/")
-    html = index_path.read_text(encoding="utf-8")
+    html = _read_text_safe(index_path)
     _check_privacy_text(rel, html, errors)
 
-    scripts = "\n".join(m.group(1) for m in SCRIPT_BLOCK_RE.finditer(html))
+    script_blocks = [m.group(1) for m in SCRIPT_BLOCK_RE.finditer(html)]
+    scripts = "\n".join(script_blocks)
     styles = "\n".join(m.group(1) for m in STYLE_BLOCK_RE.finditer(html))
     html_no_script = SCRIPT_BLOCK_RE.sub("", html)
+    html_no_script_style = STYLE_BLOCK_RE.sub("", html_no_script)
+    html_markup = HTML_COMMENT_RE.sub("", html_no_script_style)
 
-    if PLACEHOLDER_RE.search(html_no_script):
+    if PLACEHOLDER_RE.search(html_no_script_style):
         errors.append({
             "rule": "unfinished_placeholder",
             "path": rel,
             "message": f"{rel} contains unfinished TODO/FIXME/Lorem ipsum placeholder text.",
         })
 
-    # Verify relative src/poster assets inside static HTML
-    for m in HTML_ATTR_PATH_RE.finditer(html_no_script):
-        raw_target = m.group(1)
+    # Verify relative src/poster assets inside static HTML (outside <script>/<style>/HTML comments)
+    for raw_target in _extract_regex_attr_values(HTML_ATTR_PATH_RE, html_markup):
         if _is_external_or_anchor(raw_target) or "${" in raw_target:
             continue
         clean = _clean_rel_target(raw_target)
-        if clean and not (index_path.parent / clean).resolve().exists():
+        if clean and not _is_valid_repo_target(repo_root, index_path.parent, clean):
             errors.append({
                 "rule": "broken_asset_path",
                 "path": rel,
-                "message": f"Missing asset '{raw_target}' referenced in {rel}.",
+                "message": f"Missing or unsafe asset '{raw_target}' referenced in {rel}.",
             })
 
-    # Verify localStorage calls are wrapped inside try/catch for sandboxed previews
-    for ls_match in re.finditer(r"\blocalStorage\s*\.\s*(?:getItem|setItem|removeItem|clear)\b", scripts):
-        window_start = max(0, ls_match.start() - 260)
-        window_end = min(len(scripts), ls_match.end() + 260)
-        window = scripts[window_start:window_end]
-        if not re.search(r"\btry\s*\{", window) or not re.search(r"\bcatch\b", window):
+    # Verify relative <a href="..."> and <link href="..."> targets inside static HTML
+    for raw_target in _extract_regex_attr_values(HTML_HREF_RE, html_markup):
+        if _is_external_or_anchor(raw_target) or "${" in raw_target:
+            continue
+        clean = _clean_rel_target(raw_target)
+        if clean and not _is_valid_repo_target(repo_root, index_path.parent, clean):
             errors.append({
-                "rule": "unguarded_local_storage",
+                "rule": "broken_relative_link",
                 "path": rel,
-                "message": "Direct localStorage call without try/catch breaks sandboxed HTML previews (<iframe sandbox>).",
+                "message": f"Broken or unsafe relative link '{raw_target}' referenced in {rel}.",
             })
-            break
+
+    # Verify localStorage calls are wrapped inside brace-balanced try/catch blocks
+    if any(_has_unguarded_local_storage(blk) for blk in script_blocks):
+        errors.append({
+            "rule": "unguarded_local_storage",
+            "path": rel,
+            "message": "Direct localStorage call without try/catch breaks sandboxed HTML previews (<iframe sandbox>).",
+        })
 
     # Verify I18N dictionary parity and data-i18n coverage
     locales = extract_i18n_locale_keys(scripts)
@@ -325,7 +779,7 @@ def _verify_docs_site(repo_root: Path, index_path: Path, errors: list[dict[str, 
                 "message": f"I18N key parity mismatch (missing in zh: {missing_in_zh}; missing in en: {missing_in_en}).",
             })
 
-        dom_keys = {m.group(1) for m in DATA_I18N_RE.finditer(html_no_script)}
+        dom_keys = set(_extract_regex_attr_values(DATA_I18N_RE, html_markup))
         missing_dom = sorted(dom_keys - (en_keys & zh_keys))
         if missing_dom:
             errors.append({
@@ -356,27 +810,87 @@ def _verify_docs_site(repo_root: Path, index_path: Path, errors: list[dict[str, 
             })
 
 
+def _gitattributes_ignores_docs_assets(ga_text: str) -> bool:
+    covered_patterns = {
+        "docs",
+        "docs/",
+        "docs/*",
+        "docs/**",
+        "docs/assets",
+        "docs/assets/",
+        "docs/assets/*",
+        "docs/assets/**",
+    }
+    ignored = False
+    for raw_line in ga_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        pat = parts[0][1:] if parts[0].startswith("/") else parts[0]
+        attrs = parts[1:]
+        if pat in covered_patterns:
+            if "export-ignore" in attrs:
+                ignored = True
+            if "-export-ignore" in attrs or "!export-ignore" in attrs:
+                ignored = False
+    return ignored
+
+
 def verify_repository_showcase(repo_root: Path, *, require_docs_site: bool = False) -> dict[str, Any]:
     root = repo_root.resolve()
     errors: list[dict[str, str]] = []
     checked_files: list[str] = []
 
+    reported_readme_symlinks: set[str] = set()
     en_readme = root / "README.md"
-    if not en_readme.is_file():
+    en_valid = False
+    if en_readme.is_symlink():
+        reported_readme_symlinks.add("README.md")
+        errors.append({
+            "rule": "symlink_target",
+            "path": "README.md",
+            "message": "README.md must be a regular file inside the repository, not a symlink.",
+        })
+    elif not en_readme.is_file():
         errors.append({"rule": "missing_readme", "path": "README.md", "message": "Missing root README.md."})
     else:
+        en_valid = True
         checked_files.append("README.md")
         _verify_readme_file(root, en_readme, errors)
 
     zh_candidates = [root / "README_zh.md", root / "README.zh-CN.md"]
-    zh_readme = next((p for p in zh_candidates if p.is_file()), None)
+    zh_readme: Path | None = None
+    for cand in zh_candidates:
+        if cand.is_symlink():
+            reported_readme_symlinks.add(cand.name)
+            errors.append({
+                "rule": "symlink_target",
+                "path": cand.name,
+                "message": f"{cand.name} must be a regular file inside the repository, not a symlink.",
+            })
+        elif zh_readme is None and cand.is_file():
+            zh_readme = cand
+
+    if root.is_dir():
+        for extra_readme in sorted(root.glob("README*.md")):
+            if extra_readme.is_symlink() and extra_readme.name not in reported_readme_symlinks:
+                reported_readme_symlinks.add(extra_readme.name)
+                errors.append({
+                    "rule": "symlink_target",
+                    "path": extra_readme.name,
+                    "message": f"{extra_readme.name} must be a regular file inside the repository, not a symlink.",
+                })
+
     if zh_readme is not None:
         zh_rel = zh_readme.name
         checked_files.append(zh_rel)
         _verify_readme_file(root, zh_readme, errors)
-        if en_readme.is_file():
-            en_text = en_readme.read_text(encoding="utf-8")
-            zh_text = zh_readme.read_text(encoding="utf-8")
+        if en_valid:
+            en_text = _read_text_safe(en_readme)
+            zh_text = _read_text_safe(zh_readme)
             if zh_rel not in en_text:
                 errors.append({
                     "rule": "missing_lang_switch_link",
@@ -390,8 +904,21 @@ def verify_repository_showcase(repo_root: Path, *, require_docs_site: bool = Fal
                     "message": f"{zh_rel} does not cross-link back to README.md.",
                 })
 
-    docs_index = root / "docs" / "index.html"
-    if docs_index.is_file():
+    docs_dir = root / "docs"
+    docs_index = docs_dir / "index.html"
+    if docs_dir.is_symlink():
+        errors.append({
+            "rule": "symlink_target",
+            "path": "docs",
+            "message": "docs directory must not be a symlink.",
+        })
+    elif docs_index.is_symlink():
+        errors.append({
+            "rule": "symlink_target",
+            "path": "docs/index.html",
+            "message": "docs/index.html must be a regular file inside the repository, not a symlink.",
+        })
+    elif docs_index.is_file():
         checked_files.append("docs/index.html")
         _verify_docs_site(root, docs_index, errors)
     elif require_docs_site:
@@ -401,27 +928,72 @@ def verify_repository_showcase(repo_root: Path, *, require_docs_site: bool = Fal
             "message": "docs/index.html is required when --require-docs-site is set.",
         })
 
-    # Check release archive hygiene if large showcase media exists in docs/assets
-    assets_dir = root / "docs" / "assets"
     gitattributes = root / ".gitattributes"
-    if assets_dir.is_dir() and gitattributes.is_file():
-        has_large_media = any(
-            p.is_file() and p.stat().st_size >= LARGE_MEDIA_BYTES for p in assets_dir.rglob("*")
-        )
-        if has_large_media:
-            ga_text = gitattributes.read_text(encoding="utf-8")
-            has_ignore = any(
-                "export-ignore" in line
-                and not line.lstrip().startswith("#")
-                and ("docs/assets" in line or "docs/" in line)
-                for line in ga_text.splitlines()
-            )
-            if not has_ignore:
-                errors.append({
-                    "rule": "missing_assets_export_ignore",
-                    "path": ".gitattributes",
-                    "message": "docs/assets contains media >= 256 KB but .gitattributes lacks 'docs/assets export-ignore'.",
-                })
+    gitattributes_is_symlink = gitattributes.is_symlink()
+    if gitattributes_is_symlink:
+        errors.append({
+            "rule": "symlink_target",
+            "path": ".gitattributes",
+            "message": ".gitattributes must be a regular file inside the repository, not a symlink.",
+        })
+
+    # Check release archive hygiene and reject symlinks inside docs/assets
+    assets_dir = docs_dir / "assets"
+    if not docs_dir.is_symlink():
+        if assets_dir.is_symlink():
+            errors.append({
+                "rule": "symlink_target",
+                "path": "docs/assets",
+                "message": "docs/assets directory must not be a symlink.",
+            })
+        elif assets_dir.is_dir():
+            has_large_media = False
+            for dirpath, dirnames, filenames in os.walk(str(assets_dir), followlinks=False):
+                base_p = Path(dirpath)
+                kept_dirs: list[str] = []
+                for dname in sorted(dirnames):
+                    dp = base_p / dname
+                    if dp.is_symlink():
+                        rel_dp = str(dp.relative_to(root)).replace("\\", "/")
+                        errors.append({
+                            "rule": "symlink_target",
+                            "path": rel_dp,
+                            "message": f"{rel_dp} must not be a symlink.",
+                        })
+                    else:
+                        kept_dirs.append(dname)
+                dirnames[:] = kept_dirs
+                for fname in sorted(filenames):
+                    fp = base_p / fname
+                    if fp.is_symlink():
+                        rel_fp = str(fp.relative_to(root)).replace("\\", "/")
+                        errors.append({
+                            "rule": "symlink_target",
+                            "path": rel_fp,
+                            "message": f"{rel_fp} must not be a symlink.",
+                        })
+                    elif fp.is_file():
+                        try:
+                            if fp.stat().st_size >= LARGE_MEDIA_BYTES:
+                                has_large_media = True
+                        except OSError:
+                            pass
+
+            if has_large_media and not gitattributes_is_symlink:
+                if not gitattributes.is_file():
+                    errors.append({
+                        "rule": "missing_assets_export_ignore",
+                        "path": ".gitattributes",
+                        "message": "docs/assets contains media >= 256 KB but .gitattributes is missing 'docs/assets export-ignore'.",
+                    })
+                else:
+                    ga_text = _read_text_safe(gitattributes)
+                    if not _gitattributes_ignores_docs_assets(ga_text):
+                        errors.append({
+                            "rule": "missing_assets_export_ignore",
+                            "path": ".gitattributes",
+                            "message": "docs/assets contains media >= 256 KB but .gitattributes lacks 'docs/assets export-ignore'.",
+                        })
 
     return {
         "ok": len(errors) == 0,

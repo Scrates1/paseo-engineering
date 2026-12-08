@@ -28,6 +28,22 @@ BLOCK_RE = re.compile(
 IGNORE_BUILD_ARTIFACTS = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo")
 
 
+def _resolve_through_existing_ancestor(path: Path) -> Path:
+    """Resolve the deepest existing ancestor plus any not-yet-created trailing segments."""
+    cur = Path(os.path.abspath(str(path)))
+    trailing: list[str] = []
+    while not cur.exists() and not cur.is_symlink():
+        parent = cur.parent
+        if parent == cur:
+            break
+        trailing.append(cur.name)
+        cur = parent
+    resolved = cur.resolve()
+    for part in reversed(trailing):
+        resolved = resolved / part
+    return resolved
+
+
 def make_scripts_executable(dst: Path) -> None:
     """Ensure installed helper scripts (scripts/*.py) are executable on POSIX hosts."""
     if os.name == "nt":
@@ -41,7 +57,7 @@ def make_scripts_executable(dst: Path) -> None:
 
 
 def copy_skill_tree(src: Path, dst: Path, dry_run: bool) -> None:
-    if src.resolve() == dst.resolve():
+    if not dst.is_symlink() and _resolve_through_existing_ancestor(src) == _resolve_through_existing_ancestor(dst):
         print(f"Skill already at canonical path {dst}; skipping self-copy.")
         return
     if dry_run:
@@ -58,9 +74,9 @@ def copy_skill_tree(src: Path, dst: Path, dry_run: bool) -> None:
 
 
 def link_or_copy(src: Path, dst: Path, copy_mode: bool, dry_run: bool) -> None:
-    # Check parent overlap without following an existing dst symlink first
-    dst_non_symlink = dst.parent.resolve() / dst.name if dst.parent.exists() else dst
-    if dst_non_symlink == src.resolve():
+    # Check parent overlap without following an existing dst leaf symlink, even if dst.parent doesn't exist yet
+    dst_non_symlink = _resolve_through_existing_ancestor(dst.parent) / dst.name
+    if dst_non_symlink == _resolve_through_existing_ancestor(src):
         print(f"Skipping discovery target identical to canonical path: {dst}")
         return
     if dry_run:
@@ -136,20 +152,61 @@ def write_file_atomic_mode(path: Path, content: str, mode: int) -> None:
         raise
 
 
-def update_paseo_config(paseo_home: Path, skill_md_path: Path, lang: str, dry_run: bool) -> bool:
+def update_paseo_config(paseo_home: Path, skill_md_path: Path, lang: str, dry_run: bool) -> tuple[bool, bool]:
+    """Update Paseo config.json non-destructively; returns (updated, ok)."""
     cfg_path = paseo_home / "config.json"
     if cfg_path.is_symlink():
         print(f"Error: {cfg_path} is a symlink; refusing to modify symlinked config.json.", file=sys.stderr)
-        return False
-    if not cfg_path.is_file():
+        return False, False
+    if not cfg_path.exists():
         print(f"Paseo config not found at {cfg_path}; skipping config.json update (skill files still installed).")
-        return False
+        return False, True
+    if not cfg_path.is_file():
+        print(f"Error: {cfg_path} is not a regular file; leaving config untouched.", file=sys.stderr)
+        return False, False
 
     try:
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        original_raw_text = cfg_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"Error: failed to read {cfg_path} ({exc}); leaving config untouched.", file=sys.stderr)
+        return False, False
+
+    try:
+        data = json.loads(original_raw_text)
     except json.JSONDecodeError as exc:
         print(f"Error: {cfg_path} is not valid JSON ({exc}); leaving config untouched.", file=sys.stderr)
-        return False
+        return False, False
+
+    if not isinstance(data, dict):
+        print(
+            f"Error: {cfg_path} root must be a JSON object, got {type(data).__name__}; leaving config untouched.",
+            file=sys.stderr,
+        )
+        return False, False
+
+    raw_daemon = data.get("daemon")
+    if raw_daemon is not None and not isinstance(raw_daemon, dict):
+        print(
+            f"Error: {cfg_path} 'daemon' field must be a JSON object, got {type(raw_daemon).__name__}; leaving config untouched.",
+            file=sys.stderr,
+        )
+        return False, False
+
+    if isinstance(raw_daemon, dict):
+        raw_prompt = raw_daemon.get("appendSystemPrompt")
+        if raw_prompt is not None and not isinstance(raw_prompt, str):
+            print(
+                f"Error: {cfg_path} 'daemon.appendSystemPrompt' must be a string; leaving config untouched.",
+                file=sys.stderr,
+            )
+            return False, False
+        raw_profiles = raw_daemon.get("agentProfiles")
+        if raw_profiles is not None and not isinstance(raw_profiles, list):
+            print(
+                f"Error: {cfg_path} 'daemon.agentProfiles' must be a JSON array; leaving config untouched.",
+                file=sys.stderr,
+            )
+            return False, False
 
     profile_file = REPO_ROOT / "profiles" / (
         "paseo-profiles.zh-CN.json" if lang == "zh-CN" else "paseo-profiles.en.json"
@@ -160,22 +217,35 @@ def update_paseo_config(paseo_home: Path, skill_md_path: Path, lang: str, dry_ru
 
     if dry_run:
         print(f"[dry-run] Non-destructively upsert prompt block & {len(managed_profiles)} profiles in {cfg_path} (lang={lang})")
-        return False
+        return False, True
 
-    st_mode = cfg_path.stat().st_mode & 0o777
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    bak_path = paseo_home / f"config.json.before-{SKILL_NAME}-{stamp}.bak"
-    write_file_atomic_mode(bak_path, cfg_path.read_text(encoding="utf-8"), st_mode)
-
-    daemon = data.setdefault("daemon", {})
+    daemon = data.get("daemon")
+    if daemon is None:
+        daemon = {}
+        data["daemon"] = daemon
     daemon["appendSystemPrompt"] = upsert_system_prompt(daemon.get("appendSystemPrompt"), managed_block)
     daemon["agentProfiles"] = upsert_profiles(daemon.get("agentProfiles"), managed_profiles)
 
     serialized = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    if serialized == original_raw_text:
+        (paseo_home / "runs").mkdir(parents=True, exist_ok=True)
+        print(f"Paseo config at {cfg_path} is already up to date; skipping backup and rewrite.")
+        return False, True
+
+    st_mode = cfg_path.stat().st_mode & 0o777
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    base_bak_name = f"config.json.before-{SKILL_NAME}-{stamp}"
+    bak_path = paseo_home / f"{base_bak_name}.bak"
+    bak_idx = 1
+    while bak_path.exists() or bak_path.is_symlink():
+        bak_path = paseo_home / f"{base_bak_name}-{bak_idx}.bak"
+        bak_idx += 1
+
+    write_file_atomic_mode(bak_path, original_raw_text, st_mode)
     write_file_atomic_mode(cfg_path, serialized, st_mode)
     (paseo_home / "runs").mkdir(parents=True, exist_ok=True)
     print(f"Updated {cfg_path} (backup saved to {bak_path})")
-    return True
+    return True, True
 
 
 def try_reload_paseo(user_home: Path, paseo_home: Path, dry_run: bool, skip_reload: bool) -> None:
@@ -183,18 +253,22 @@ def try_reload_paseo(user_home: Path, paseo_home: Path, dry_run: bool, skip_relo
         return
     paseo_bin = shutil.which("paseo")
     if not paseo_bin:
-        candidate = user_home / ".local" / "bin" / "paseo"
-        if candidate.is_file():
-            paseo_bin = str(candidate)
+        paseo_bin = shutil.which("paseo", path=str(user_home / ".local" / "bin"))
     if not paseo_bin:
         print("Note: 'paseo' CLI not on PATH; run 'paseo reload' manually if a Paseo daemon is active.")
         return
-    res = subprocess.run(
-        [paseo_bin, "--home", str(paseo_home), "reload"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        res = subprocess.run(
+            [paseo_bin, "--home", str(paseo_home), "reload"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except OSError as exc:
+        print(f"Note: failed to invoke 'paseo reload': {exc}")
+        return
     if res.returncode == 0:
         print("Reloaded Paseo daemon configuration live.")
     else:
@@ -207,7 +281,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--skills",
         default=",".join(SKILL_NAMES),
-        help=f"Comma-separated skills to install (default: {','.join(SKILL_NAMES)})",
+        help=f"Comma-separated skills to install (default: {', '.join(SKILL_NAMES)})",
     )
     parser.add_argument("--home", type=Path, default=Path.home(), help="Target user home directory (default: ~)")
     parser.add_argument("--paseo-home", type=Path, default=None, help="Override Paseo home directory (default: <home>/.paseo)")
@@ -230,8 +304,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    user_home = args.home.expanduser().resolve()
-    paseo_home = args.paseo_home.expanduser().resolve() if args.paseo_home else user_home / ".paseo"
+    user_home = _resolve_through_existing_ancestor(args.home.expanduser())
+    raw_paseo_home = args.paseo_home.expanduser() if args.paseo_home else (user_home / ".paseo")
+    paseo_home = _resolve_through_existing_ancestor(raw_paseo_home)
 
     for skill_name in selected_skills:
         src_skill = REPO_ROOT / "skills" / skill_name
@@ -252,7 +327,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.no_paseo_config and SKILL_NAME in selected_skills:
         primary_skill_md = paseo_home / "skills" / SKILL_NAME / "SKILL.md"
-        updated = update_paseo_config(paseo_home, primary_skill_md, lang, args.dry_run)
+        updated, ok = update_paseo_config(paseo_home, primary_skill_md, lang, args.dry_run)
+        if not ok:
+            return 1
         if updated:
             try_reload_paseo(user_home, paseo_home, args.dry_run, args.no_reload)
 

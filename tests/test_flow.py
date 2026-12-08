@@ -5,10 +5,13 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -29,15 +32,45 @@ def _load_flow():
         sys.dont_write_bytecode = prev
 
 
+def _rmtree(path: Path) -> None:
+    def _recover(func, target, _exc):
+        with contextlib.suppress(OSError):
+            os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+            func(target)
+
+    if not path.exists() and not path.is_symlink():
+        return
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_recover)
+    else:
+        shutil.rmtree(path, onerror=lambda f, p, e: _recover(f, p, e[1]))
+
+
 flow = _load_flow()
 
 MOCK_PASEO_SOURCE = r'''
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
+
+
+def rm_tree(target):
+    def recover(func, p, _exc):
+        try:
+            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+            func(p)
+        except OSError:
+            pass
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(target, onexc=recover)
+    else:
+        shutil.rmtree(target, onerror=lambda f, p, e: recover(f, p, e[1]))
+
 
 root = Path(os.environ["MOCK_PASEO_ROOT"])
 root.mkdir(parents=True, exist_ok=True)
@@ -46,7 +79,7 @@ home = None
 if len(argv) >= 2 and argv[0] == "--home":
     home = argv[1]
     argv = argv[2:]
-with (root / "calls.jsonl").open("a") as fh:
+with (root / "calls.jsonl").open("a", encoding="utf-8") as fh:
     fh.write(json.dumps({"argv": argv, "home": home, "paseo_host": os.environ.get("PASEO_HOST")}) + "\n")
 mode = os.environ.get("MOCK_PASEO_MODE", "ok")
 if mode == "daemon-down":
@@ -59,7 +92,7 @@ if mode == "garbage" and argv[:2] == ["provider", "ls"]:
     print("this is not json")
     sys.exit(0)
 db_path = root / "workspaces.json"
-db = json.loads(db_path.read_text()) if db_path.exists() else {}
+db = json.loads(db_path.read_text(encoding="utf-8")) if db_path.exists() else {}
 
 
 def opt(name):
@@ -74,7 +107,7 @@ def out(obj):
 if argv[:2] == ["project", "create"]:
     out({"projectId": "prj_mock", "path": argv[-1]})
 bg_path = root / "background.json"
-bg_ids = json.loads(bg_path.read_text()) if bg_path.exists() else []
+bg_ids = json.loads(bg_path.read_text(encoding="utf-8")) if bg_path.exists() else []
 if argv[:2] == ["workspace", "ls"]:
     want_bg = "--background" in argv
     items = [{"workspaceId": k, "cwd": v} for k, v in db.items() if (k in bg_ids) == want_bg]
@@ -84,7 +117,7 @@ if argv[:2] == ["workspace", "create"]:
     if mode in ("existing-cwd", "no-cwd-existing"):
         ws_id = "wks_%d" % (len(db) + 1)
         db[ws_id] = os.environ["MOCK_PASEO_EXISTING_CWD"]
-        db_path.write_text(json.dumps(db))
+        db_path.write_text(json.dumps(db), encoding="utf-8")
         out({"workspaceId": ws_id, "cwd": db[ws_id]} if mode == "existing-cwd" else {"workspaceId": ws_id})
     if mode == "no-cwd-rename-concurrent":
         subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "-b", branch, str(root / "concurrent-wt"), base])
@@ -99,19 +132,19 @@ if argv[:2] == ["workspace", "create"]:
     res = subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "-b", actual, str(wt), base],
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if res.returncode != 0:
-        sys.stderr.write(res.stderr.decode())
+        sys.stderr.write(res.stderr.decode("utf-8", errors="replace"))
         sys.exit(1)
     db[ws_id] = str(wt)
-    db_path.write_text(json.dumps(db))
+    db_path.write_text(json.dumps(db), encoding="utf-8")
     if "--background" in argv:
-        bg_path.write_text(json.dumps(bg_ids + [ws_id]))
+        bg_path.write_text(json.dumps(bg_ids + [ws_id]), encoding="utf-8")
     if mode in ("no-cwd", "no-cwd-rename-concurrent"):
         out({"workspaceId": ws_id})
     out({"workspaceId": ws_id, "cwd": str(wt), "background": "--background" in argv})
 if argv[:2] == ["workspace", "archive"]:
     wt = db.get(argv[2])
     if wt and Path(wt).exists():
-        shutil.rmtree(wt)
+        rm_tree(wt)
     out({"workspaceId": argv[2], "archived": True})
 providers = json.loads(os.environ.get("MOCK_PASEO_PROVIDERS", "{}"))
 if argv[:2] == ["provider", "ls"]:
@@ -130,9 +163,9 @@ REVIEWER = "codex/gpt-6.1-sol"
 REVIEWER_B = "antigravity/gemini-4-neon-xhigh"
 
 
-@unittest.skipIf(os.name == "nt", "POSIX-only integration tests")
 class FlowTestBase(unittest.TestCase):
     def setUp(self) -> None:
+        self._cmd_seq = 0
         self.tmp = Path(tempfile.mkdtemp(prefix="flow-test-")).resolve()
         self.repo = self.tmp / "repo"
         self.repo.mkdir()
@@ -141,17 +174,27 @@ class FlowTestBase(unittest.TestCase):
         for key, val in (("user.name", "Flow Test"), ("user.email", "flow@example.com"),
                          ("commit.gpgsign", "false"), ("core.autocrlf", "false")):
             self.git(self.repo, "config", key, val)
-        (self.repo / "app.py").write_text("def answer():\n    return 41\n\n\ndef other():\n    return 1\n")
-        (self.repo / "README.md").write_text("demo\n")
+        (self.repo / "app.py").write_text(
+            "def answer():\n    return 41\n\n\ndef other():\n    return 1\n", encoding="utf-8"
+        )
+        (self.repo / "README.md").write_text("demo\n", encoding="utf-8")
         self.git(self.repo, "add", "-A")
         self.git(self.repo, "commit", "-q", "-m", "initial")
         self.run_dir = self.tmp / "run"
         self.paseo_home = self.tmp / "paseo-home"
         self.mock_root = self.tmp / "paseo-mock"
-        mock_bin = self.tmp / "bin" / "paseo"
-        mock_bin.parent.mkdir()
-        mock_bin.write_text(f"#!{sys.executable}\n" + MOCK_PASEO_SOURCE)
-        mock_bin.chmod(0o755)
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        mock_py = bin_dir / "paseo.py"
+        mock_py.write_text(f"#!{sys.executable}\n" + MOCK_PASEO_SOURCE, encoding="utf-8")
+        if os.name == "nt":
+            mock_bin = bin_dir / "paseo.cmd"
+            mock_bin.write_bytes(f'@echo off\r\n"{sys.executable}" -B "%~dp0paseo.py" %*\r\n'.encode("utf-8"))
+        else:
+            mock_bin = bin_dir / "paseo"
+            mock_bin.write_text(f"#!{sys.executable} -B\n" + MOCK_PASEO_SOURCE, encoding="utf-8")
+            mock_bin.chmod(0o755)
+        self.mock_bin_dir = bin_dir
         self.env = mock.patch.dict(os.environ, {
             "PASEO_BIN": str(mock_bin),
             "MOCK_PASEO_ROOT": str(self.mock_root),
@@ -163,14 +206,32 @@ class FlowTestBase(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.env.stop()
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        _rmtree(self.tmp)
 
     # ---------------------------------------------------------------- helpers
     def git(self, cwd, *args) -> str:
         res = subprocess.run(["git", "-C", str(cwd)] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if res.returncode != 0:
-            raise AssertionError(f"git {args} failed: {res.stderr.decode()}")
-        return res.stdout.decode().strip()
+            raise AssertionError(f"git {args} failed: {res.stderr.decode('utf-8', errors='replace')}")
+        return res.stdout.decode("utf-8", errors="replace").strip()
+
+    def py_cmd(self, code: str) -> str:
+        self._cmd_seq += 1
+        cmd_dir = self.tmp / "_verify_cmds"
+        cmd_dir.mkdir(exist_ok=True)
+        script = cmd_dir / f"cmd_{self._cmd_seq}.py"
+        script.write_text(code + "\n", encoding="utf-8")
+        if os.name == "nt":
+            return f'call "{sys.executable}" -B "{script}"'
+        return f"{shlex.quote(sys.executable)} -B {shlex.quote(str(script))}"
+
+    def symlink_or_skip(self, target: Path, link: Path, target_is_directory: bool = False) -> None:
+        try:
+            os.symlink(str(target), str(link), target_is_directory=target_is_directory)
+        except OSError as exc:
+            if os.name == "nt":
+                self.skipTest(f"Windows symlink privilege unavailable: {exc}")
+            raise
 
     def flow(self, *args, expect=0, glob=()):
         argv = ["--run-dir", str(self.run_dir), "--paseo-home", str(self.paseo_home)] + list(glob) + list(args)
@@ -192,7 +253,7 @@ class FlowTestBase(unittest.TestCase):
         return err
 
     def state(self):
-        return json.loads((self.run_dir / "state.json").read_text())
+        return json.loads((self.run_dir / "state.json").read_text(encoding="utf-8"))
 
     def slice(self, sid):
         return self.state()["slices"][sid]
@@ -203,7 +264,7 @@ class FlowTestBase(unittest.TestCase):
     def commit(self, cwd, rel, content, msg="change") -> str:
         path = Path(cwd) / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content)
+        path.write_text(content, encoding="utf-8")
         self.git(cwd, "add", "-A")
         self.git(cwd, "commit", "-q", "-m", msg)
         return self.git(cwd, "rev-parse", "HEAD")
@@ -212,7 +273,7 @@ class FlowTestBase(unittest.TestCase):
         log = self.mock_root / "calls.jsonl"
         if not log.exists():
             return []
-        return [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
+        return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
 
     def ledger_snapshot(self):
         return ((self.run_dir / "state.json").read_bytes(), (self.run_dir / "status.md").read_bytes(),
@@ -228,7 +289,7 @@ class FlowTestBase(unittest.TestCase):
         self.flow("assign-worker", "--slice", sid, "--model", worker)
         wt = self.wt(sid)
         if content is None:
-            content = (wt / rel).read_text().replace("41", "42") if (wt / rel).exists() else "x\n"
+            content = (wt / rel).read_text(encoding="utf-8").replace("41", "42") if (wt / rel).exists() else "x\n"
         return self.commit(wt, rel, content, f"fix {sid}")
 
     def gear2_ready(self, slices="a,b"):
@@ -265,6 +326,16 @@ class NormalizeFamilyTest(unittest.TestCase):
             "qwen3-coder": "qwen",
             "antigravity/mystery-model": "other:mystery",
             "codex/default": "openai",
+            "openrouter/openai/o3-mini": "openai",
+            "openrouter/anthropic/claude-3.7-sonnet": "anthropic",
+            "opencode/anthropic/claude-sonnet-4": "anthropic",
+            "openrouter/anthropic/haiku": "anthropic",
+            "openrouter/google/gemini-2.5-pro": "google",
+            "chatgpt-4o-latest": "openai",
+            "openrouter/openai/chatgpt-4o-latest": "openai",
+            "openrouter/deepseek/deepseek-r1": "deepseek",
+            "openrouter/qwen/qwen-2.5-coder-32b": "qwen",
+            "openrouter/mistralai/mistral-large": "other:mistral",
         }
         for spec, fam in table.items():
             with self.subTest(spec=spec):
@@ -297,8 +368,9 @@ class GearOneFlowTest(FlowTestBase):
         self.gear1_ready()
         st = self.state()
         self.assertEqual((st["state"], st["gear"], st["aligned_slices"]), ("EXECUTION_READY", 1, ["main-fix"]))
-        for name in ("state.json", "status.md"):
-            self.assertEqual((self.run_dir / name).stat().st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            for name in ("state.json", "status.md"):
+                self.assertEqual((self.run_dir / name).stat().st_mode & 0o777, 0o600)
         head = self.implement("main-fix", "fix/answer")
         sl = self.slice("main-fix")
         self.assertEqual(sl["backend"], "paseo")
@@ -313,7 +385,11 @@ class GearOneFlowTest(FlowTestBase):
         self.assertEqual(st["expected_main_head_sha"], head)
         self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), head)
         wt = self.wt("main-fix")
-        self.flow("verify-integration", "--cmd", "grep -q 42 app.py")
+        self.flow(
+            "verify-integration",
+            "--cmd",
+            self.py_cmd('from pathlib import Path; import sys; sys.exit(0 if "42" in Path("app.py").read_text(encoding="utf-8") else 1)'),
+        )
         self.assertEqual(self.state()["state"], "COMPLETED")
         self.assertFalse(wt.exists())
         self.assertEqual(self.git(self.repo, "branch", "--list", "fix/answer"), "")
@@ -334,7 +410,7 @@ class GearOneFlowTest(FlowTestBase):
         self.flow("enter-review", "--slice", "main-fix", "--reviewer-model", REVIEWER)
         self.flow("record-review", "--slice", "main-fix", "--verdict", "PASS", "--blockers", "0")
         self.flow("integrate", "--slice", "main-fix")
-        self.flow("verify-integration", "--cmd", "exit 3", expect=flow.EXIT_VERIFY_FAILED)
+        self.flow("verify-integration", "--cmd", self.py_cmd("import sys; sys.exit(3)"), expect=flow.EXIT_VERIFY_FAILED)
         self.assertEqual(self.state()["state"], "MERGED_PENDING_VERIFY")
         self.assertTrue(self.wt("main-fix").exists())
 
@@ -484,7 +560,7 @@ class PaseoBackendTest(FlowTestBase):
         self.assertEqual((user_wt / "app.py").read_text(), "uncommitted user edit\n")
         self.assertEqual((user_wt / "notes.txt").read_text(), "untracked user notes\n")
         self.assertEqual(self.git(user_wt, "status", "--porcelain"), user_status)
-        self.assertIn(str(user_wt), self.git(self.repo, "worktree", "list"))
+        self.assertIn(user_wt.resolve(), flow.worktree_branches(self.repo, strict=True))
         branches_after = set(self.git(self.repo, "for-each-ref", "--format=%(refname:short)", "refs/heads").split())
         self.assertEqual(branches_after, branches_before)
         self.assertNotIn("main-fix", self.state()["slices"])
@@ -547,8 +623,8 @@ class PaseoBackendTest(FlowTestBase):
         self.reject("isolate", "--slice", "main-fix", "--branch", "fix/answer", "--backend", "paseo",
                     contains="pre-existing worktree")
         self.assertEqual((user_wt / "app.py").read_text(), "uncommitted user edit\n")
-        self.assertEqual((user_wt / "notes.txt").read_text(), "untracked notes\n")
-        self.assertIn(str(user_wt), self.git(self.repo, "worktree", "list"))
+        self.assertEqual((user_wt / "notes.txt").read_text(encoding="utf-8"), "untracked notes\n")
+        self.assertIn(user_wt.resolve(), flow.worktree_branches(self.repo, strict=True))
         self.assertNotEqual(self.git(self.repo, "branch", "--list", "user/wip"), "")
         self.assertFalse([c for c in self.calls() if c["argv"][:2] == ["workspace", "archive"]])
         self.assertNotIn("main-fix", self.state()["slices"])
@@ -567,7 +643,7 @@ class PaseoBackendTest(FlowTestBase):
         # The concurrent worktree that happens to carry the requested branch name is untouched.
         self.assertTrue(concurrent.is_dir())
         self.assertNotEqual(self.git(self.repo, "branch", "--list", "fix/answer"), "")
-        self.assertIn(str(concurrent), self.git(self.repo, "worktree", "list"))
+        self.assertIn(concurrent.resolve(), flow.worktree_branches(self.repo, strict=True))
 
     def test_missing_cwd_unresolvable_never_archives(self) -> None:
         self.gear1_ready()
@@ -612,13 +688,21 @@ class PaseoBackendTest(FlowTestBase):
 
     def test_worktree_listing_handles_newline_paths_and_strict_failure_aborts(self) -> None:
         self.gear1_ready()
-        odd = self.tmp / "odd\nname"
+        odd = self.tmp / ("odd space name" if os.name == "nt" else "odd\nname")
         self.git(self.repo, "worktree", "add", "-q", "-b", "user/odd", str(odd))
         listing = flow.worktree_branches(self.repo, strict=True)
         self.assertIn(odd.resolve(), listing)
         branch, head = listing[odd.resolve()]
         self.assertEqual(branch, "user/odd")
         self.assertEqual(head, self.git(self.repo, "rev-parse", "HEAD"))
+        nl_wt = self.tmp / "synthetic\nworktree"
+        nl_payload = (
+            b"worktree " + os.fsencode(str(nl_wt)) + b"\0HEAD " + head.encode("ascii")
+            + b"\0branch refs/heads/user/nl\0\0"
+        )
+        with mock.patch.object(flow, "git_raw", return_value=subprocess.CompletedProcess(["git"], 0, nl_payload, b"")):
+            parsed = flow.worktree_branches(self.repo, strict=True)
+        self.assertEqual(parsed.get(nl_wt.resolve()), ("user/nl", head))
         os.environ["MOCK_PASEO_MODE"] = "existing-cwd"
         os.environ["MOCK_PASEO_EXISTING_CWD"] = str(odd)
         self.reject("isolate", "--slice", "main-fix", "--branch", "fix/answer", "--backend", "paseo",
@@ -699,7 +783,7 @@ class PaseoBackendTest(FlowTestBase):
         self.assertEqual(update_ref_deletes, [])
         self.assertTrue(wt.is_dir())
         self.assertNotEqual(self.git(self.repo, "branch", "--list", "fix/answer-1"), "")
-        self.assertIn(str(wt), self.git(self.repo, "worktree", "list"))
+        self.assertIn(wt.resolve(), flow.worktree_branches(self.repo, strict=True))
         self.assertNotIn("main-fix", self.state()["slices"])
 
         # Listing failure after cleanup is treated the same way: the branch is kept.
@@ -892,7 +976,14 @@ class GearTwoFlowTest(FlowTestBase):
         self.pass_gear2("b")
         self.flow("integrate", "--slice", "b")
         self.assertEqual(self.state()["state"], "MERGED_PENDING_VERIFY")
-        self.flow("verify-integration", "--cmd", "test -f other.txt && grep -q 42 app.py")
+        self.flow(
+            "verify-integration",
+            "--cmd",
+            self.py_cmd(
+                'from pathlib import Path; import sys; '
+                'sys.exit(0 if Path("other.txt").is_file() and "42" in Path("app.py").read_text(encoding="utf-8") else 1)'
+            ),
+        )
         self.assertEqual(self.state()["state"], "COMPLETED")
         for sid, br in (("a", "feat/a"), ("b", "feat/b")):
             self.assertFalse(self.wt(sid).exists())
@@ -1039,7 +1130,11 @@ class GearTwoFlowTest(FlowTestBase):
         self.assertEqual((self.repo / "README.md").read_text(), "user wip\n")
         self.assertIn("41", (self.repo / "app.py").read_text())
         self.assertEqual(self.state()["state"], "MERGED_PENDING_VERIFY")
-        self.flow("verify-integration", "--cmd", "grep -q 42 app.py")
+        self.flow(
+            "verify-integration",
+            "--cmd",
+            self.py_cmd('from pathlib import Path; import sys; sys.exit(0 if "42" in Path("app.py").read_text(encoding="utf-8") else 1)'),
+        )
         self.assertEqual(self.state()["state"], "COMPLETED")
         self.assertFalse(wt.exists())
 
@@ -1234,26 +1329,40 @@ class PostReviewHardeningTest(FlowTestBase):
             self.assertTrue(wt.exists())
             self.assertNotEqual(self.git(self.repo, "branch", "--list", "fix/answer"), "")
 
-        (integ / "junk.txt").write_text("x")
+        (integ / "junk.txt").write_text("x", encoding="utf-8")
         before = self.ledger_snapshot()
-        self.reject("verify-integration", "--cmd", "exit 0", contains="untracked")
+        self.reject("verify-integration", "--cmd", self.py_cmd("import sys; sys.exit(0)"), contains="untracked")
         self.assertEqual(self.ledger_snapshot(), before)
         (integ / "junk.txt").unlink()
-        (integ / "app.py").write_text("tampered\n")
-        self.reject("verify-integration", "--cmd", "exit 0", contains="before --cmd")
+        (integ / "app.py").write_text("tampered\n", encoding="utf-8")
+        self.reject("verify-integration", "--cmd", self.py_cmd("import sys; sys.exit(0)"), contains="before --cmd")
         self.git(integ, "checkout", "--", "app.py")
-        (self.repo / "local.cfg").write_text("secret=2\n")
-        self.reject("verify-integration", "--cmd", "exit 0", contains="working tree changed")
-        (self.repo / "local.cfg").write_text("secret=1\n")
+        (self.repo / "local.cfg").write_text("secret=2\n", encoding="utf-8")
+        self.reject("verify-integration", "--cmd", self.py_cmd("import sys; sys.exit(0)"), contains="working tree changed")
+        (self.repo / "local.cfg").write_text("secret=1\n", encoding="utf-8")
         assert_pending()
-        self.flow("verify-integration", "--cmd", "touch leftover.txt", expect=flow.EXIT_VERIFY_FAILED)
+        self.flow(
+            "verify-integration",
+            "--cmd",
+            self.py_cmd('from pathlib import Path; Path("leftover.txt").write_text("", encoding="utf-8")'),
+            expect=flow.EXIT_VERIFY_FAILED,
+        )
         assert_pending()
         self.assertIn("after --cmd", self.state()["verifications"][-1]["integrity_failure"])
         (integ / "leftover.txt").unlink()
-        self.flow("verify-integration", "--cmd", "echo more >> app.py", expect=flow.EXIT_VERIFY_FAILED)
+        self.flow(
+            "verify-integration",
+            "--cmd",
+            self.py_cmd('from pathlib import Path; p = Path("app.py"); p.write_text(p.read_text(encoding="utf-8") + "more\\n", encoding="utf-8")'),
+            expect=flow.EXIT_VERIFY_FAILED,
+        )
         assert_pending()
         self.git(integ, "checkout", "--", "app.py")
-        self.flow("verify-integration", "--cmd", "grep -q 42 app.py")
+        self.flow(
+            "verify-integration",
+            "--cmd",
+            self.py_cmd('from pathlib import Path; import sys; sys.exit(0 if "42" in Path("app.py").read_text(encoding="utf-8") else 1)'),
+        )
         self.assertEqual(self.state()["state"], "COMPLETED")
         self.assertFalse(wt.exists())
 
@@ -1264,15 +1373,29 @@ class PostReviewHardeningTest(FlowTestBase):
         self.flow("record-review", "--slice", "main-fix", "--verdict", "PASS", "--blockers", "0")
         self.flow("integrate", "--slice", "main-fix")
         wt = self.wt("main-fix")
-        self.flow("verify-integration", "--cmd", "echo x >> README.md", expect=flow.EXIT_VERIFY_FAILED)
+        self.flow(
+            "verify-integration",
+            "--cmd",
+            self.py_cmd('from pathlib import Path; p = Path("README.md"); p.write_text(p.read_text(encoding="utf-8") + "x\\n", encoding="utf-8")'),
+            expect=flow.EXIT_VERIFY_FAILED,
+        )
         self.assertEqual(self.state()["state"], "MERGED_PENDING_VERIFY")
         self.assertTrue(wt.exists())
         self.git(self.repo, "checkout", "--", "README.md")
-        self.flow("verify-integration", "--cmd", "touch build.log", expect=flow.EXIT_VERIFY_FAILED)
+        self.flow(
+            "verify-integration",
+            "--cmd",
+            self.py_cmd('from pathlib import Path; Path("build.log").write_text("", encoding="utf-8")'),
+            expect=flow.EXIT_VERIFY_FAILED,
+        )
         self.assertEqual(self.state()["state"], "MERGED_PENDING_VERIFY")
         self.assertTrue(wt.exists())
         (self.repo / "build.log").unlink()
-        self.flow("verify-integration", "--cmd", "grep -q 42 app.py")
+        self.flow(
+            "verify-integration",
+            "--cmd",
+            self.py_cmd('from pathlib import Path; import sys; sys.exit(0 if "42" in Path("app.py").read_text(encoding="utf-8") else 1)'),
+        )
         self.assertEqual(self.state()["state"], "COMPLETED")
         self.assertFalse(wt.exists())
 
@@ -1299,7 +1422,15 @@ class PostReviewHardeningTest(FlowTestBase):
         self.pass_gear2("b")
         self.flow("integrate", "--slice", "b")
         self.assertEqual(self.state()["state"], "MERGED_PENDING_VERIFY")
-        self.flow("verify-integration", "--cmd", "test -f b.txt && test -f c.txt && grep -q 42 app.py")
+        self.flow(
+            "verify-integration",
+            "--cmd",
+            self.py_cmd(
+                'from pathlib import Path; import sys; '
+                'sys.exit(0 if Path("b.txt").is_file() and Path("c.txt").is_file() '
+                'and "42" in Path("app.py").read_text(encoding="utf-8") else 1)'
+            ),
+        )
         self.assertEqual(self.state()["state"], "COMPLETED")
 
     def test_user_override_ledger_cannot_bypass_physical_gates(self) -> None:
@@ -1408,28 +1539,218 @@ class GitEdgeCaseTest(FlowTestBase):
         self.assertEqual(self.state()["state"], "MERGED_PENDING_VERIFY")
 
 
-@unittest.skipIf(os.name == "nt", "POSIX permissions")
+class CrossPlatformAndSecurityHardeningTest(FlowTestBase):
+    def test_symlink_rejected_on_run_dir_state_json_status_md_and_lock(self) -> None:
+        self.flow("init", "--repo", str(self.repo))
+        sym_run = self.tmp / "sym-run"
+        self.symlink_or_skip(self.run_dir, sym_run, target_is_directory=True)
+        self.reject("status", glob=["--run-dir", str(sym_run)], contains="symlink")
+
+        # Symlinked --task-id targets (home, runs, and task run_dir) must all be rejected.
+        real_home = self.tmp / "real-home"
+        (real_home / "runs" / "t1").mkdir(parents=True)
+        sym_home = self.tmp / "sym-home"
+        self.symlink_or_skip(real_home, sym_home, target_is_directory=True)
+        with self.assertRaises(flow.FlowError):
+            flow.resolve_run_dir(types.SimpleNamespace(run_dir=None, task_id="t1", paseo_home=str(sym_home)))
+
+        home_sym_runs = self.tmp / "home-sym-runs"
+        home_sym_runs.mkdir()
+        self.symlink_or_skip(real_home / "runs", home_sym_runs / "runs", target_is_directory=True)
+        with self.assertRaises(flow.FlowError):
+            flow.resolve_run_dir(types.SimpleNamespace(run_dir=None, task_id="t1", paseo_home=str(home_sym_runs)))
+
+        home_sym_task = self.tmp / "home-sym-task"
+        (home_sym_task / "runs").mkdir(parents=True)
+        self.symlink_or_skip(self.run_dir, home_sym_task / "runs" / "t1", target_is_directory=True)
+        with self.assertRaises(flow.FlowError):
+            flow.resolve_run_dir(types.SimpleNamespace(run_dir=None, task_id="t1", paseo_home=str(home_sym_task)))
+
+        # Symlinked .lock is rejected before opening/modifying the target.
+        victim = self.tmp / "victim.txt"
+        victim.write_text("untouched\n", encoding="utf-8")
+        lock_path = self.run_dir / ".lock"
+        if lock_path.exists():
+            lock_path.unlink()
+        self.symlink_or_skip(victim, lock_path)
+        self.reject("status", contains="symlink")
+        self.assertEqual(victim.read_text(encoding="utf-8"), "untouched\n")
+        lock_path.unlink()
+
+        # Symlinked status.md is rejected by write_private without overwriting the target.
+        status_path = self.run_dir / "status.md"
+        saved_status = status_path.read_bytes()
+        status_path.unlink()
+        self.symlink_or_skip(victim, status_path)
+        self.reject("triage", "--symptom", "s", "--root", "r", "--gear", "1", contains="symlink")
+        self.assertEqual(victim.read_text(encoding="utf-8"), "untouched\n")
+        status_path.unlink()
+        status_path.write_bytes(saved_status)
+
+        # Symlinked state.json is rejected on load_state (status) and cmd_init.
+        state_path = self.run_dir / "state.json"
+        saved_state = state_path.read_bytes()
+        state_path.unlink()
+        self.symlink_or_skip(victim, state_path)
+        self.reject("status", contains="symlink")
+        self.reject("init", "--repo", str(self.repo), contains="symlink")
+        self.assertEqual(victim.read_text(encoding="utf-8"), "untouched\n")
+        state_path.unlink()
+        state_path.write_bytes(saved_state)
+        self.flow("status")
+
+    def test_dirty_patch_symlink_oserror_and_escape_containment(self) -> None:
+        # Simulate Windows symlink privilege failure during dirty-patch replication: clean FlowError + rollback.
+        (self.repo / "untracked.txt").write_text("payload\n", encoding="utf-8")
+        self.gear1_ready()
+        real_is_symlink = Path.is_symlink
+
+        def fake_is_symlink(p: Path) -> bool:
+            if p == self.repo / "untracked.txt":
+                return True
+            return real_is_symlink(p)
+
+        with mock.patch.object(Path, "is_symlink", fake_is_symlink), \
+                mock.patch("os.readlink", return_value="target.txt"), \
+                mock.patch("os.symlink", side_effect=OSError("privilege not held")):
+            self.reject(
+                "isolate", "--slice", "main-fix", "--branch", "fix/sym-err", "--apply-dirty-patch",
+                contains="failed to replicate untracked symlink",
+            )
+        self.assertEqual(self.git(self.repo, "branch", "--list", "fix/sym-err"), "")
+        self.assertNotIn("main-fix", self.state()["slices"])
+
+        # Escape containment: if a parent component inside wt is a symlink to an external dir, abort cleanly.
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        wt_escape = self.tmp / "wt-escape"
+        wt_escape.mkdir()
+        self.symlink_or_skip(outside, wt_escape / "sub", target_is_directory=True)
+        with mock.patch.object(flow, "git_bytes", side_effect=[b"", b"sub/evil.txt\0"]):
+            with self.assertRaises(flow.FlowError):
+                flow._apply_dirty_patch(self.repo, wt_escape)
+        self.assertFalse((outside / "evil.txt").exists())
+
+    def test_msvcrt_ledger_lock(self) -> None:
+        events = []
+        calls = {"locks": 0}
+
+        def fake_locking(fd, mode, nbytes):
+            if mode == 1:
+                calls["locks"] += 1
+                if calls["locks"] == 1:
+                    raise OSError("transient lock contention")
+            events.append((mode, nbytes))
+
+        fake_msvcrt = types.SimpleNamespace(LK_LOCK=1, LK_UNLCK=0, locking=fake_locking)
+        lock_dir = self.tmp / "win-lock"
+        with mock.patch.object(flow, "fcntl", None), mock.patch.object(flow, "msvcrt", fake_msvcrt):
+            with flow.ledger_lock(lock_dir):
+                self.assertEqual(events, [(1, 1)])
+        self.assertEqual(events, [(1, 1), (0, 1)])
+        self.assertTrue((lock_dir / ".lock").is_file())
+
+    def test_find_paseo_bin_discovery(self) -> None:
+        fake_home = self.tmp / "fake-user-home"
+        local_bin = fake_home / ".local" / "bin"
+        local_bin.mkdir(parents=True)
+        if os.name == "nt":
+            cand = local_bin / "paseo.cmd"
+            cand.write_bytes(b"@echo off\r\n")
+        else:
+            cand = local_bin / "paseo"
+            cand.write_text("#!/bin/sh\n", encoding="utf-8")
+            cand.chmod(0o755)
+        with mock.patch.dict(os.environ, {"PASEO_BIN": "", "PATH": str(self.mock_bin_dir)}):
+            found_path = flow.find_paseo_bin()
+            self.assertIsNotNone(found_path)
+            self.assertEqual(Path(found_path).parent.resolve(), self.mock_bin_dir.resolve())
+        with mock.patch.dict(os.environ, {"PASEO_BIN": "", "PATH": str(self.tmp / "empty-path")}), \
+                mock.patch.object(Path, "home", return_value=fake_home):
+            found_local = flow.find_paseo_bin()
+            self.assertIsNotNone(found_local)
+            self.assertEqual(Path(found_local).resolve(), cand.resolve())
+
+    def test_write_private_atomic_cleanup_leaves_no_tmp_residue(self) -> None:
+        target = self.tmp / "atomic" / "state.json"
+        flow.write_private(target, '{"v": 1}\n')
+        self.assertEqual(target.read_text(encoding="utf-8"), '{"v": 1}\n')
+        with mock.patch("os.replace", side_effect=OSError("simulated replace failure")):
+            with self.assertRaises(OSError):
+                flow.write_private(target, '{"v": 2}\n')
+        self.assertEqual(target.read_text(encoding="utf-8"), '{"v": 1}\n')
+        self.assertEqual([p.name for p in target.parent.iterdir()], ["state.json"])
+
+    def test_cjk_non_ascii_summary_and_paths_roundtrip_status_and_cp1252_cli(self) -> None:
+        cjk_repo = self.tmp / "仓库-中文"
+        cjk_repo.mkdir()
+        self.git(cjk_repo, "init", "-q")
+        self.git(cjk_repo, "symbolic-ref", "HEAD", "refs/heads/main")
+        for key, val in (("user.name", "Flow Test"), ("user.email", "flow@example.com"),
+                         ("commit.gpgsign", "false"), ("core.autocrlf", "false")):
+            self.git(cjk_repo, "config", key, val)
+        (cjk_repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        self.git(cjk_repo, "add", "-A")
+        self.git(cjk_repo, "commit", "-q", "-m", "初始提交")
+
+        self.run_dir = self.tmp / "运行账本-中文"
+        cjk_wt = self.tmp / "隔离树-切片"
+        summary = "根因修复：消除 Windows cp1252 控制台编码崩溃"
+        self.flow("init", "--repo", str(cjk_repo))
+        self.flow("triage", "--symptom", "中文摘要输出失败", "--root", "标准输出未配置 UTF-8",
+                  "--gear", "1", "--slices", "cjk-fix", "--summary", summary)
+        self.flow("isolate", "--slice", "cjk-fix", "--branch", "fix/中文分支",
+                  "--backend", "git", "--worktree-dir", str(cjk_wt))
+        self.assertEqual(self.state()["triage"]["summary"], summary)
+        _, md_out, _ = self.flow("status")
+        self.assertIn("仓库-中文", md_out)
+        self.assertIn("隔离树-切片", md_out)
+        self.assertIn("fix/中文分支", md_out)
+        _, json_out, _ = self.flow("status", "--json")
+        payload = json.loads(json_out)
+        self.assertIn("仓库-中文", payload["repo_root"])
+        self.assertEqual(payload["slices"]["cjk-fix"]["branch"], "fix/中文分支")
+
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="cp1252")
+        for extra_args, check_json in (((), False), (("--json",), True)):
+            res = subprocess.run(
+                [sys.executable, "-B", str(FLOW_PATH), "--run-dir", str(self.run_dir), "status"] + list(extra_args),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr.decode("utf-8", errors="replace"))
+            decoded = res.stdout.decode("utf-8")
+            self.assertIn("仓库-中文", decoded)
+            self.assertIn("隔离树-切片", decoded)
+            self.assertIn("fix/中文分支", decoded)
+            if check_json:
+                cli_payload = json.loads(decoded)
+                self.assertEqual(cli_payload["slices"]["cjk-fix"]["branch"], "fix/中文分支")
+
+
 class CliSmokeTest(unittest.TestCase):
     def test_flow_script_is_executable_and_runnable(self) -> None:
         for path in (FLOW_PATH,):
             self.assertTrue(path.read_text(encoding="utf-8").startswith("#!/usr/bin/env python3\n"))
             # Source-tree permissions depend on the cloner's umask (0775/0755/0700...): assert the
-            # executable bit and the committed git index mode instead of an exact st_mode.
-            self.assertTrue(os.access(str(path), os.X_OK), f"{path} is not executable")
+            # executable bit on POSIX and the committed git index mode across all platforms.
+            if os.name != "nt":
+                self.assertTrue(os.access(str(path), os.X_OK), f"{path} is not executable")
             in_git = subprocess.run(["git", "-C", str(REPO_ROOT), "rev-parse", "--is-inside-work-tree"],
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             if in_git.returncode == 0:
-                rel = str(path.relative_to(REPO_ROOT))
+                rel = path.relative_to(REPO_ROOT).as_posix()
                 entry = subprocess.run(["git", "-C", str(REPO_ROOT), "ls-files", "-s", "--", rel],
-                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.decode().strip()
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.decode("utf-8", errors="replace").strip()
                 self.assertTrue(entry.startswith("100755 "), f"git index mode for {rel}: {entry!r}")
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-        res = subprocess.run([sys.executable, str(FLOW_PATH), "--help"], stdout=subprocess.PIPE,
+        res = subprocess.run([sys.executable, "-B", str(FLOW_PATH), "--help"], stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, env=env)
-        self.assertEqual(res.returncode, 0, res.stderr.decode())
+        self.assertEqual(res.returncode, 0, res.stderr.decode("utf-8", errors="replace"))
         self.assertIn(b"verify-integration", res.stdout)
         with tempfile.TemporaryDirectory() as tmp:
-            res = subprocess.run([sys.executable, str(FLOW_PATH), "--run-dir", tmp, "status"],
+            res = subprocess.run([sys.executable, "-B", str(FLOW_PATH), "--run-dir", tmp, "status"],
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
             self.assertEqual(res.returncode, 2)
             self.assertIn(b"init", res.stderr)

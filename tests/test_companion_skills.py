@@ -1807,6 +1807,127 @@ class ReleaseToolTest(unittest.TestCase):
                 parsed_pre = json.loads(out_pre.getvalue())
                 self.assertFalse(parsed_pre["ok"])
                 self.assertTrue(any("pre-release" in e.lower() for e in parsed_pre["errors"]))
+                self.assertTrue(any("--allow-prerelease" in e for e in parsed_pre["errors"]))
+                self.assertFalse(any("--allow-prerelease-manifest" in e for e in parsed_pre["errors"]))
+
+    def test_hardening_write_config_symlinks_repo_slug_authority_and_rc_to_stable_promotion(self) -> None:
+        # 1. _infer_git_repo_slug / URL host authority anchoring
+        for remote_url, expected_slug in (
+            ("https://github.com/acme/widget.git", "acme/widget"),
+            ("https://github.com/acme/widget.git/", "acme/widget"),
+            ("https://github.com/acme/acme.github.io/", "acme/acme.github.io"),
+            ("git@github.com:360/widget.git", "360/widget"),
+            ("ssh://git@github.com:22/acme/widget.git", "acme/widget"),
+            ("ssh://git@github.com:22/acme/widget/", "acme/widget"),
+            ("https://gitlab.example.com/mirrors/github.com/acme/widget.git", ""),
+            ("https://evil-github.com/acme/widget.git", ""),
+            ("git@evil-github.com:acme/widget.git", ""),
+            ("git@gitlab.com:github.com/widget.git", ""),
+        ):
+            with tempfile.TemporaryDirectory() as tmp_git:
+                g_repo = Path(tmp_git)
+                init_git_repo(g_repo)
+                subprocess.run(
+                    ["git", "remote", "add", "origin", remote_url],
+                    cwd=g_repo,
+                    check=True,
+                    capture_output=True,
+                )
+                self.assertEqual(
+                    release_tool._infer_git_repo_slug(g_repo),
+                    expected_slug,
+                    f"Unexpected slug for {remote_url}",
+                )
+
+        # 2. Symlink rejection on inspect --write-config (default, --force, dangling, and symlinked parent dir)
+        with tempfile.TemporaryDirectory() as tmp_sym:
+            base = Path(tmp_sym)
+            outside_target = base / "outside.json"
+            outside_target.write_text('{"untouched": true}\n', encoding="utf-8")
+
+            repo = base / "repo"
+            repo.mkdir()
+            (repo / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+            (repo / "release.config.json").symlink_to(outside_target)
+
+            for extra_args in ([], ["--force"]):
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    rc = release_tool.main(["inspect", "--repo", str(repo), "--write-config", *extra_args])
+                self.assertEqual(rc, 1)
+                self.assertEqual(json.loads(outside_target.read_text(encoding="utf-8")), {"untouched": True})
+
+            # Dangling symlink at release.config.json must also be rejected
+            (repo / "release.config.json").unlink()
+            dangling_target = base / "does-not-exist.json"
+            (repo / "release.config.json").symlink_to(dangling_target)
+            for extra_args in ([], ["--force"]):
+                out_buf = io.StringIO()
+                with contextlib.redirect_stdout(out_buf):
+                    rc_d = release_tool.main(["inspect", "--repo", str(repo), "--write-config", "--json", *extra_args])
+                self.assertEqual(rc_d, 1)
+                self.assertFalse(dangling_target.exists())
+
+            # Symlinked parent directory passed via --config must also be rejected
+            (repo / "release.config.json").unlink()
+            outside_dir = base / "outside_dir"
+            outside_dir.mkdir()
+            sym_parent = base / "sym_parent"
+            sym_parent.symlink_to(outside_dir, target_is_directory=True)
+            err_p = io.StringIO()
+            with contextlib.redirect_stderr(err_p):
+                rc_p = release_tool.main([
+                    "inspect",
+                    "--repo", str(repo),
+                    "--config", str(sym_parent / "release.config.json"),
+                    "--write-config",
+                    "--force",
+                ])
+            self.assertEqual(rc_p, 1)
+            self.assertFalse((outside_dir / "release.config.json").exists())
+
+        # 3. RC -> stable promotion folds new Unreleased bullets and updates release date
+        with tempfile.TemporaryDirectory() as tmp_rc:
+            rc_repo = Path(tmp_rc)
+            (rc_repo / "package.json").write_text('{"name": "rc-app", "version": "1.1.0"}\n', encoding="utf-8")
+            (rc_repo / "CHANGELOG.md").write_text(
+                "# Changelog\n\n## [Unreleased]\n\n- Add multi-region failover.\n\n## [1.1.0] - 2026-10-01\n\n- Base.\n",
+                encoding="utf-8",
+            )
+            (rc_repo / "release.config.json").write_text(
+                json.dumps({
+                    "projectName": "RC App",
+                    "prereleaseMode": "manifest",
+                    "versionFiles": [{"path": "package.json", "type": "json", "keys": ["version"]}],
+                }),
+                encoding="utf-8",
+            )
+
+            # Cut 1.2.0-rc.1 on 2026-12-01
+            release_tool.prepare_release_files(rc_repo, "1.2.0-rc.1", date_str="2026-12-01")
+            cl_rc1 = (rc_repo / "CHANGELOG.md").read_text(encoding="utf-8")
+            self.assertIn("## [1.2.0] - 2026-12-01", cl_rc1)
+
+            # Simulate bugfix added under ## [Unreleased] during RC stabilization
+            cl_with_fix = cl_rc1.replace(
+                "## [Unreleased]\n\n",
+                "## [Unreleased]\n\n- Fix RC failover race condition.\n\n",
+                1,
+            )
+            (rc_repo / "CHANGELOG.md").write_text(cl_with_fix, encoding="utf-8")
+
+            # Promote to stable 1.2.0 on 2026-12-08
+            prep_stable = release_tool.prepare_release_files(rc_repo, "1.2.0", date_str="2026-12-08")
+            self.assertIn("CHANGELOG.md", prep_stable["updatedFiles"])
+            cl_stable = (rc_repo / "CHANGELOG.md").read_text(encoding="utf-8")
+            self.assertIn("## [Unreleased]\n\n## [1.2.0] - 2026-12-08", cl_stable)
+            self.assertNotIn("2026-12-01", cl_stable)
+
+            ver_stable = release_tool.verify_release_metadata(rc_repo, tag="v1.2.0")
+            self.assertTrue(ver_stable["ok"], f"Unexpected errors: {ver_stable['errors']}")
+            self.assertEqual(ver_stable["changelog"]["date"], "2026-12-08")
+            self.assertIn("Fix RC failover race condition.", ver_stable["changelog"]["body"])
+            self.assertIn("Add multi-region failover.", ver_stable["changelog"]["body"])
 
 
 class ShowcaseVerifierTest(unittest.TestCase):
@@ -1881,6 +2002,143 @@ class ShowcaseVerifierTest(unittest.TestCase):
             self.assertIn("missing_font_synthesis_none", rules)
             self.assertIn("negative_zh_heading_letter_spacing", rules)
             self.assertIn("missing_assets_export_ignore", rules)
+
+    def test_commonmark_fences_mermaid_shapes_badges_url_encoding_and_js_lexing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "docs" / "assets").mkdir(parents=True)
+            (repo / "docs" / "assets" / "arch diagram.svg").write_text("<svg/>", encoding="utf-8")
+            (repo / "docs" / "assets" / "架构.svg").write_text("<svg/>", encoding="utf-8")
+            (repo / "docs" / "assets" / "hero.png").write_bytes(b"\x89PNG\r\n" + (b"\0" * (260 * 1024)))
+            (repo / ".gitattributes").write_text("docs export-ignore\n", encoding="utf-8")
+
+            # UTF-8 BOM + ``` inside Python string + inline `<details>` + HTML comment + cylinder/stadium Mermaid + linked badge
+            (repo / "README.md").write_bytes(
+                (
+                    "\ufeff# Flagship\n\n"
+                    "**English** · [简体中文](README_zh.md)\n\n"
+                    "[![Architecture](docs/assets/arch%20diagram.svg)](<docs/assets/arch diagram.svg> \"Diagram\")\n"
+                    "![CJK](docs/assets/%E6%9E%B6%E6%9E%84.svg?v=1#top)\n"
+                    '<a href="docs/index.html">Studio</a> · <a href="//cdn.example.com/pkg.js">CDN</a>\n\n'
+                    "Inline `<details>` and `[fake](missing.md)` must not trigger errors.\n"
+                    "<!-- <details> [commented](nope.md) <a href=\"nope.html\">x</a> -->\n\n"
+                    "```python\n"
+                    'fence_in_str = "```"\n'
+                    'js_in_str = "```mermaid\\ninvalid\\n```"\n'
+                    "# [uninverted](does_not_exist.md) <details>\n"
+                    "```\n\n"
+                    "````markdown\n"
+                    "```\n"
+                    "[nested_fence](does_not_exist_2.md)\n"
+                    "<details>\n"
+                    "```\n"
+                    "````\n\n"
+                    "```mermaid\n"
+                    "flowchart LR\n"
+                    "  db[(PostgreSQL)] --> primary[(\"Database (Primary)\")]\n"
+                    "  primary --> st([Stadium]) --> sub[[Worker]] --> cir((Hub))\n"
+                    "```\n"
+                ).encode("utf-8")
+            )
+            (repo / "README_zh.md").write_text(
+                "# 旗舰项目\n\n[English](README.md) · **简体中文**\n",
+                encoding="utf-8",
+            )
+            long_padding = "const step = 1;\n" * 30  # > 450 chars between `try {` and `localStorage`
+            (repo / "docs" / "index.html").write_text(
+                "<!DOCTYPE html><html><head>"
+                '<link rel="icon" href="assets/arch%20diagram.svg" />'
+                "<style>"
+                "body { font-synthesis: none; } "
+                'html[lang="zh-CN"] .hero h1 { font-weight: 700; letter-spacing: 0.01em; }'
+                "</style></head><body>"
+                '<!-- <a href="nonexistent.html">old</a> <p data-i18n="commented_key">x</p> -->'
+                '<a href="../README.md">Docs</a>'
+                '<a href="//example.com/ mirror">Protocol-relative</a>'
+                '<img src="assets/hero.png" />'
+                '<h1 data-i18n="hero_title">Hello</h1>'
+                "<script>\n"
+                '// const I18N = { en: { ghost: "1" }, zh: {} };\n'
+                "/* zh: { broken_comment_locale: 'x' } */\n"
+                "const I18N = {\n"
+                "  // zh: { commented_out: '1' },\n"
+                '  en: { hero_title: "Uses localStorage safely" },\n'
+                '  zh: { hero_title: "安全使用 localStorage" }\n'
+                "};\n"
+                "function loadPref() {\n"
+                "  // localStorage.getItem('commented');\n"
+                "  try {\n"
+                f"{long_padding}"
+                "    return window.localStorage.getItem('lang');\n"
+                "  } catch (err) {\n"
+                "    return 'en';\n"
+                "  }\n"
+                "}\n"
+                "</script></body></html>\n",
+                encoding="utf-8",
+            )
+            res = verify_showcase.verify_repository_showcase(repo, require_docs_site=True)
+            self.assertTrue(res["ok"], f"Unexpected errors: {res['errors']}")
+
+    def test_catches_traversal_root_relative_symlinks_missing_gitattributes_and_adjacent_try_bypass(self) -> None:
+        fine_pat = "github" + "_pat_" + ("Q" * 24)
+        aws_key = "AK" + "IA" + ("9" * 16)
+        win_home = "C:\\" + "Users\\alice\\secret\\"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            outside_secret = base / "outside_secret.md"
+            outside_secret.write_text("outside\n", encoding="utf-8")
+
+            repo = base / "nested" / "repo"
+            (repo / "docs" / "assets").mkdir(parents=True)
+            # Large asset with NO .gitattributes file at all
+            (repo / "docs" / "assets" / "walkthrough.mp4").write_bytes(b"\0" * (270 * 1024))
+            (repo / "docs" / "assets" / "badge.svg").write_text("<svg/>", encoding="utf-8")
+            (repo / "docs" / "assets" / "ext_link.svg").symlink_to(outside_secret)
+
+            # ../../outside_secret.md exists on disk outside repo_root, MUST still be rejected!
+            (repo / "README.md").write_text(
+                "# Demo\n\n"
+                "[escape](../../outside_secret.md)\n"
+                "[rootrel](/docs/assets/badge.svg)\n"
+                "[![Badge](docs/assets/badge.svg)](missing_badge_target.md)\n"
+                f"Token {fine_pat} and {aws_key} at {win_home}\n",
+                encoding="utf-8",
+            )
+            (repo / "README_zh.md").symlink_to(outside_secret)
+            (repo / "docs" / "index.html").write_text(
+                "<!DOCTYPE html><html><head>"
+                '<link rel="stylesheet" href="missing.css" />'
+                "</head><body>"
+                '<a href="../../../outside_secret.md">Escape</a>'
+                '<img src="/assets/badge.svg" />'
+                "<script>"
+                "try { Math.random(); } catch (e) {} "
+                "const leaked = localStorage.getItem('theme');"
+                "</script></body></html>\n",
+                encoding="utf-8",
+            )
+
+            res = verify_showcase.verify_repository_showcase(repo, require_docs_site=True)
+            self.assertFalse(res["ok"])
+            by_rule_path = [(e["rule"], e["path"]) for e in res["errors"]]
+            rules = {r for r, _ in by_rule_path}
+
+            self.assertIn("missing_assets_export_ignore", rules)
+            self.assertIn("privacy_secret_token", rules)
+            self.assertIn("privacy_home_path", rules)
+            self.assertIn("unguarded_local_storage", rules)
+            self.assertIn(("symlink_target", "README_zh.md"), by_rule_path)
+            self.assertIn(("symlink_target", "docs/assets/ext_link.svg"), by_rule_path)
+            self.assertIn(("broken_asset_path", "docs/index.html"), by_rule_path)
+            self.assertIn(("broken_relative_link", "docs/index.html"), by_rule_path)
+
+            readme_broken = [
+                e["message"]
+                for e in res["errors"]
+                if e["rule"] == "broken_relative_link" and e["path"] == "README.md"
+            ]
+            self.assertEqual(len(readme_broken), 3, f"Expected 3 broken links in README.md, got: {readme_broken}")
 
     def test_cli_runs_cleanly_on_this_repository(self) -> None:
         script = REPO_ROOT / "skills" / "oss-showcase" / "scripts" / "verify_showcase.py"

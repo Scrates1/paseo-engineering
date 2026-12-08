@@ -60,7 +60,7 @@
 | :--- | :--- | :--- |
 | **软协议** | Skill（`SKILL.md` + `references/`） | 角色边界、本质分流、三档路由、专项卡，以及**需要判断力**的部分（哪个才是真正的源头、哪条反例成立）。 |
 | **硬守门员** | `scripts/flow.py`——仅依赖标准库（Python 3.8+）的状态机 | 在 `$PASEO_HOME/runs/<task-id>/` 下原子维护 `state.json` + `status.md`，并**用确定性代码拒绝非法状态跃迁**。 |
-| **原生隔离** | Paseo 受管 Worktree（`paseo workspace create --isolation worktree --mode branch-off`） | 每个写入切片拥有独立 `workspaceId` **与**物理目录；各角色以 `paseo run --workspace <workspaceId> --cwd <wt>` 启动，元数据与文件系统双重隔离（只传 `--cwd` 可能让会话仍挂在父级 workspace 上）。仅外部仓库或 Paseo 不可用时才回退 `git worktree add`。 |
+| **原生隔离** | Paseo 受管 Worktree（`paseo workspace create --isolation worktree --mode branch-off --no-background`） | 每个写入切片拥有独立 `workspaceId` **与**物理目录；各角色以 `paseo run --workspace <workspaceId> --cwd <wt>` 启动，元数据与文件系统双重隔离（只传 `--cwd` 可能让会话仍挂在父级 workspace 上）。`--backend auto` 在 Paseo CLI/守护进程不可用时回退原生 `git worktree add`（也可显式使用 `--backend git`）。 |
 
 ### 5 道确定性代码门禁
 

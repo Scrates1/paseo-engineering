@@ -76,7 +76,15 @@ jobs:
               "paseo-engineering/.github/",
               "paseo-engineering/tests/",
           ]
+          forbidden_exact = {
+              "paseo-engineering/.editorconfig",
+              "paseo-engineering/.gitattributes",
+              "paseo-engineering/.gitignore",
+              "paseo-engineering/AGENTS.md",
+              "paseo-engineering/CONTRIBUTING.md",
+          }
           for name in names:
+              assert name not in forbidden_exact, f"Forbidden dev entry leaked into archive: {name}"
               for bad in forbidden_prefixes:
                   assert not name.startswith(bad), f"Forbidden dev entry leaked into archive: {name}"
           print(f"Archive verified cleanly ({len(names)} files).")

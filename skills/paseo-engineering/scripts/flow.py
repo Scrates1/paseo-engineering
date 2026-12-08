@@ -21,6 +21,7 @@ import argparse
 import contextlib
 import datetime
 import hashlib
+import io
 import json
 import os
 import re
@@ -28,6 +29,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
@@ -35,6 +37,11 @@ try:  # POSIX advisory locking; silently unavailable on Windows.
     import fcntl  # type: ignore
 except ImportError:  # pragma: no cover
     fcntl = None  # type: ignore
+
+try:  # Windows CRT byte-range locking; silently unavailable on POSIX.
+    import msvcrt  # type: ignore
+except ImportError:  # pragma: no cover
+    msvcrt = None  # type: ignore
 
 SCHEMA_VERSION = 1
 ROUND_CAP = 2
@@ -123,6 +130,22 @@ def validate_id(value: str, what: str = "slice id") -> str:
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _assert_not_symlink(path: Path, label: str) -> None:
+    if path.is_symlink():
+        raise FlowError(f"refusing symlinked {label}: {path}")
+
+
+def _ensure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper) and hasattr(stream, "reconfigure"):
+            enc = (stream.encoding or "").lower().replace("_", "-")
+            with contextlib.suppress(OSError, ValueError):
+                if enc != "utf-8":
+                    stream.reconfigure(encoding="utf-8", errors="replace")
+                elif stream.errors != "replace":
+                    stream.reconfigure(errors="replace")
 
 
 def _git_env() -> Dict[str, str]:
@@ -256,13 +279,20 @@ def normalize_family(model_spec: Optional[str]) -> str:
     else:
         provider, name = "", spec
     provider, name = provider.strip(), name.strip()
+    leaf = name.rsplit("/", 1)[-1].strip()
+    segments = [seg.strip() for seg in spec.split("/")[:-1] if seg.strip()]
     if (
         "claude" in name
-        or name.startswith("claude-")
-        or (provider in ("claude", "anthropic") and any(t in name for t in ("opus", "sonnet", "haiku")))
+        or leaf.startswith("claude-")
+        or (any(seg in ("claude", "anthropic") for seg in segments) and any(t in leaf for t in ("opus", "sonnet", "haiku")))
     ):
         return "anthropic"
-    if name.startswith(("gpt-", "codex", "o1", "o3", "o4")) or "gpt-" in name or "codex" in name:
+    if (
+        any(s.startswith(("gpt-", "chatgpt", "codex", "o1", "o3", "o4")) for s in (name, leaf))
+        or "gpt-" in name
+        or "chatgpt" in name
+        or "codex" in name
+    ):
         return "openai"
     if "gemini" in name:
         return "google"
@@ -270,9 +300,10 @@ def normalize_family(model_spec: Optional[str]) -> str:
         return "deepseek"
     if "qwen" in name:
         return "qwen"
-    if provider in SINGLE_FAMILY_PROVIDERS:
-        return SINGLE_FAMILY_PROVIDERS[provider]
-    head = name.split("-", 1)[0] or provider or "unknown"
+    for seg in reversed(segments):
+        if seg in SINGLE_FAMILY_PROVIDERS:
+            return SINGLE_FAMILY_PROVIDERS[seg]
+    head = leaf.split("-", 1)[0] or provider or "unknown"
     return f"other:{head}"
 
 
@@ -285,14 +316,16 @@ def find_paseo_bin() -> Optional[str]:
     env_bin = os.environ.get("PASEO_BIN", "").strip()
     if env_bin:
         p = Path(env_bin).expanduser()
-        return str(p) if p.is_file() and os.access(str(p), os.X_OK) else None
+        if p.is_file() and os.access(str(p), os.X_OK):
+            return str(p)
+        if os.name == "nt" and p.parent.is_dir():
+            return shutil.which(p.name, path=str(p.parent))
+        return None
     found = shutil.which("paseo")
     if found:
         return found
-    cand = Path.home() / ".local" / "bin" / "paseo"
-    if cand.is_file() and os.access(str(cand), os.X_OK):
-        return str(cand)
-    return None
+    local_bin = Path.home() / ".local" / "bin"
+    return shutil.which("paseo", path=str(local_bin)) if local_bin.is_dir() else None
 
 
 def run_paseo(ctx: Ctx, argv: List[str]) -> str:
@@ -469,36 +502,58 @@ def _lookup_workspace_cwd(ctx: Ctx, ws_id: str, background: bool = False) -> Opt
 
 def resolve_run_dir(args: argparse.Namespace) -> Path:
     if args.run_dir:
-        return Path(args.run_dir).expanduser().resolve()
+        raw = Path(args.run_dir).expanduser()
+        _assert_not_symlink(raw, "run directory")
+        return raw.resolve()
     if args.task_id:
         task_id = validate_id(args.task_id, "task id")
         if args.paseo_home:
             home = Path(args.paseo_home).expanduser()
         else:
             home = Path(os.environ.get("PASEO_HOME") or str(Path.home() / ".paseo")).expanduser()
-        return (home / "runs" / task_id).resolve()
+        _assert_not_symlink(home, "paseo home")
+        runs_dir = home / "runs"
+        _assert_not_symlink(runs_dir, "runs directory")
+        candidate = runs_dir / task_id
+        _assert_not_symlink(candidate, "run directory")
+        home_resolved = home.resolve()
+        resolved = candidate.resolve()
+        if resolved == home_resolved or home_resolved not in resolved.parents:
+            raise FlowError(f"resolved run directory {resolved} escapes paseo home {home_resolved}")
+        return resolved
     raise FlowError("one of --run-dir or --task-id is required")
 
 
 def write_private(path: Path, text: str) -> None:
+    _assert_not_symlink(path.parent, "ledger directory")
+    _assert_not_symlink(path, "ledger file")
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    fd_owned = False
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+        fd_owned = True
+        with handle:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(str(tmp), 0o600)
-        os.replace(str(tmp), str(path))
+        os.chmod(str(tmp_path), 0o600)
+        _assert_not_symlink(path, "ledger file")
+        os.replace(str(tmp_path), str(path))
     except BaseException:
+        if not fd_owned:
+            with contextlib.suppress(OSError):
+                os.close(fd)
         with contextlib.suppress(OSError):
-            tmp.unlink()
+            tmp_path.unlink()
         raise
 
 
 def load_state(run_dir: Path) -> Dict[str, Any]:
+    _assert_not_symlink(run_dir, "run directory")
     path = run_dir / "state.json"
+    _assert_not_symlink(path, "ledger file")
     if not path.is_file():
         raise FlowError(f"no gatekeeper ledger at {path}; run 'init --repo <path>' first")
     return json.loads(path.read_text(encoding="utf-8"))
@@ -512,17 +567,46 @@ def save_state(run_dir: Path, st: Dict[str, Any]) -> None:
 
 @contextlib.contextmanager
 def ledger_lock(run_dir: Path) -> Iterator[None]:
+    _assert_not_symlink(run_dir, "run directory")
     run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if fcntl is None:
+    lock_path = run_dir / ".lock"
+    _assert_not_symlink(lock_path, "lock file")
+    if fcntl is None and msvcrt is None:  # pragma: no cover
         yield
         return
-    fd = os.open(str(run_dir / ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    flags = os.O_RDWR | os.O_CREAT
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fd = os.open(str(lock_path), flags, 0o600)
+    except OSError as exc:
+        if lock_path.is_symlink():
+            raise FlowError(f"refusing symlinked lock file: {lock_path}") from exc
+        raise
+    locked = False
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
+        elif msvcrt is not None:  # pragma: no cover
+            for attempt in range(3):
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if attempt == 2:
+                        raise
         yield
     finally:
-        with contextlib.suppress(OSError):
-            fcntl.flock(fd, fcntl.LOCK_UN)
+        if locked:
+            with contextlib.suppress(OSError):
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                elif msvcrt is not None:  # pragma: no cover
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         os.close(fd)
 
 
@@ -634,7 +718,9 @@ def resolve_init_repo(run_dir: Path, repo: str) -> Path:
 
 
 def cmd_init(ctx: Ctx, args: argparse.Namespace) -> Dict[str, Any]:
-    if (ctx.run_dir / "state.json").exists():
+    state_path = ctx.run_dir / "state.json"
+    _assert_not_symlink(state_path, "ledger file")
+    if state_path.exists():
         raise FlowError(f"ledger already exists at {ctx.run_dir}; refusing to reset gates (use a new --task-id)")
     repo_root = resolve_init_repo(ctx.run_dir, args.repo)
     snap = compute_repo_snapshot(repo_root)
@@ -797,6 +883,7 @@ def cmd_record_prereview(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) ->
 
 
 def _apply_dirty_patch(repo: Path, wt: Path) -> None:
+    wt_resolved = wt.resolve()
     diff = git_bytes(repo, "diff", "--binary", "--no-ext-diff", "--no-color", "HEAD")
     if diff:
         res = git_raw(wt, "apply", "--binary", "--whitespace=nowarn", "-", input_bytes=diff)
@@ -804,11 +891,32 @@ def _apply_dirty_patch(repo: Path, wt: Path) -> None:
             raise FlowError(f"failed to apply main-repo tracked changes into worktree: {decode(res.stderr).strip()}")
     others = git_bytes(repo, "ls-files", "--others", "--exclude-standard", "-z")
     for rel in sorted(p for p in others.split(b"\0") if p):
-        src = repo / os.fsdecode(rel)
-        dst = wt / os.fsdecode(rel)
-        dst.parent.mkdir(parents=True, exist_ok=True)
+        rel_str = os.fsdecode(rel)
+        rel_path = Path(rel_str)
+        if rel_path.is_absolute() or ".." in rel_path.parts:
+            raise FlowError(f"untracked path {rel_str!r} escapes worktree {wt_resolved}")
+        cur = wt
+        for part in rel_path.parts[:-1]:
+            cur = cur / part
+            _assert_not_symlink(cur, "worktree directory")
+            if cur.exists() and not cur.is_dir():
+                raise FlowError(f"untracked destination parent {cur} is not a directory")
+            cur.mkdir(exist_ok=True)
+            cur_resolved = cur.resolve()
+            if wt_resolved != cur_resolved and wt_resolved not in cur_resolved.parents:
+                raise FlowError(f"untracked destination directory {cur} escapes worktree {wt_resolved}")
+        src = repo / rel_path
+        dst = wt / rel_path
+        dst_parent_resolved = dst.parent.resolve()
+        if wt_resolved != dst_parent_resolved and wt_resolved not in dst_parent_resolved.parents:
+            raise FlowError(f"untracked destination {dst} escapes worktree {wt_resolved}")
+        _assert_not_symlink(dst, "worktree destination")
         if src.is_symlink():
-            os.symlink(os.readlink(str(src)), str(dst))
+            target = os.readlink(str(src))
+            try:
+                os.symlink(target, str(dst))
+            except OSError as exc:
+                raise FlowError(f"failed to replicate untracked symlink {rel_str!r}: {exc}") from exc
         elif src.is_file():
             shutil.copy2(str(src), str(dst))
     git_bytes(wt, "add", "-A")
@@ -1741,6 +1849,7 @@ HANDLERS = {
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    _ensure_utf8_stdio()
     args = build_parser().parse_args(argv)
     try:
         run_dir = resolve_run_dir(args)

@@ -185,8 +185,11 @@ class RepoValidationTest(unittest.TestCase):
 
                 rc = install.main(["--lang", lang, "--home", str(home), "--no-reload"])
                 self.assertEqual(rc, 0)
+                bak_after_first = list(paseo_dir.glob("config.json.before-*.bak"))
+                self.assertEqual(len(bak_after_first), 1)
                 rc2 = install.main(["--lang", lang, "--home", str(home), "--no-reload"])
                 self.assertEqual(rc2, 0)
+                self.assertEqual(list(paseo_dir.glob("config.json.before-*.bak")), bak_after_first)
 
                 canonical = paseo_dir / "skills" / "paseo-engineering" / "SKILL.md"
                 self.assertTrue(canonical.is_file())
@@ -221,11 +224,57 @@ class RepoValidationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
             codex_home = home / ".codex"
+            # Dry-run before ~/.codex/skills exists must also detect overlap cleanly
+            rc_dry = install.main(["--lang", "en", "--home", str(home), "--paseo-home", str(codex_home), "--dry-run"])
+            self.assertEqual(rc_dry, 0)
             rc = install.main(["--lang", "en", "--home", str(home), "--paseo-home", str(codex_home), "--no-reload"])
             self.assertEqual(rc, 0)
             target = codex_home / "skills" / "paseo-engineering"
             self.assertFalse(target.is_symlink())
             self.assertTrue((target / "SKILL.md").is_file())
+
+    def test_installer_rejects_corrupt_non_dict_or_symlinked_config_and_replaces_skill_symlink(self) -> None:
+        # 1. Invalid JSON and non-dict JSON structures return exit code 1 with zero orphan .bak files
+        for bad_raw in ("{corrupt json", "[]\n", '{"daemon": []}\n', '{"daemon": {"appendSystemPrompt": []}}\n'):
+            with tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp) / "home"
+                paseo_dir = home / ".paseo"
+                paseo_dir.mkdir(parents=True)
+                cfg = paseo_dir / "config.json"
+                cfg.write_text(bad_raw, encoding="utf-8")
+
+                rc = install.main(["--lang", "en", "--home", str(home), "--no-reload"])
+                self.assertEqual(rc, 1, f"Expected exit code 1 for config payload: {bad_raw!r}")
+                self.assertEqual(cfg.read_text(encoding="utf-8"), bad_raw)
+                self.assertEqual(list(paseo_dir.glob("*.bak")), [])
+
+        # 2. Symlinked config.json returns exit code 1 without modifying symlink target
+        with tempfile.TemporaryDirectory() as tmp_sym:
+            base = Path(tmp_sym)
+            ext_cfg = base / "external_config.json"
+            ext_cfg.write_text('{"daemon": {}}\n', encoding="utf-8")
+            home = base / "home"
+            paseo_dir = home / ".paseo"
+            paseo_dir.mkdir(parents=True)
+            (paseo_dir / "config.json").symlink_to(ext_cfg)
+
+            rc_sym = install.main(["--lang", "en", "--home", str(home), "--no-reload"])
+            self.assertEqual(rc_sym, 1)
+            self.assertEqual(ext_cfg.read_text(encoding="utf-8"), '{"daemon": {}}\n')
+            self.assertEqual(list(paseo_dir.glob("*.bak")), [])
+
+        # 3. Pre-existing symlink ~/.paseo/skills/<skill> -> repo/skills/<skill> is replaced by standalone directory
+        with tempfile.TemporaryDirectory() as tmp_link:
+            home = Path(tmp_link) / "home"
+            canonical_skill = home / ".paseo" / "skills" / "paseo-engineering"
+            canonical_skill.parent.mkdir(parents=True)
+            canonical_skill.symlink_to(REPO_ROOT / "skills" / "paseo-engineering", target_is_directory=True)
+            self.assertTrue(canonical_skill.is_symlink())
+
+            rc_rep = install.main(["--skills", "paseo-engineering", "--home", str(home), "--no-reload"])
+            self.assertEqual(rc_rep, 0)
+            self.assertFalse(canonical_skill.is_symlink())
+            self.assertTrue((canonical_skill / "SKILL.md").is_file())
 
     def test_fleet_profiles_manifests_contract_and_parity(self) -> None:
         manifest_pairs = [
