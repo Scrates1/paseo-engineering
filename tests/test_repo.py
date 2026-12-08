@@ -511,15 +511,28 @@ class RepoValidationTest(unittest.TestCase):
             '"git", "ls-files", "-z"',
             '"scripts/install.py"',
             'f"{prefix}/release.config.json"',
+            "--draft=false",
+            "--json tagName,isDraft,isPrerelease,assets",
         ):
             self.assertIn(needle, release_wf, f"release.yml missing: {needle}")
         self.assertNotIn("setup-node", release_wf)
         self.assertNotIn('f"{prefix}/scripts/"', release_wf)
+        edit_block = release_wf.split("edit_args=(", 1)[1].split('gh release edit "${edit_args[@]}"', 1)[0]
+        self.assertIn("--draft=false", edit_block)
+        self.assertNotIn("--latest", edit_block, "Retried releases must never move /releases/latest")
+        create_block = release_wf.split("create_args=(", 1)[1].split('gh release create "${create_args[@]}"', 1)[0]
+        self.assertIn("--latest", create_block)
 
         ci_wf = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertEqual(ci_wf.count("release_tool.py verify --repo ."), 2)
         self.assertIn('"paseo-engineering/release.config.json"', ci_wf)
         self.assertIn('"git", "ls-files", "-z"', ci_wf)
+        for rel, wf_text in (("release.yml", release_wf), ("ci.yml", ci_wf)):
+            core_block = wf_text.split("core_required = {", 1)[1].split("}", 1)[0]
+            for core in ('"LICENSE",', '"VERSION",', '"CHANGELOG.md",', '"profiles.zh-CN.json",', '"scripts/install.py",'):
+                self.assertIn(core, core_block, f"{rel} static core_required missing {core}")
+            self.assertNotIn("profiles.zh-CN.md", wf_text)
+            self.assertIn("required_rel = sorted(core_required | tracked_shipped)", wf_text)
 
     def test_self_repo_release_metadata_tracks_version_file(self) -> None:
         release_tool = _load_release_tool()

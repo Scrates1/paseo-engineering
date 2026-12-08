@@ -108,16 +108,36 @@ jobs:
           tracked = subprocess.run(
               ["git", "ls-files", "-z"], check=True, capture_output=True, text=True
           ).stdout.split("\0")
-          shipped = sorted(
+          core_required = {
+              "LICENSE",
+              "VERSION",
+              "CHANGELOG.md",
+              "README.md",
+              "README.zh-CN.md",
+              "profiles.json",
+              "profiles.zh-CN.json",
+              "profiles/paseo-profiles.en.json",
+              "profiles/paseo-profiles.zh-CN.json",
+              "scripts/install.py",
+              "skills/paseo-engineering/SKILL.md",
+              "skills/paseo-engineering/scripts/flow.py",
+              "skills/repo-hardening/SKILL.md",
+              "skills/repo-hardening/scripts/check_privacy.py",
+              "skills/repo-hardening/scripts/check_code_health.py",
+              "skills/repo-hardening/scripts/sync_branch_rules.py",
+              "skills/oss-showcase/SKILL.md",
+              "skills/oss-showcase/scripts/verify_showcase.py",
+              "skills/release-engineering/SKILL.md",
+              "skills/release-engineering/scripts/release_tool.py",
+          }
+          tracked_shipped = {
               rel for rel in tracked
               if rel.startswith(("skills/", "profiles/"))
-              or rel in ("VERSION", "CHANGELOG.md", "LICENSE", "scripts/install.py")
               or re.fullmatch(r"README[^/]*\.md", rel)
               or re.fullmatch(r"profiles[^/]*\.json", rel)
-          )
-          skill_files = [rel for rel in shipped if rel.startswith("skills/")]
-          assert len(skill_files) >= 4, f"Too few tracked skill files: {skill_files}"
-          for rel in shipped:
+          }
+          required_rel = sorted(core_required | tracked_shipped)
+          for rel in required_rel:
               assert f"{prefix}/{rel}" in names, f"Missing required archive entry: {prefix}/{rel}"
           forbidden_prefixes = [
               f"{prefix}/.github/",
@@ -136,7 +156,7 @@ jobs:
               assert name not in forbidden_exact, f"Forbidden dev file in release archive: {name}"
               for bad in forbidden_prefixes:
                   assert not name.startswith(bad), f"Forbidden dev entry in release archive: {name}"
-          print(f"Archive verified cleanly ({len(names)} entries, {len(shipped)} required files).")
+          print(f"Archive verified cleanly ({len(names)} entries, {len(required_rel)} required files).")
           PY
           sha256sum "${archive}" > "${archive}.sha256"
           sha256sum -c "${archive}.sha256"
@@ -156,15 +176,18 @@ jobs:
               "${RELEASE_ARCHIVE}" \
               "${RELEASE_ARCHIVE}.sha256" \
               --clobber
+            # Retry of an interrupted run: force-publish a leftover draft, but never pass
+            # --latest here so re-running an older stable tag cannot roll back /releases/latest.
             edit_args=(
               "${GITHUB_REF_NAME}"
+              --draft=false
               --notes-file "${RUNNER_TEMP}/release-notes.md"
               --title "${RELEASE_TITLE}"
             )
             if [[ "${IS_PRERELEASE}" == "true" ]]; then
               edit_args+=(--prerelease)
             else
-              edit_args+=(--prerelease=false --latest)
+              edit_args+=(--prerelease=false)
             fi
             gh release edit "${edit_args[@]}"
           else
@@ -187,4 +210,16 @@ jobs:
       - name: Verify published release assets
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release view "${GITHUB_REF_NAME}" --json tagName,isPrerelease,assets
+        run: |
+          gh release view "${GITHUB_REF_NAME}" --json tagName,isDraft,isPrerelease,assets
+          read -r is_draft is_prerelease < <(
+            gh release view "${GITHUB_REF_NAME}" --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"'
+          )
+          if [[ "${is_draft}" != "false" ]]; then
+            echo "::error::Release ${GITHUB_REF_NAME} is still a draft."
+            exit 1
+          fi
+          if [[ "${is_prerelease}" != "${IS_PRERELEASE}" ]]; then
+            echo "::error::Release ${GITHUB_REF_NAME} isPrerelease=${is_prerelease}, expected ${IS_PRERELEASE}."
+            exit 1
+          fi
