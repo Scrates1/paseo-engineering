@@ -126,9 +126,6 @@
         "depth": 6,
         "branches": 50
       },
-      "skills/oss-showcase/scripts/verify_showcase.py::_transform_js_lexemes": {
-        "branches": 37
-      },
       "skills/oss-showcase/scripts/verify_showcase.py::verify_repository_showcase": {
         "lines": 161,
         "depth": 7,
@@ -141,7 +138,7 @@
         "branches": 34
       },
       "skills/paseo-engineering/scripts/flow.py::cmd_isolate": {
-        "branches": 48
+        "branches": 46
       },
       "skills/release-engineering/scripts/release_tool.py::_collect_managed_lockfile_targets": {
         "branches": 54

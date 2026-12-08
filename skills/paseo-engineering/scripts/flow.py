@@ -270,17 +270,19 @@ def verify_main(st: Dict[str, Any]) -> Dict[str, Any]:
     return snap
 
 
-def normalize_family(model_spec: Optional[str]) -> str:
-    spec = (model_spec or "").strip().lower()
+def normalize_family(raw: Optional[str]) -> str:
+    spec = (raw or "").strip().lower()
     if not spec:
         raise FlowError("model spec must be non-empty")
     if "/" in spec:
-        provider, name = spec.split("/", 1)
+        parts = [seg.strip() for seg in spec.split("/")]
+        if any(not seg for seg in parts):
+            raise FlowError(f"invalid model spec {raw!r}")
+        name = "/".join(parts[1:])
+        leaf = parts[-1]
+        segments = parts[:-1]
     else:
-        provider, name = "", spec
-    provider, name = provider.strip(), name.strip()
-    leaf = name.rsplit("/", 1)[-1].strip()
-    segments = [seg.strip() for seg in spec.split("/")[:-1] if seg.strip()]
+        name, leaf, segments = spec, spec, []
     if (
         "claude" in name
         or leaf.startswith("claude-")
@@ -294,7 +296,7 @@ def normalize_family(model_spec: Optional[str]) -> str:
         or "codex" in name
     ):
         return "openai"
-    if "gemini" in name:
+    if "gemini" in name or "gemma" in name:
         return "google"
     if "deepseek" in name:
         return "deepseek"
@@ -303,7 +305,9 @@ def normalize_family(model_spec: Optional[str]) -> str:
     for seg in reversed(segments):
         if seg in SINGLE_FAMILY_PROVIDERS:
             return SINGLE_FAMILY_PROVIDERS[seg]
-    head = leaf.split("-", 1)[0] or provider or "unknown"
+    head = re.split(r"[-:]", leaf, maxsplit=1)[0]
+    if not head:
+        raise FlowError(f"invalid model spec {raw!r}")
     return f"other:{head}"
 
 
@@ -511,15 +515,19 @@ def resolve_run_dir(args: argparse.Namespace) -> Path:
             home = Path(args.paseo_home).expanduser()
         else:
             home = Path(os.environ.get("PASEO_HOME") or str(Path.home() / ".paseo")).expanduser()
-        _assert_not_symlink(home, "paseo home")
-        runs_dir = home / "runs"
+        try:
+            home_real = home.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise FlowError(f"cannot resolve paseo home {home}: {exc}") from exc
+        if home_real.exists() and not home_real.is_dir():
+            raise FlowError(f"paseo home {home} is not a directory")
+        runs_dir = home_real / "runs"
         _assert_not_symlink(runs_dir, "runs directory")
         candidate = runs_dir / task_id
         _assert_not_symlink(candidate, "run directory")
-        home_resolved = home.resolve()
         resolved = candidate.resolve()
-        if resolved == home_resolved or home_resolved not in resolved.parents:
-            raise FlowError(f"resolved run directory {resolved} escapes paseo home {home_resolved}")
+        if resolved == home_real or home_real not in resolved.parents:
+            raise FlowError(f"resolved run directory {resolved} escapes paseo home {home_real}")
         return resolved
     raise FlowError("one of --run-dir or --task-id is required")
 
@@ -624,6 +632,14 @@ def get_slice(st: Dict[str, Any], sid: str) -> Dict[str, Any]:
     if not sl:
         raise FlowError(f"unknown slice {sid!r}")
     return sl
+
+
+def _reject_closed_slice_ids(st: Dict[str, Any], slice_ids: List[str]) -> None:
+    slices = st.get("slices", {})
+    for sid in slice_ids:
+        existing_state = slices.get(sid, {}).get("state")
+        if existing_state in ("SPIKE_CLOSED", "INTEGRATED"):
+            raise FlowError(f"slice {sid!r} is already {existing_state}; choose a distinct production slice id")
 
 
 def set_slice_state(sl: Dict[str, Any], new: str, note: str = "") -> None:
@@ -755,6 +771,13 @@ def cmd_triage(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
     justified = (a.same_site_justified or "").strip()
     if symptom == root and not justified:
         raise FlowError("symptom site equals root site (plaster-patch risk); provide --same-site-justified <reason>")
+    if a.gear == 1:
+        slices = [validate_id(s) for s in parse_csv(a.slices or "main-fix")]
+        if not slices:
+            raise FlowError("--slices must list at least one slice id")
+        _reject_closed_slice_ids(st, slices)
+    else:
+        slices = []
     if st["state"] != "INIT":
         invalidate_credentials(st, "re-triage")
     else:
@@ -766,9 +789,6 @@ def cmd_triage(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
         "re_triage": bool(a.re_triage),
     }
     if a.gear == 1:
-        slices = [validate_id(s) for s in parse_csv(a.slices or "main-fix")]
-        if not slices:
-            raise FlowError("--slices must list at least one slice id")
         st["aligned_slices"] = slices
         st["state"] = "EXECUTION_READY"
     else:
@@ -833,6 +853,7 @@ def cmd_align(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
     slices = [validate_id(s) for s in parse_csv(a.slices)]
     if not slices:
         raise FlowError("--slices must list at least one slice id")
+    _reject_closed_slice_ids(st, slices)
     if st["gear"] == 3:
         st["spike"] = {
             "hypothesis": non_empty(a.spike_hypothesis, "--spike-hypothesis"),
@@ -882,7 +903,7 @@ def cmd_record_prereview(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) ->
     return "pre-review passed; task state EXECUTION_READY"
 
 
-def _apply_dirty_patch(repo: Path, wt: Path) -> None:
+def _apply_dirty_patch(repo: Path, wt: Path) -> bool:
     wt_resolved = wt.resolve()
     diff = git_bytes(repo, "diff", "--binary", "--no-ext-diff", "--no-color", "HEAD")
     if diff:
@@ -920,10 +941,25 @@ def _apply_dirty_patch(repo: Path, wt: Path) -> None:
         elif src.is_file():
             shutil.copy2(str(src), str(dst))
     git_bytes(wt, "add", "-A")
+    if git_bytes(wt, "status", "--porcelain=v1", "-z", "-uall") == b"":
+        return False
     res = git_raw(wt, *identity_args(wt), "commit", "--no-verify", "-q", "-m",
-                  "gatekeeper: carry uncommitted main-repo changes (dirty patch)")
+                  "chore(flow): replicate uncommitted working-tree state")
     if res.returncode != 0:
         raise FlowError(f"failed to commit dirty patch: {decode(res.stderr).strip() or decode(res.stdout).strip()}")
+    return True
+
+
+def _apply_slice_dirty_state(
+    repo: Path, wt: Path, base: str, is_clean: bool, notes: List[str]
+) -> Tuple[str, Optional[str], bool]:
+    if is_clean:
+        notes.append("--apply-dirty-patch ignored: main repository is clean")
+        return base, None, False
+    if not _apply_dirty_patch(repo, wt):
+        return base, None, False
+    slice_base = git_out(wt, "rev-parse", "HEAD")
+    return slice_base, diff_sha(wt, base, slice_base), True
 
 
 def _verify_new_worktree(repo: Path, wt: Path, branch: str, base: str) -> None:
@@ -1108,14 +1144,10 @@ def cmd_isolate(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
         assert created_wt is not None
         wt = created_wt.resolve()
         _verify_new_worktree(repo, wt, branch, base)
-        slice_base, dirty_sha, has_dirty = base, None, False
-        if a.apply_dirty_patch and not snap["is_clean"]:
-            _apply_dirty_patch(repo, wt)
-            slice_base = git_out(wt, "rev-parse", "HEAD")
-            dirty_sha = diff_sha(wt, base, slice_base)
-            has_dirty = True
-        elif a.apply_dirty_patch:
-            notes.append("--apply-dirty-patch ignored: main repository is clean")
+        slice_base, dirty_sha, has_dirty = (
+            _apply_slice_dirty_state(repo, wt, base, snap["is_clean"], notes)
+            if a.apply_dirty_patch else (base, None, False)
+        )
     except FlowError as exc:
         created_ws_id = created_ws_id or getattr(exc, "workspace_id", None)
         created_wt = created_wt or getattr(exc, "worktree", None)
@@ -1585,6 +1617,9 @@ def cmd_decide_spike(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str
     new_slices: List[str] = []
     if a.decision == "go":
         new_slices = [validate_id(s) for s in parse_csv(a.slices)] or [default_prod_slice_id(st, sl["id"])]
+        if sl["id"] in new_slices:
+            raise FlowError(f"slice {sl['id']!r} is already SPIKE_CLOSED; choose a distinct production slice id")
+        _reject_closed_slice_ids(st, new_slices)
     cleanup_slice(ctx, st, sl)
     sl["spike_decision"] = {"decision": a.decision, "summary": summary, "at": now_iso()}
     set_slice_state(sl, "SPIKE_CLOSED", a.decision)

@@ -69,7 +69,7 @@ def _redact_text(text: str, secret: str = "") -> str:
         "[REDACTED]",
         cleaned,
     )
-    cleaned = re.sub(r"((?:https?|ssh)://)[^/@\s]+@", r"\1[REDACTED]@", cleaned)
+    cleaned = re.sub(r"((?:(?:git\+)?(?:https?|ssh)|git)://)[^/@\s]+@", r"\1[REDACTED]@", cleaned)
     return cleaned
 
 
@@ -103,8 +103,11 @@ def parse_git_remote_url(remote_url: str) -> dict[str, str]:
 
     host = ""
     slug = ""
-    m_http = re.match(r"^https?://(?:[^@/\s]+@)?([A-Za-z0-9.-]+(?::\d+)?)/(.+?)(?:\.git)?/?$", url)
-    m_ssh_uri = re.match(r"^ssh://(?:[^@/\s]+@)?([A-Za-z0-9.-]+)(?::\d+)?/(.+?)(?:\.git)?/?$", url)
+    m_http = re.match(r"^(?:git\+)?https?://(?:[^@/\s]+@)?([A-Za-z0-9.-]+(?::\d+)?)/(.+?)(?:\.git)?/?$", url)
+    m_ssh_uri = re.match(
+        r"^(?:(?:git\+)?ssh|git)://(?:[^@/\s]+@)?([A-Za-z0-9.-]+)(?::\d+)?/(.+?)(?:\.git)?/?$",
+        url,
+    )
     m_scp = (
         re.match(r"^(?:[^@:/\s]+@)?([A-Za-z0-9.-]+):(.+?)(?:\.git)?/?$", url)
         if "://" not in url

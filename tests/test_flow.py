@@ -336,14 +336,24 @@ class NormalizeFamilyTest(unittest.TestCase):
             "openrouter/deepseek/deepseek-r1": "deepseek",
             "openrouter/qwen/qwen-2.5-coder-32b": "qwen",
             "openrouter/mistralai/mistral-large": "other:mistral",
+            "google/gemma-3-27b": "google",
+            "openrouter/gemma-3-27b": "google",
+            "ollama/gemma3:27b": "google",
+            "ollama/llama3:70b": "other:llama3",
+            "ollama/llama3:8b": "other:llama3",
         }
         for spec, fam in table.items():
             with self.subTest(spec=spec):
                 self.assertEqual(flow.normalize_family(spec), fam)
+        self.assertEqual(flow.normalize_family("ollama/llama3:70b"), flow.normalize_family("ollama/llama3:8b"))
         self.assertNotEqual(flow.normalize_family("antigravity/claude-opus-5-5-high"),
                             flow.normalize_family("antigravity/gemini-4-neon-xhigh"))
         with self.assertRaises(flow.FlowError):
             flow.normalize_family("   ")
+        for bad_spec in ("/", "codex/", "/gpt-5", "openrouter//o3", "openrouter/ /o3", "ollama/:70b", ":70b", "-x"):
+            with self.subTest(bad_spec=bad_spec):
+                with self.assertRaisesRegex(flow.FlowError, "invalid model spec"):
+                    flow.normalize_family(bad_spec)
 
 
 class SnapshotTest(FlowTestBase):
@@ -1114,6 +1124,10 @@ class GearTwoFlowTest(FlowTestBase):
         wt = Path(sl["worktree"])
         self.assertTrue(sl["has_dirty_patch"])
         self.assertNotEqual(sl["slice_base"], sl["base_sha"])
+        self.assertEqual(
+            self.git(wt, "log", "-1", "--format=%s", sl["slice_base"]),
+            "chore(flow): replicate uncommitted working-tree state",
+        )
         self.assertEqual((wt / "local.cfg").read_text(), "secret=1\n")
         self.assertEqual((wt / "README.md").read_text(), "user wip\n")
         self.flow("assign-worker", "--slice", "main-fix", "--model", WORKER)
@@ -1227,6 +1241,46 @@ class GearThreeFlowTest(FlowTestBase):
         self.flow("decide-spike", "--slice", "s1", "--decision", "kill", "--summary", "dead end")
         self.assertEqual(self.state()["state"], "DISCARDED")
         self.assertEqual(self.git(self.repo, "branch", "--list", "spike/kill"), "")
+
+    def test_closed_slice_ids_rejected_in_decide_spike_and_align(self) -> None:
+        # 1. decide-spike --decision go cannot reuse the spike slice id being closed right now.
+        self.spike_audited("closed-self", sid="s1")
+        wt_s1 = self.wt("s1")
+        self.reject("decide-spike", "--slice", "s1", "--decision", "go", "--summary", "win", "--slices", "s1",
+                    contains="already SPIKE_CLOSED")
+        self.assertEqual(self.slice("s1")["state"], "SPIKE_AUDITED")
+        self.assertTrue(wt_s1.is_dir())
+
+        # 2. After pivot closes s1 -> SPIKE_CLOSED, neither align nor a subsequent decide-spike --slices can reuse s1.
+        self.flow("decide-spike", "--slice", "s1", "--decision", "pivot", "--summary", "try s2")
+        self.assertEqual(self.slice("s1")["state"], "SPIKE_CLOSED")
+        self.reject("align", "--slices", "s1", "--spike-hypothesis", "h", "--spike-samples", "3",
+                    "--go-criteria", "g", contains="already SPIKE_CLOSED")
+        self.flow("align", "--slices", "s2", "--spike-hypothesis", "h", "--spike-samples", "3", "--go-criteria", "g")
+        self.flow("isolate", "--slice", "s2", "--branch", "spike/s2", "--kind", "spike")
+        self.flow("assign-worker", "--slice", "s2", "--model", WORKER)
+        self.commit(self.wt("s2"), "bench2.txt", "numbers2\n")
+        self.flow("enter-review", "--slice", "s2", "--reviewer-model", REVIEWER_B, "--lens", "audit")
+        self.flow("record-review", "--slice", "s2", "--verdict", "PASS", "--blockers", "0", "--lens", "audit")
+        self.reject("decide-spike", "--slice", "s2", "--decision", "go", "--summary", "win", "--slices", "s1",
+                    contains="already SPIKE_CLOSED")
+        self.flow("decide-spike", "--slice", "s2", "--decision", "go", "--summary", "win")
+        self.assertEqual(self.state()["aligned_slices"], ["s2-prod"])
+        self.reject("align", "--slices", "s1", "--summary", "bad reuse", contains="already SPIKE_CLOSED")
+        self.reject("align", "--slices", "s2", "--summary", "bad reuse", contains="already SPIKE_CLOSED")
+
+        # 3. INTEGRATED slice ids are also rejected by align (and Gear-1 re-triage).
+        self.flow("align", "--slices", "prod-a,prod-b", "--summary", "two prod slices")
+        self.flow("record-prereview", "--reviewer-a-model", REVIEWER, "--reviewer-b-model", REVIEWER_B,
+                  "--planned-worker-models", WORKER, "--blockers", "0")
+        self.implement("prod-a", "feat/prod-a", rel="a.txt", content="a\n")
+        self.pass_gear2("prod-a")
+        self.flow("integrate", "--slice", "prod-a")
+        self.assertEqual(self.slice("prod-a")["state"], "INTEGRATED")
+        self.reject("triage", "--symptom", "s", "--root", "r", "--gear", "1", "--re-triage", "--slices", "prod-a",
+                    contains="already INTEGRATED")
+        self.flow("triage", "--symptom", "s", "--root", "r", "--gear", "2", "--re-triage")
+        self.reject("align", "--slices", "prod-a", "--user-override", "re-plan", contains="already INTEGRATED")
 
 
 class PostReviewHardeningTest(FlowTestBase):
@@ -1538,6 +1592,46 @@ class GitEdgeCaseTest(FlowTestBase):
         self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), main_head)
         self.assertEqual(self.state()["state"], "MERGED_PENDING_VERIFY")
 
+    def test_apply_dirty_patch_handles_index_only_mm_ad_and_untracked_dirs(self) -> None:
+        # Case 1: MM index-only state (staged change, working-tree file reverted back to HEAD).
+        orig_readme = (self.repo / "README.md").read_text(encoding="utf-8")
+        (self.repo / "README.md").write_text("staged-only\n", encoding="utf-8")
+        self.git(self.repo, "add", "README.md")
+        (self.repo / "README.md").write_text(orig_readme, encoding="utf-8")
+        # Case 2: AD index-only state (newly staged file removed from working tree).
+        (self.repo / "ephemeral.txt").write_text("temp\n", encoding="utf-8")
+        self.git(self.repo, "add", "ephemeral.txt")
+        (self.repo / "ephemeral.txt").unlink()
+        # Case 3: Empty untracked directory + nested git sub-repository directory (no replicable file delta).
+        (self.repo / "empty_untracked_dir").mkdir()
+        nested = self.repo / "nested_git_dir"
+        nested.mkdir()
+        self.git(nested, "init", "-q")
+        (nested / "sub.txt").write_text("nested\n", encoding="utf-8")
+        for key, val in (("user.name", "Sub"), ("user.email", "sub@example.com"), ("commit.gpgsign", "false")):
+            self.git(nested, "config", key, val)
+        self.git(nested, "add", "-A")
+        self.git(nested, "commit", "-q", "-m", "nested init")
+
+        self.assertFalse(flow.compute_repo_snapshot(self.repo)["is_clean"])
+        self.gear1_ready()
+        self.flow("isolate", "--slice", "main-fix", "--branch", "fix/index-only", "--apply-dirty-patch")
+        sl = self.slice("main-fix")
+        self.assertFalse(sl["has_dirty_patch"])
+        self.assertIsNone(sl["dirty_patch_sha"])
+        self.assertEqual(sl["slice_base"], sl["base_sha"])
+
+        wt = self.wt("main-fix")
+        self.flow("assign-worker", "--slice", "main-fix", "--model", WORKER)
+        self.commit(wt, "app.py", "def answer():\n    return 42\n", "fix")
+        self.flow("enter-review", "--slice", "main-fix", "--reviewer-model", REVIEWER)
+        self.flow("record-review", "--slice", "main-fix", "--verdict", "PASS", "--blockers", "0")
+        self.reject("integrate", "--slice", "main-fix", contains="--into-worktree")
+        integ = self.tmp / "integ-index-only"
+        self.git(self.repo, "worktree", "add", "-q", "--detach", str(integ), self.state()["expected_main_head_sha"])
+        self.flow("integrate", "--slice", "main-fix", "--into-worktree", str(integ))
+        self.assertEqual(self.state()["state"], "MERGED_PENDING_VERIFY")
+
 
 class CrossPlatformAndSecurityHardeningTest(FlowTestBase):
     def test_symlink_rejected_on_run_dir_state_json_status_md_and_lock(self) -> None:
@@ -1546,25 +1640,39 @@ class CrossPlatformAndSecurityHardeningTest(FlowTestBase):
         self.symlink_or_skip(self.run_dir, sym_run, target_is_directory=True)
         self.reject("status", glob=["--run-dir", str(sym_run)], contains="symlink")
 
-        # Symlinked --task-id targets (home, runs, and task run_dir) must all be rejected.
+        # Symlinked ~/.paseo home root (dotfiles symlink) IS allowed, while symlinked runs and task run_dir are rejected.
         real_home = self.tmp / "real-home"
         (real_home / "runs" / "t1").mkdir(parents=True)
         sym_home = self.tmp / "sym-home"
         self.symlink_or_skip(real_home, sym_home, target_is_directory=True)
-        with self.assertRaises(flow.FlowError):
-            flow.resolve_run_dir(types.SimpleNamespace(run_dir=None, task_id="t1", paseo_home=str(sym_home)))
+        resolved_t1 = flow.resolve_run_dir(types.SimpleNamespace(run_dir=None, task_id="t1", paseo_home=str(sym_home)))
+        self.assertEqual(resolved_t1, (real_home / "runs" / "t1").resolve())
+        code, _, err = self.flow(
+            "init", "--repo", str(self.repo),
+            glob=["--run-dir", "", "--task-id", "t2", "--paseo-home", str(sym_home)],
+        )
+        self.assertEqual(code, 0, err)
+        self.assertTrue((real_home / "runs" / "t2" / "state.json").is_file())
 
         home_sym_runs = self.tmp / "home-sym-runs"
         home_sym_runs.mkdir()
         self.symlink_or_skip(real_home / "runs", home_sym_runs / "runs", target_is_directory=True)
         with self.assertRaises(flow.FlowError):
             flow.resolve_run_dir(types.SimpleNamespace(run_dir=None, task_id="t1", paseo_home=str(home_sym_runs)))
+        sym_to_sym_runs = self.tmp / "sym-to-sym-runs"
+        self.symlink_or_skip(home_sym_runs, sym_to_sym_runs, target_is_directory=True)
+        with self.assertRaises(flow.FlowError):
+            flow.resolve_run_dir(types.SimpleNamespace(run_dir=None, task_id="t1", paseo_home=str(sym_to_sym_runs)))
 
         home_sym_task = self.tmp / "home-sym-task"
         (home_sym_task / "runs").mkdir(parents=True)
         self.symlink_or_skip(self.run_dir, home_sym_task / "runs" / "t1", target_is_directory=True)
         with self.assertRaises(flow.FlowError):
             flow.resolve_run_dir(types.SimpleNamespace(run_dir=None, task_id="t1", paseo_home=str(home_sym_task)))
+        sym_to_sym_task = self.tmp / "sym-to-sym-task"
+        self.symlink_or_skip(home_sym_task, sym_to_sym_task, target_is_directory=True)
+        with self.assertRaises(flow.FlowError):
+            flow.resolve_run_dir(types.SimpleNamespace(run_dir=None, task_id="t1", paseo_home=str(sym_to_sym_task)))
 
         # Symlinked .lock is rejected before opening/modifying the target.
         victim = self.tmp / "victim.txt"

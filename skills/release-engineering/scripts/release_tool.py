@@ -121,8 +121,11 @@ def _assert_no_symlink_target_or_parents(target: Path, *, repo_root: Path | None
     if target.is_symlink():
         raise ValueError(f"Refusing to write to symlinked path: {target}")
     root_real = Path(os.path.realpath(str(repo_root))) if repo_root is not None else None
+    repo_abs = Path(os.path.abspath(str(repo_root))) if repo_root is not None else None
     cur = Path(os.path.abspath(str(target))).parent
     while True:
+        if repo_abs is not None and cur == repo_abs:
+            break
         if sys.platform == "darwin" and str(cur) in ("/var", "/tmp", "/etc"):
             break
         if cur.is_symlink():
@@ -135,17 +138,88 @@ def _assert_no_symlink_target_or_parents(target: Path, *, repo_root: Path | None
         cur = parent
 
 
+def _is_target_inside_repo(abs_target: Path, repo_root: Path) -> bool:
+    root_real = Path(os.path.realpath(str(repo_root)))
+    target_real = Path(os.path.realpath(str(abs_target)))
+    if target_real == root_real or root_real in target_real.parents:
+        return True
+    for anc in abs_target.parents:
+        if anc.exists() and Path(os.path.realpath(str(anc))) == root_real:
+            return True
+    return False
+
+
+def _assert_safe_output_path(target: Path, *, repo_root: Path | None = None) -> None:
+    abs_target = Path(os.path.abspath(str(target)))
+    if target.is_symlink() or abs_target.is_symlink():
+        raise ValueError(f"Refusing to write to symlinked path: {target}")
+    if repo_root is not None and _is_target_inside_repo(abs_target, repo_root):
+        root_real = Path(os.path.realpath(str(repo_root)))
+        _assert_no_symlink_target_or_parents(abs_target, repo_root=repo_root)
+        resolved = Path(os.path.realpath(str(abs_target)))
+        if resolved == root_real or ".git" in resolved.relative_to(root_real).parts:
+            raise ValueError(f"Refusing to write to unsafe repository path: {target}")
+        return
+    cur = abs_target.parent
+    while not cur.exists():
+        if cur.is_symlink():
+            raise ValueError(f"Refusing to write inside symlinked directory: {cur}")
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+
+
+def _resolve_repo_config_path(repo_root: Path, raw_config: Path) -> Path:
+    raw_str = str(raw_config or "").strip()
+    if not raw_str:
+        raise ValueError("Empty config path.")
+    if not raw_config.is_absolute() and "\\" in raw_str:
+        raise ValueError(f"Unsafe config path '{raw_config}': backslashes are forbidden; use '/' relative paths.")
+    if ".." in raw_config.parts:
+        raise ValueError(f"Unsafe config path '{raw_config}': parent directory traversal ('..') is forbidden.")
+    root_real = repo_root.resolve()
+    candidate = raw_config if raw_config.is_absolute() else (root_real / raw_config)
+    _assert_no_symlink_target_or_parents(candidate, repo_root=repo_root)
+    resolved = candidate.resolve()
+    try:
+        rel = resolved.relative_to(root_real)
+    except ValueError:
+        raise ValueError(f"Unsafe config path '{raw_config}': resolves outside repository root '{root_real}'.")
+    if not rel.parts or ".git" in rel.parts:
+        raise ValueError(f"Unsafe config path '{raw_config}': must target a file inside repository root (not '.git').")
+    return resolved
+
+
+def _append_ci_output_file(raw_path: Path, content: str, *, repo_root: Path | None = None) -> None:
+    _assert_safe_output_path(raw_path, repo_root=repo_root)
+    abs_path = Path(os.path.abspath(str(raw_path)))
+    abs_path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(str(abs_path), flags, _default_file_mode())
+    except OSError as exc:
+        if raw_path.is_symlink() or abs_path.is_symlink():
+            raise ValueError(f"Refusing to append to symlinked path: {raw_path}") from exc
+        raise
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(content)
+
+
 def _write_bytes_atomic(target: Path, data: bytes, *, repo_root: Path | None = None) -> None:
-    _assert_no_symlink_target_or_parents(target, repo_root=repo_root)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    _assert_safe_output_path(target, repo_root=repo_root)
+    abs_target = Path(os.path.abspath(str(target)))
+    abs_target.parent.mkdir(parents=True, exist_ok=True)
     desired_mode: int | None = None
     if os.name != "nt":
         try:
-            desired_mode = target.stat().st_mode & 0o777
+            desired_mode = abs_target.stat().st_mode & 0o777
         except OSError:
             desired_mode = _default_file_mode()
 
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{abs_target.name}.", dir=str(abs_target.parent))
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
@@ -153,7 +227,7 @@ def _write_bytes_atomic(target: Path, data: bytes, *, repo_root: Path | None = N
             os.fsync(handle.fileno())
         if desired_mode is not None and os.name != "nt":
             os.chmod(tmp_name, desired_mode)
-        os.replace(tmp_name, str(target))
+        os.replace(tmp_name, str(abs_target))
     except Exception:
         try:
             os.unlink(tmp_name)
@@ -2032,7 +2106,7 @@ def _extract_github_repo_slug_from_url(raw_url: str) -> str:
     repo = ""
     if "://" in trimmed:
         m_scheme = re.match(
-            r"^(?:https?|ssh|git\+ssh|git)://(?:[^/@\s]+@)?github\.com(?::\d+)?/([^/\s]+)/([^/\s]+?)(?:\.git)?$",
+            r"^(?:(?:git\+)?https?|(?:git\+)?ssh|git)://(?:[^/@\s]+@)?github\.com(?::\d+)?/([^/\s]+)/([^/\s]+?)(?:\.git)?$",
             trimmed,
             re.IGNORECASE,
         )
@@ -2103,7 +2177,7 @@ def _repo_has_archive_packaging_signals(
 
 
 def load_release_config(repo_root: Path, config_path: Path | None = None) -> dict[str, Any]:
-    candidate = config_path if config_path is not None else repo_root / "release.config.json"
+    candidate = _resolve_repo_config_path(repo_root, config_path or Path("release.config.json"))
     if candidate.is_file():
         loaded = json.loads(candidate.read_text(encoding="utf-8-sig"))
         if not isinstance(loaded, dict):
@@ -3566,26 +3640,8 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         report["suggestedConfig"]["prereleaseMode"] = args.prerelease_mode
 
     if args.write_config:
-        repo_abs = Path(os.path.abspath(str(args.repo)))
-        if args.config is None:
-            out_path = _resolve_contained_path(repo_root, "release.config.json", label="config")
-        else:
-            cfg_abs = Path(os.path.abspath(str(args.config)))
-            rel_inside: str | None = None
-            for base_cand in (repo_abs, repo_root):
-                try:
-                    rel_inside = cfg_abs.relative_to(base_cand).as_posix()
-                    break
-                except ValueError:
-                    continue
-            if rel_inside is not None:
-                out_path = _resolve_contained_path(repo_root, rel_inside, label="config")
-            elif not args.config.is_absolute() and Path.cwd().resolve() == repo_root:
-                out_path = _resolve_contained_path(repo_root, args.config.as_posix(), label="config")
-            else:
-                out_path = cfg_abs
-
-        if (out_path.exists() or out_path.is_symlink()) and not args.force:
+        out_path = _resolve_repo_config_path(repo_root, args.config or Path("release.config.json"))
+        if out_path.exists() and not args.force:
             msg = f"Refusing to overwrite existing {out_path} (pass --force to overwrite)."
             if args.json:
                 print(json.dumps({"ok": False, "errors": [msg]}, ensure_ascii=False, indent=2))
@@ -3707,8 +3763,6 @@ def cmd_verify(args: argparse.Namespace) -> int:
         archive_prefix = result["config"].get("archivePrefix") or ""
 
         if args.github_env:
-            env_path = Path(args.github_env)
-            env_path.parent.mkdir(parents=True, exist_ok=True)
             env_lines = [
                 f"BASE_VERSION={_sanitize_env_val(info['baseVersion'])}",
                 f"RELEASE_VERSION={_sanitize_env_val(info['releaseVersion'])}",
@@ -3724,12 +3778,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 f"ARCHIVE_PREFIX={_sanitize_env_val(archive_prefix)}",
                 "",
             ]
-            with open(env_path, "a", encoding="utf-8") as handle:
-                handle.write("\n".join(env_lines))
+            _append_ci_output_file(Path(args.github_env), "\n".join(env_lines), repo_root=repo_root)
 
         if args.github_output:
-            out_path = Path(args.github_output)
-            out_path.parent.mkdir(parents=True, exist_ok=True)
             out_lines = [
                 f"base_version={_sanitize_env_val(info['baseVersion'])}",
                 f"release_version={_sanitize_env_val(info['releaseVersion'])}",
@@ -3745,8 +3796,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 f"archive_prefix={_sanitize_env_val(archive_prefix)}",
                 "",
             ]
-            with open(out_path, "a", encoding="utf-8") as handle:
-                handle.write("\n".join(out_lines))
+            _append_ci_output_file(Path(args.github_output), "\n".join(out_lines), repo_root=repo_root)
     except (ValueError, OSError) as exc:
         err_payload = {**result, "ok": False, "errors": [*result["errors"], str(exc)]}
         if args.json:

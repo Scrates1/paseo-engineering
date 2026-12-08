@@ -140,29 +140,34 @@ ALLOWED_TOP_CONFIG_KEYS = {
 }
 ALLOWED_RATCHET_KEYS = {"fileLines", "explicitAnyByFile", "suppressionsByFile", "functions"}
 ALLOWED_FN_METRIC_KEYS = {"lines", "params", "depth", "branches"}
+ALLOWED_LAYER_RULE_KEYS = {"name", "from", "forbid", "remediation"}
+ALLOWED_FORBIDDEN_PATTERN_KEYS = {"id", "regex", "globs", "excludeGlobs", "scanStrippedCode", "remediation"}
 
 PY_SUPPRESS_RE = re.compile(
     r"(?:^|#)\s*(?:"
     r"(?:(?:ruff|flake8):\s*)?noqa\b|"
     r"type:\s*ignore\b|"
     r"pyright:\s*ignore\b|"
-    r"mypy:\s*ignore-errors\b|"
+    r"mypy:\s*(?:ignore-errors|disable-error-code)\b|"
     r"pylint:\s*disable\b"
     r")",
     re.IGNORECASE,
 )
-COMMENT_SUPPRESS_RE = re.compile(
-    r"(?:^\s*(?://+|/\*+|\*+)\s*)(?:"
+SUPPRESS_DIRECTIVES_PAT = (
+    r"(?:"
     r"@ts-(?:ignore|expect-error|nocheck)\b|"
     r"(?:eslint|oxlint)-disable(?:-next-line|-line)?\b|"
     r"biome-ignore\b|"
     r"nolint\b|"
     r"lint:ignore\b"
-    r")",
-    re.MULTILINE,
+    r")"
 )
-RUST_ALLOW_RE = re.compile(r"#!?\[\s*(?:allow\s*\(|cfg_attr\s*\([^]]*\ballow\s*\()")
-RUST_CFG_TEST_RE = re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+COMMENT_SUPPRESS_RE = re.compile(r"^\s*//+\s*" + SUPPRESS_DIRECTIVES_PAT, re.MULTILINE)
+BLOCK_COMMENT_SUPPRESS_RE = re.compile(
+    r"^[ \t]*(?:/\*+|\*+)?[ \t]*" + SUPPRESS_DIRECTIVES_PAT, re.MULTILINE
+)
+RUST_ALLOW_RE = re.compile(r"#\s*(?:!\s*)?\[\s*(?:allow\s*\(|cfg_attr\s*\([^]]*\ballow\s*\()")
+RUST_CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 RUST_UNWRAP_RE = re.compile(r"\.\s*unwrap\s*\(\s*\)")
 TS_EXPLICIT_ANY_RE = re.compile(
     r":\s*(?:readonly\s+)?any\b|"
@@ -185,11 +190,12 @@ JS_CATCH_RE = re.compile(r"\bcatch\b")
 
 JS_FUNC_DECL_RE = re.compile(r"\bfunction\s*\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*")
 JS_VAR_DECL_RE = re.compile(r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b")
-JS_HOC_WRAPPER_RE = re.compile(r"^(?:React\.)?(?:memo|forwardRef|observer)\b")
+JS_EXPORT_DEFAULT_RE = re.compile(r"\bexport\s+default\b")
+JS_HOC_WRAPPER_RE = re.compile(r"(?:React\.)?(?:memo|forwardRef|observer)\b")
 JS_CLASS_KW_RE = re.compile(r"\bclass\b(?:\s+([A-Za-z_$][A-Za-z0-9_$]*))?")
 JS_METHOD_RE = re.compile(
     r"(?:^|[;{}\n,])\s*(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\s+)*"
-    r"([A-Za-z_$][A-Za-z0-9_$]*)\s*"
+    r"(?:\*\s*)?(#?[A-Za-z_$][A-Za-z0-9_$]*)\s*"
 )
 GO_FUNC_RE = re.compile(r"\bfunc\b")
 RUST_IMPL_RE = re.compile(r"\bimpl\b")
@@ -209,12 +215,23 @@ JS_NON_VALUE_KEYWORDS = JS_REGEX_PRE_KEYWORDS | {
     "function", "class", "const", "let", "var", "export", "import", "async", "new",
 }
 JS_REGEX_PRE_PUNCT = {
-    "(", "{", "[", "=", ":", ",", ";", "!", "?", "&", "|", "^", "~", "+", "-", "*", "%",
+    "(", "{", "}", "[", "=", ":", ",", ";", "!", "?", "&", "|", "^", "~", "+", "-", "*", "%",
     "=>", "...", ")_ctrl", "??", "&&", "||", "==", "!=", "<=", ">=",
     "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>",
 }
 JS_OBJ_LITERAL_PRE_TOKENS = {
-    "=", ":", ",", "(", "[", "?", "=>", "return", "||", "&&", "??", "default",
+    "=", ":", ",", "(", "[", "?", "return", "||", "&&", "??", "default",
+}
+JSX_OPEN_PRE_TOKENS = {
+    "", "(", "[", "{", "}", "=", ":", ",", ";", "?", "=>", "return", "default",
+    "&&", "||", "??", "!", ")_ctrl", "else", "yield", "await", "throw", "case",
+}
+JSX_TAG_NAME_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$.:-]*")
+JSX_TEXT_RUN_RE = re.compile(r"[^<{\n]+")
+JS_CONTINUATION_PRE_TOKENS = {
+    "?", ":", "&&", "||", "??", "+", "-", "*", "/", "%", "=", "=>", ".", "?.",
+    "|", "&", "^", "==", "!=", "===", "!==", "<=", ">=", "<<", ">>", ">>>",
+    "!", "~", "typeof", "void", "delete", "await", "yield", "in", "instanceof",
 }
 JS_NON_METHOD_NAMES = {
     "if", "for", "while", "switch", "catch", "with", "function", "return", "throw",
@@ -386,9 +403,15 @@ def _validate_layer_rules(raw_rules: Any) -> list[dict[str, Any]]:
     for idx, entry in enumerate(raw_rules):
         if not isinstance(entry, dict):
             raise ValueError(f"layerRules[{idx}] must be a JSON object.")
+        unknown = set(entry.keys()) - ALLOWED_LAYER_RULE_KEYS
+        if unknown:
+            raise ValueError(f"Unknown key(s) in layerRules[{idx}]: {sorted(unknown)}")
+        for str_key in ("name", "remediation"):
+            if str_key in entry and not isinstance(entry[str_key], str):
+                raise ValueError(f"layerRules[{idx}].{str_key} must be a string.")
         rule = dict(entry)
-        rule["from"] = _as_str_list(entry.get("from"), f"layerRules[{idx}].from")
-        rule["forbid"] = _as_str_list(entry.get("forbid"), f"layerRules[{idx}].forbid")
+        rule["from"] = _as_str_list(entry.get("from"), f"layerRules[{idx}].from", allow_none=False)
+        rule["forbid"] = _as_str_list(entry.get("forbid"), f"layerRules[{idx}].forbid", allow_none=False)
         normalized.append(rule)
     return normalized
 
@@ -400,6 +423,14 @@ def _validate_forbidden_patterns(raw_patterns: Any) -> list[dict[str, Any]]:
     for idx, entry in enumerate(raw_patterns):
         if not isinstance(entry, dict):
             raise ValueError(f"forbiddenPatterns[{idx}] must be a JSON object.")
+        unknown = set(entry.keys()) - ALLOWED_FORBIDDEN_PATTERN_KEYS
+        if unknown:
+            raise ValueError(f"Unknown key(s) in forbiddenPatterns[{idx}]: {sorted(unknown)}")
+        for str_key in ("id", "remediation"):
+            if str_key in entry and not isinstance(entry[str_key], str):
+                raise ValueError(f"forbiddenPatterns[{idx}].{str_key} must be a string.")
+        if "scanStrippedCode" in entry and not isinstance(entry["scanStrippedCode"], bool):
+            raise ValueError(f"forbiddenPatterns[{idx}].scanStrippedCode must be a boolean.")
         pid = str(entry.get("id") or f"pattern-{idx}")
         raw_rx = entry.get("regex")
         if not isinstance(raw_rx, str) or not raw_rx:
@@ -473,14 +504,24 @@ def _assert_safe_path(target: Path, *, repo_root: Path | None = None) -> None:
         cur = parent
 
 
+def _resolve_config_path(resolved_root: Path, config_path: Path | None) -> Path:
+    if config_path is None:
+        return resolved_root / "code-health.json"
+    return config_path if config_path.is_absolute() else (resolved_root / config_path)
+
+
 def _assert_contained_in_repo(target: Path, repo_root: Path) -> None:
-    _assert_safe_path(target, repo_root=repo_root)
     resolved_root = Path(os.path.realpath(str(repo_root)))
     abs_target = Path(os.path.abspath(str(target)))
+    if abs_target == resolved_root:
+        raise ValueError(f"Config path '{target}' must be a file within repository root '{resolved_root}'.")
+    _assert_safe_path(target, repo_root=repo_root)
     resolved_parent = Path(os.path.realpath(str(abs_target.parent)))
     resolved_target = resolved_parent / abs_target.name
-    if resolved_target != resolved_root and resolved_root not in resolved_target.parents:
+    if resolved_root not in resolved_target.parents:
         raise ValueError(f"Config path '{target}' must reside within repository root '{resolved_root}'.")
+    if resolved_target.exists() and resolved_target.is_dir():
+        raise ValueError(f"Config path '{target}' must be a file, not a directory.")
 
 
 def write_json_atomic(target: Path, payload: dict[str, Any], *, repo_root: Path | None = None) -> None:
@@ -953,7 +994,17 @@ def _collect_py_functions(
     return funcs, catches
 
 
-def _resolve_py_imports(tree: ast.AST, rel_path: str) -> list[ImportRef]:
+def _with_py_src_variants(targets: list[str], *, add_src: bool) -> list[str]:
+    if not add_src:
+        return targets
+    out = list(targets)
+    for item in targets:
+        if item and not item.startswith("src/"):
+            out.append(f"src/{item}")
+    return out
+
+
+def _resolve_py_imports(tree: ast.AST, rel_path: str, *, has_src_dir: bool = False) -> list[ImportRef]:
     parent_posix = posixpath.dirname(rel_path)
     dir_parts = [p for p in parent_posix.split("/") if p] if parent_posix else []
     imports: list[ImportRef] = []
@@ -961,13 +1012,16 @@ def _resolve_py_imports(tree: ast.AST, rel_path: str) -> list[ImportRef]:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 slash = alias.name.replace(".", "/")
-                imports.append(ImportRef(node.lineno, alias.name, [slash, f"{slash}.py"]))
+                targets = _with_py_src_variants([slash, f"{slash}.py"], add_src=has_src_dir)
+                imports.append(ImportRef(node.lineno, alias.name, targets))
         elif isinstance(node, ast.ImportFrom):
-            imports.extend(_resolve_py_import_from(node, dir_parts))
+            imports.extend(_resolve_py_import_from(node, dir_parts, has_src_dir=has_src_dir))
     return imports
 
 
-def _resolve_py_import_from(node: ast.ImportFrom, dir_parts: list[str]) -> list[ImportRef]:
+def _resolve_py_import_from(
+    node: ast.ImportFrom, dir_parts: list[str], *, has_src_dir: bool = False
+) -> list[ImportRef]:
     if node.level > 0:
         up = node.level - 1
         if up > len(dir_parts):
@@ -990,11 +1044,12 @@ def _resolve_py_import_from(node: ast.ImportFrom, dir_parts: list[str]) -> list[
         if clean_parts:
             f_slash = "/".join(clean_parts)
             targets.extend([f_slash, f"{f_slash}.py"])
+        targets = _with_py_src_variants(targets, add_src=(has_src_dir and node.level == 0))
         results.append(ImportRef(node.lineno, raw_mod, targets))
     return results
 
 
-def _analyze_python_file(rel_path: str, text: str) -> FileAnalysis:
+def _analyze_python_file(rel_path: str, text: str, *, has_src_dir: bool = False) -> FileAnalysis:
     text = text.lstrip("\ufeff")
     stripped, suppression_lines = _tokenize_python(text)
     src_lines = re.split(r"\r\n|\r|\n", text) if text else []
@@ -1024,7 +1079,7 @@ def _analyze_python_file(rel_path: str, text: str) -> FileAnalysis:
     _, _, top_catches = _walk_py_stmts(tree.body, 0, src_lines)
     functions, nested_catches = _collect_py_functions(tree.body, (), src_lines, in_class=False)
     all_catches = sorted(set(top_catches + nested_catches))
-    imports = _resolve_py_imports(tree, rel_path)
+    imports = _resolve_py_imports(tree, rel_path, has_src_dir=has_src_dir)
     return FileAnalysis(
         rel_path, "python", ".py", line_count, text, stripped, [], suppression_lines, all_catches, [], imports, functions
     )
@@ -1045,7 +1100,7 @@ def _scan_line_comment(text: str, start: int, out: list[str]) -> tuple[int, str]
 
 def _scan_block_comment(
     text: str, start: int, out: list[str], *, allow_nested: bool = False
-) -> tuple[int, str]:
+) -> tuple[int, str, bool]:
     n = len(text)
     out.extend([" ", " "])
     i = start + 2
@@ -1062,16 +1117,33 @@ def _scan_block_comment(
             out.extend([" ", " "])
             i += 2
             if depth == 0:
-                return i, text[start:i]
+                return i, text[start:i], True
             continue
         out.append("\n" if text[i] == "\n" else " ")
         i += 1
-    return i, text[start:i]
+    return i, text[start:i], False
+
+
+def _scan_string_escape(text: str, slash_idx: int, out: list[str], val_chars: list[str]) -> int:
+    n = len(text)
+    out.append(" ")
+    i = slash_idx + 1
+    if i >= n:
+        return i
+    if text[i] == "\r" and i + 1 < n and text[i + 1] == "\n":
+        out.extend([" ", "\n"])
+        return i + 2
+    if text[i] == "\n":
+        out.append("\n")
+        return i + 1
+    out.append(" ")
+    val_chars.append(text[i])
+    return i + 1
 
 
 def _scan_quoted_string(
     text: str, start: int, out: list[str], *, stop_at_newline: bool
-) -> tuple[int, str]:
+) -> tuple[int, str, bool]:
     quote = text[start]
     n = len(text)
     out.append(quote)
@@ -1080,35 +1152,30 @@ def _scan_quoted_string(
     while i < n:
         ch = text[i]
         if ch == "\\":
-            out.append(" ")
-            i += 1
-            if i < n:
-                out.append("\n" if text[i] == "\n" else " ")
-                val_chars.append(text[i])
-                i += 1
+            i = _scan_string_escape(text, i, out, val_chars)
             continue
         if ch == quote:
             out.append(quote)
-            return i + 1, "".join(val_chars)
-        if stop_at_newline and ch == "\n":
-            return i, "".join(val_chars)
+            return i + 1, "".join(val_chars), True
+        if stop_at_newline and ch in ("\n", "\r"):
+            return i, "".join(val_chars), False
         out.append("\n" if ch == "\n" else " ")
         val_chars.append(ch)
         i += 1
-    return i, "".join(val_chars)
+    return i, "".join(val_chars), False
 
 
-def _scan_go_raw_string(text: str, start: int, out: list[str]) -> tuple[int, str]:
+def _scan_go_raw_string(text: str, start: int, out: list[str]) -> tuple[int, str, bool]:
     n = len(text)
     out.append("`")
     i = start + 1
     while i < n:
         if text[i] == "`":
             out.append("`")
-            return i + 1, text[start + 1 : i]
+            return i + 1, text[start + 1 : i], True
         out.append("\n" if text[i] == "\n" else " ")
         i += 1
-    return i, text[start + 1 : i]
+    return i, text[start + 1 : i], False
 
 
 def _scan_js_template_segment(
@@ -1117,9 +1184,9 @@ def _scan_js_template_segment(
     out: list[str],
     *,
     is_open: bool,
-    tpl_stack: list[int],
+    brace_modes: list[str],
     strings: dict[int, str],
-) -> int:
+) -> tuple[int, bool]:
     n = len(text)
     q_pos = start
     out.append("`" if is_open else ")")
@@ -1128,26 +1195,21 @@ def _scan_js_template_segment(
     while i < n:
         ch = text[i]
         if ch == "\\":
-            out.append(" ")
-            i += 1
-            if i < n:
-                out.append("\n" if text[i] == "\n" else " ")
-                val_chars.append(text[i])
-                i += 1
+            i = _scan_string_escape(text, i, out, val_chars)
             continue
         if ch == "`":
             out.append("`")
             if is_open:
                 strings[q_pos] = "".join(val_chars)
-            return i + 1
+            return i + 1, True
         if ch == "$" and i + 1 < n and text[i + 1] == "{":
             out.extend(["(", " "])
-            tpl_stack.append(0)
-            return i + 2
+            brace_modes.append("tpl_expr")
+            return i + 2, True
         out.append("\n" if ch == "\n" else " ")
         val_chars.append(ch)
         i += 1
-    return i
+    return i, False
 
 
 def _rust_escaped_char_end(text: str, start: int) -> int:
@@ -1186,7 +1248,7 @@ def _scan_rust_tick(text: str, start: int, out: list[str]) -> int:
 
 def _try_scan_rust_raw_string(
     text: str, start: int, out: list[str], strings: dict[int, str]
-) -> int | None:
+) -> tuple[int, bool] | None:
     if start > 0 and (text[start - 1].isalnum() or text[start - 1] == "_"):
         return None
     n = len(text)
@@ -1194,12 +1256,12 @@ def _try_scan_rust_raw_string(
     if two in ('b"', 'c"'):
         out.append(" ")
         q_pos = start + 1
-        nxt, val = _scan_quoted_string(text, start + 1, out, stop_at_newline=False)
+        nxt, val, closed = _scan_quoted_string(text, start + 1, out, stop_at_newline=False)
         strings[q_pos] = val
-        return nxt
+        return nxt, closed
     if two == "b'":
         out.append(" ")
-        return _scan_rust_tick(text, start + 1, out)
+        return _scan_rust_tick(text, start + 1, out), True
     if two in ("br", "cr"):
         idx = start + 2
     elif text[start] == "r":
@@ -1223,32 +1285,25 @@ def _try_scan_rust_raw_string(
         out.append("\n" if text[k] == "\n" else " ")
     strings[quote_pos] = text[idx + 1 : limit]
     if end_pos == -1:
-        return n
+        return n, False
     out.append('"' + (" " * hashes))
-    return end_pos + len(closer)
+    return end_pos + len(closer), True
 
 
 def _try_scan_rust_special(
     text: str, start: int, out: list[str], strings: dict[int, str]
-) -> int | None:
+) -> tuple[int, bool] | None:
     if text[start] == "'":
-        return _scan_rust_tick(text, start, out)
+        return _scan_rust_tick(text, start, out), True
     return _try_scan_rust_raw_string(text, start, out, strings)
-
-
-def _is_jsx_apostrophe(text: str, idx: int, ext: str, prev_tok: str) -> bool:
-    if ext not in (".tsx", ".jsx") or text[idx] != "'" or idx == 0:
-        return False
-    prev_ch = text[idx - 1]
-    if not (prev_ch.isalnum() or prev_ch == "_"):
-        return False
-    return prev_tok not in JS_REGEX_PRE_KEYWORDS
 
 
 def _is_js_value_token(prev_tok: str) -> bool:
     if not prev_tok:
         return False
-    if prev_tok in ("lit", "num", ")", "]", "}", "post_bang", "++", "--"):
+    if len(prev_tok) > 1 and prev_tok[0] == "." and prev_tok[1] != ".":
+        return True
+    if prev_tok in ("lit", "num", ")", "]", "post_bang", "++", "--"):
         return True
     first = prev_tok[0]
     if first.isalpha() or first in ("_", "$"):
@@ -1289,29 +1344,208 @@ def _try_scan_js_regex(text: str, start: int, out: list[str], prev_tok: str) -> 
     return None
 
 
-def _step_js_template_or_brace(
-    text: str, idx: int, out: list[str], tpl_stack: list[int], strings: dict[int, str]
+def _skip_head_lit_or_comment(text: str, idx: int) -> tuple[int, bool]:
+    n = len(text)
+    two = text[idx : idx + 2]
+    if two == "//":
+        nl = text.find("\n", idx + 2)
+        return (n if nl == -1 else nl + 1), False
+    if two == "/*":
+        end = text.find("*/", idx + 2)
+        return (n if end == -1 else end + 2), False
+    ch = text[idx]
+    if ch not in ('"', "'", "`"):
+        return idx, False
+    i = idx + 1
+    while i < n:
+        if text[i] == "\\":
+            i += 2
+            continue
+        if text[i] == ch:
+            return i + 1, True
+        if ch != "`" and text[i] == "\n":
+            return i, True
+        i += 1
+    return n, True
+
+
+def _scan_jsx_open_head(text: str, pos: int) -> tuple[int, bool, bool]:
+    n = len(text)
+    i = pos
+    angle = 0
+    groups = 0
+    last_non_ws = ""
+    while i < n:
+        jumped, was_quote = _skip_head_lit_or_comment(text, i)
+        if jumped > i:
+            if was_quote:
+                last_non_ws = "q"
+            i = jumped
+            continue
+        ch = text[i]
+        if groups == 0 and text[i : i + 2] == "=>":
+            last_non_ws = ">"
+            i += 2
+            continue
+        if ch in ("{", "(", "["):
+            groups += 1
+        elif ch in ("}", ")", "]"):
+            if groups == 0:
+                return -1, False, True
+            groups -= 1
+        elif groups == 0:
+            if ch == "<":
+                angle += 1
+            elif ch == ">":
+                if angle == 0:
+                    return i, (last_non_ws == "/"), False
+                angle -= 1
+            elif angle == 0 and ch in (",", ";"):
+                return -1, False, True
+        if not ch.isspace():
+            last_non_ws = ch
+        i += 1
+    return -1, False, True
+
+
+def _has_jsx_closing_tag(text: str, tag_name: str, after_idx: int) -> bool:
+    needle = f"</{tag_name}"
+    pos = text.find(needle, after_idx)
+    while pos != -1:
+        end = pos + len(needle)
+        if end < len(text) and (text[end] == ">" or text[end].isspace()):
+            return True
+        pos = text.find(needle, pos + 1)
+    if "</" not in text[after_idx:]:
+        return False
+    pat = re.compile(r"</\s*" + re.escape(tag_name) + r"(?=[\s>])")
+    return pat.search(text, after_idx) is not None
+
+
+def _is_bare_ts_generic_arrow(text: str, after_gt: int) -> bool:
+    p_open = _skip_ws(text, after_gt)
+    if p_open >= len(text) or text[p_open] != "(":
+        return False
+    p_close = _find_matching_delim(text, p_open, "(", ")")
+    if p_close == -1:
+        return False
+    nxt = _skip_ws(text, p_close + 1)
+    if text[nxt : nxt + 2] == "=>":
+        return True
+    if nxt < len(text) and text[nxt] == ":":
+        after_ret = _skip_ts_return_type(text, nxt + 1, expect_arrow=True)
+        return after_ret is not None and text[after_ret : after_ret + 2] == "=>"
+    return False
+
+
+def _looks_like_jsx_open_tag(text: str, lt_idx: int, prev_tok: str) -> bool:
+    if prev_tok not in JSX_OPEN_PRE_TOKENS:
+        return False
+    n = len(text)
+    if lt_idx + 1 >= n:
+        return False
+    if text[lt_idx + 1] == ">":
+        return True
+    m_tag = JSX_TAG_NAME_RE.match(text, lt_idx + 1)
+    if not m_tag:
+        return False
+    tag_name = m_tag.group(0)
+    pos = m_tag.end()
+    if pos >= n or (not text[pos].isspace() and text[pos] not in (">", "/", "<")):
+        return False
+    ws_after = _skip_ws(text, pos)
+    if text[ws_after : ws_after + 1] == "=" and text[ws_after : ws_after + 2] != "=>":
+        return False
+    if text.startswith("extends", ws_after) and (
+        ws_after + 7 < n and (text[ws_after + 7].isspace() or text[ws_after + 7] in ("<", "{", "(", "["))
+    ):
+        return False
+    gt_idx, is_self_closing, invalid = _scan_jsx_open_head(text, pos)
+    if invalid or gt_idx == -1:
+        return False
+    if is_self_closing:
+        return True
+    if not text[pos:gt_idx].strip() and _is_bare_ts_generic_arrow(text, gt_idx + 1):
+        return False
+    return _has_jsx_closing_tag(text, tag_name, gt_idx + 1)
+
+
+def _step_jsx_children(
+    text: str,
+    idx: int,
+    out: list[str],
+    jsx_stack: list[list[Any]],
+    brace_modes: list[str],
+) -> tuple[int, str]:
+    ch = text[idx]
+    if ch == "{":
+        out.append("{")
+        jsx_stack.append(["jsx_expr"])
+        brace_modes.append("jsx_expr")
+        return idx + 1, "{"
+    if ch == "<" and idx + 1 < len(text):
+        nxt_ch = text[idx + 1]
+        if nxt_ch == "/":
+            out.extend(["<", "/"])
+            jsx_stack.append(["tag_close"])
+            return idx + 2, "</"
+        if nxt_ch == ">" or nxt_ch.isalpha() or nxt_ch in ("_", "$"):
+            out.append("<")
+            jsx_stack.append(["tag_open", 0])
+            return idx + 1, "<"
+    if ch == "\n":
+        out.append("\n")
+        return idx + 1, ""
+    m_txt = JSX_TEXT_RUN_RE.match(text, idx)
+    end = m_txt.end() if m_txt else idx + 1
+    out.append(" " * (end - idx))
+    return end, ""
+
+
+def _step_jsx_tag_head(
+    text: str,
+    idx: int,
+    out: list[str],
+    prev_tok: str,
+    jsx_stack: list[list[Any]],
+    *,
+    brace_modes: list[str],
 ) -> tuple[int, str] | None:
     ch = text[idx]
-    if ch == "`":
-        nxt = _scan_js_template_segment(
-            text, idx, out, is_open=True, tpl_stack=tpl_stack, strings=strings
-        )
-        return nxt, "lit"
-    if not tpl_stack:
+    mode = jsx_stack[-1][0]
+    if mode == "tag_close":
+        if ch == ">":
+            out.append(">")
+            jsx_stack.pop()
+            if jsx_stack and jsx_stack[-1][0] == "children":
+                jsx_stack.pop()
+            return idx + 1, "lit"
         return None
+    if text[idx : idx + 2] == "=>":
+        out.append("=>")
+        return idx + 2, "=>"
     if ch == "{":
-        tpl_stack[-1] += 1
         out.append("{")
+        jsx_stack.append(["jsx_expr"])
+        brace_modes.append("jsx_expr")
         return idx + 1, "{"
-    if ch == "}":
-        if tpl_stack[-1] == 0:
-            tpl_stack.pop()
-            nxt = _scan_js_template_segment(
-                text, idx, out, is_open=False, tpl_stack=tpl_stack, strings=strings
-            )
-            return nxt, "lit"
-        tpl_stack[-1] -= 1
+    if ch == "<":
+        jsx_stack[-1][1] += 1
+        out.append("<")
+        return idx + 1, "<"
+    if ch == "/":
+        out.append("/")
+        return idx + 1, "/"
+    if ch == ">":
+        out.append(">")
+        if jsx_stack[-1][1] > 0:
+            jsx_stack[-1][1] -= 1
+            return idx + 1, ">"
+        if prev_tok == "/":
+            jsx_stack.pop()
+        else:
+            jsx_stack[-1] = ["children"]
+        return idx + 1, "lit"
     return None
 
 
@@ -1354,70 +1588,165 @@ def _step_js_punct_or_num(
     return None
 
 
-def lex_c_family(
+class _JsLexState:
+    def __init__(
+        self,
+        out: list[str],
+        strings: dict[int, str],
+        newlines: list[int],
+        *,
+        is_jsx: bool,
+    ) -> None:
+        self.out = out
+        self.strings = strings
+        self.newlines = newlines
+        self.is_jsx = is_jsx
+        self.brace_modes: list[str] = []
+        self.jsx_stack: list[list[Any]] = []
+        self.ctrl_parens: list[bool] = []
+        self.lex_err: tuple[int, str] | None = None
+
+    def record_err(self, offset: int) -> None:
+        if self.lex_err is None:
+            self.lex_err = (_offset_to_line(self.newlines, offset), "Unbalanced braces or unclosed literal")
+
+    def step_brace_or_template(self, text: str, idx: int) -> tuple[int, str] | None:
+        ch = text[idx]
+        if ch == "`":
+            nxt, ok = _scan_js_template_segment(
+                text, idx, self.out, is_open=True, brace_modes=self.brace_modes, strings=self.strings
+            )
+            if not ok:
+                self.record_err(idx)
+            return nxt, "lit"
+        if ch == "{":
+            self.brace_modes.append("js_brace")
+            self.out.append("{")
+            return idx + 1, "{"
+        if ch == "}":
+            if not self.brace_modes:
+                self.record_err(idx)
+                self.out.append("}")
+                return idx + 1, "}"
+            mode = self.brace_modes.pop()
+            if mode == "tpl_expr":
+                nxt, ok = _scan_js_template_segment(
+                    text, idx, self.out, is_open=False, brace_modes=self.brace_modes, strings=self.strings
+                )
+                if not ok:
+                    self.record_err(idx)
+                return nxt, "lit"
+            if mode == "jsx_expr" and self.jsx_stack and self.jsx_stack[-1][0] == "jsx_expr":
+                self.jsx_stack.pop()
+            self.out.append("}")
+            return idx + 1, "}"
+        return None
+
+    def step_js(self, text: str, idx: int, prev_tok: str) -> tuple[int, str] | None:
+        if self.jsx_stack and self.jsx_stack[-1][0] in ("tag_open", "tag_close"):
+            head_step = _step_jsx_tag_head(
+                text, idx, self.out, prev_tok, self.jsx_stack, brace_modes=self.brace_modes
+            )
+            if head_step is not None:
+                return head_step
+        else:
+            ch = text[idx]
+            if self.is_jsx and ch == "<" and _looks_like_jsx_open_tag(text, idx, prev_tok):
+                self.out.append("<")
+                self.jsx_stack.append(["tag_open", 0])
+                return idx + 1, "<"
+            bt = self.step_brace_or_template(text, idx)
+            if bt is not None:
+                return bt
+            if ch == "/":
+                rx_next = _try_scan_js_regex(text, idx, self.out, prev_tok)
+                if rx_next is not None:
+                    return rx_next, "lit"
+                if text[idx : idx + 2] == "/=":
+                    self.out.append("/=")
+                    return idx + 2, "/="
+        return _step_js_punct_or_num(text, idx, self.out, prev_tok, self.ctrl_parens)
+
+
+def _try_scan_c_comment(
+    text: str,
+    idx: int,
+    out: list[str],
+    newlines: list[int],
+    comments: list[tuple[int, str]],
+    *,
+    allow_nested: bool,
+) -> tuple[int, bool] | None:
+    two = text[idx : idx + 2]
+    if two == "//":
+        line_no = _offset_to_line(newlines, idx)
+        nxt, c_txt = _scan_line_comment(text, idx, out)
+        comments.append((line_no, c_txt))
+        return nxt, True
+    if two == "/*":
+        line_no = _offset_to_line(newlines, idx)
+        nxt, c_txt, closed = _scan_block_comment(text, idx, out, allow_nested=allow_nested)
+        comments.append((line_no, c_txt))
+        return nxt, closed
+    return None
+
+
+def _lex_c_family_full(
     text: str, lang: str, ext: str
-) -> tuple[str, list[tuple[int, str]], dict[int, str]]:
+) -> tuple[str, list[tuple[int, str]], dict[int, str], tuple[int, str] | None]:
     out: list[str] = []
     comments: list[tuple[int, str]] = []
     strings: dict[int, str] = {}
-    tpl_stack: list[int] = []
-    ctrl_parens: list[bool] = []
     newlines = _build_newline_offsets(text)
+    is_js = lang in ("typescript", "javascript")
+    js_state = _JsLexState(out, strings, newlines, is_jsx=(ext in (".tsx", ".jsx")))
     prev_tok = ""
     i = 0
     n = len(text)
-    is_js = lang in ("typescript", "javascript")
 
     while i < n:
+        if is_js and js_state.jsx_stack and js_state.jsx_stack[-1][0] == "children":
+            i, nxt_tok = _step_jsx_children(text, i, out, js_state.jsx_stack, js_state.brace_modes)
+            if nxt_tok:
+                prev_tok = nxt_tok
+            continue
         m_ws = LEX_WS_RUN_RE.match(text, i)
         if m_ws:
             out.append(m_ws.group(0))
             i = m_ws.end()
             continue
-        ch = text[i]
-        two = text[i : i + 2]
-        if two == "//":
-            line_no = _offset_to_line(newlines, i)
-            i, c_txt = _scan_line_comment(text, i, out)
-            comments.append((line_no, c_txt))
-            continue
-        if two == "/*":
-            line_no = _offset_to_line(newlines, i)
-            i, c_txt = _scan_block_comment(text, i, out, allow_nested=(lang == "rust"))
-            comments.append((line_no, c_txt))
+        c_step = _try_scan_c_comment(text, i, out, newlines, comments, allow_nested=(lang == "rust"))
+        if c_step is not None:
+            if not c_step[1]:
+                js_state.record_err(i)
+            i = c_step[0]
             continue
         if lang == "rust":
-            rs_next = _try_scan_rust_special(text, i, out, strings)
-            if rs_next is not None:
-                i, prev_tok = rs_next, "lit"
+            rs_step = _try_scan_rust_special(text, i, out, strings)
+            if rs_step is not None:
+                if not rs_step[1]:
+                    js_state.record_err(i)
+                i, prev_tok = rs_step[0], "lit"
                 continue
-        if ch in ('"', "'") and not _is_jsx_apostrophe(text, i, ext, prev_tok):
+        ch = text[i]
+        if ch in ('"', "'"):
             q_pos = i
-            i, val = _scan_quoted_string(text, i, out, stop_at_newline=is_js)
+            i, val, closed = _scan_quoted_string(text, i, out, stop_at_newline=is_js)
+            if not closed:
+                js_state.record_err(q_pos)
             strings[q_pos] = val
             prev_tok = "lit"
             continue
         if ch == "`" and lang == "go":
             q_pos = i
-            i, val = _scan_go_raw_string(text, i, out)
+            i, val, closed = _scan_go_raw_string(text, i, out)
+            if not closed:
+                js_state.record_err(q_pos)
             strings[q_pos] = val
             prev_tok = "lit"
             continue
         if is_js:
-            tpl_step = _step_js_template_or_brace(text, i, out, tpl_stack, strings)
-            if tpl_step is not None:
-                i, prev_tok = tpl_step
-                continue
-            if ch == "/":
-                rx_next = _try_scan_js_regex(text, i, out, prev_tok)
-                if rx_next is not None:
-                    i, prev_tok = rx_next, "lit"
-                    continue
-                if two == "/=":
-                    out.append("/=")
-                    i, prev_tok = i + 2, "/="
-                    continue
-            js_step = _step_js_punct_or_num(text, i, out, prev_tok, ctrl_parens)
+            js_step = js_state.step_js(text, i, prev_tok)
             if js_step is not None:
                 i, prev_tok = js_step
                 continue
@@ -1426,14 +1755,23 @@ def lex_c_family(
             end = m_id.end() if m_id else i + 1
             ident = text[i:end]
             out.append(ident)
-            prev_tok = ident
+            prev_tok = f".{ident}" if (is_js and prev_tok in (".", "?.")) else ident
             i = end
             continue
         out.append(ch)
         prev_tok = ch
         i += 1
 
-    return "".join(out), comments, strings
+    if "tpl_expr" in js_state.brace_modes:
+        js_state.record_err(max(0, n - 1))
+    return "".join(out), comments, strings, js_state.lex_err
+
+
+def lex_c_family(
+    text: str, lang: str, ext: str
+) -> tuple[str, list[tuple[int, str]], dict[int, str]]:
+    stripped, comments, strings, _ = _lex_c_family_full(text, lang, ext)
+    return stripped, comments, strings
 
 
 # ---------------------------------------------------------------------------
@@ -1844,6 +2182,77 @@ def _find_matching_jsx_end(code: str, start_lt: int) -> int:
     return -1
 
 
+_DELIM_DELTAS = {"(": (1, 0, 0), ")": (-1, 0, 0), "[": (0, 1, 0), "]": (0, -1, 0), "{": (0, 0, 1), "}": (0, 0, -1)}
+
+
+def _is_concise_asi_continue(code: str, nl_idx: int, prev_tok: str) -> bool:
+    if prev_tok in JS_CONTINUATION_PRE_TOKENS:
+        return True
+    nxt = _skip_ws(code, nl_idx + 1)
+    if nxt >= len(code):
+        return False
+    if code[nxt : nxt + 2] in ("?.", "??", "&&", "||", "==", "!=", "<=", ">=", "<<", ">>", "=>"):
+        return True
+    if code[nxt] in (".", "?", ":", "|", "&", "^", "*", "%"):
+        return True
+    if code[nxt] in ("+", "-") and code[nxt : nxt + 2] not in ("++", "--"):
+        return True
+    return code.startswith(("instanceof ", "in ", "as ", "satisfies "), nxt)
+
+
+def _step_concise_expr_token(code: str, idx: int) -> tuple[int, int, str, tuple[int, int, int]]:
+    three = code[idx : idx + 3]
+    if three in ("===", "!==", ">>>", "..."):
+        return idx + 3, idx + 2, three, (0, 0, 0)
+    two = code[idx : idx + 2]
+    if two in JS_TWO_CHAR_TOKENS or two == "/=":
+        return idx + 2, idx + 1, two, (0, 0, 0)
+    ch = code[idx]
+    if ch in _DELIM_DELTAS:
+        return idx + 1, idx, ch, _DELIM_DELTAS[ch]
+    if ch.isalpha() or ch in ("_", "$"):
+        m_id = LEX_IDENT_RUN_RE.match(code, idx)
+        end = m_id.end() if m_id else idx + 1
+        return end, end - 1, code[idx:end], (0, 0, 0)
+    return idx + 1, idx, ch, (0, 0, 0)
+
+
+def _scan_js_concise_expr_end(code: str, expr_start: int) -> int:
+    n = len(code)
+    i = expr_start
+    paren, bracket, brace = 0, 0, 0
+    ternary_q = 0
+    last_non_ws = -1
+    prev_tok = "=>"
+
+    while i < n:
+        ch = code[i]
+        at_top = paren == 0 and bracket == 0 and brace == 0
+        if at_top and ch == "\n":
+            if last_non_ws != -1 and ternary_q == 0 and not _is_concise_asi_continue(code, i, prev_tok):
+                return last_non_ws
+            i += 1
+            continue
+        if ch.isspace():
+            i += 1
+            continue
+        if at_top and ch in (";", ",", ")", "]", "}"):
+            return last_non_ws
+        if at_top and ch == "<" and prev_tok in JSX_OPEN_PRE_TOKENS:
+            jsx_end = _find_matching_jsx_end(code, i)
+            if jsx_end != -1:
+                last_non_ws, prev_tok, i = jsx_end, "lit", jsx_end + 1
+                continue
+        if at_top and ch == "?" and code[i : i + 2] not in ("?.", "??"):
+            ternary_q += 1
+        elif at_top and ch == ":" and ternary_q > 0:
+            ternary_q -= 1
+        nxt_i, last_non_ws, prev_tok, (dp, dbk, dbr) = _step_concise_expr_token(code, i)
+        paren, bracket, brace = paren + dp, bracket + dbk, brace + dbr
+        i = nxt_i
+    return last_non_ws
+
+
 def _scan_js_post_params_to_body(code: str, after_params: int, *, expect_arrow: bool) -> tuple[int, int] | None:
     n = len(code)
     i = _skip_ws(code, after_params)
@@ -1858,12 +2267,13 @@ def _scan_js_post_params_to_body(code: str, after_params: int, *, expect_arrow: 
         if code[i : i + 2] != "=>":
             return None
         i = _skip_ws(code, i + 2)
-        if i < n and code[i] == "(":
-            close_p = _find_matching_delim(code, i, "(", ")")
-            return (i, close_p) if close_p != -1 else None
-        if i < n and code[i] == "<":
-            end_jsx = _find_matching_jsx_end(code, i)
-            return (i, end_jsx) if end_jsx != -1 else None
+        if i >= n:
+            return None
+        if code[i] == "{":
+            close_b = _find_matching_delim(code, i, "{", "}")
+            return (i, close_b) if close_b != -1 else None
+        expr_end = _scan_js_concise_expr_end(code, i)
+        return (i, expr_end) if expr_end >= i else None
     if i < n and code[i] == "{":
         close_b = _find_matching_delim(code, i, "{", "}")
         return (i, close_b) if close_b != -1 else None
@@ -1886,63 +2296,86 @@ def _parse_js_paren_fn(
     return name, hdr_start, body[0], body[1], params
 
 
-def _skip_var_type_to_assign_rhs(code: str, after_name: int) -> int | None:
+def _unwrap_js_hoc_calls(code: str, idx: int) -> int:
     n = len(code)
-    i = _skip_ws(code, after_name)
-    if i < n and code[i] == "!":
-        i = _skip_ws(code, i + 1)
-    if i < n and code[i] == ":":
-        i += 1
-        depths = {"<": 0, "(": 0, "[": 0, "{": 0}
-        closers = {">": "<", ")": "(", "]": "[", "}": "{"}
-        while i < n:
-            if code[i : i + 2] in ("=>", "==", "!=", "<=", ">="):
-                i += 2
-                continue
-            ch = code[i]
-            if ch in depths:
-                depths[ch] += 1
-            elif ch in closers:
-                k = closers[ch]
-                depths[k] = max(0, depths[k] - 1)
-            elif all(v == 0 for v in depths.values()):
-                if ch == "=":
-                    break
-                if ch == ";":
-                    return None
-            i += 1
-
-    if i >= n or code[i] != "=" or code[i : i + 2] in ("=>", "=="):
-        return None
-    i = _skip_ws(code, i + 1)
-    hoc = JS_HOC_WRAPPER_RE.match(code[i:])
-    if hoc:
-        i = _skip_angle_generics(code, i + hoc.end())
-        i = _skip_ws(code, i)
-        if i < n and code[i] == "(":
-            i = _skip_ws(code, i + 1)
+    i = _skip_ws(code, idx)
+    while i < n:
+        hoc = JS_HOC_WRAPPER_RE.match(code, i)
+        if not hoc:
+            break
+        after_gen = _skip_ws(code, _skip_angle_generics(code, hoc.end()))
+        if after_gen >= n or code[after_gen] != "(":
+            break
+        i = _skip_ws(code, after_gen + 1)
     return i
 
 
-def _parse_js_var_assigned_fn(stripped: str, match: Any) -> tuple[str, int, int, int, int] | None:
-    name = match.group(1)
-    rhs = _skip_var_type_to_assign_rhs(stripped, match.end())
-    if rhs is None:
+def _skip_type_annotation_to_eq(code: str, after_colon: int) -> int | None:
+    n = len(code)
+    i = after_colon
+    angle, paren, bracket, brace = 0, 0, 0, 0
+    while i < n:
+        if code[i : i + 2] in ("=>", "==", "!=", "<=", ">="):
+            i += 2
+            continue
+        ch = code[i]
+        if ch == "<":
+            angle += 1
+        elif ch == ">":
+            angle = max(0, angle - 1)
+        elif ch in ("(", "[", "{"):
+            paren += 1 if ch == "(" else 0
+            bracket += 1 if ch == "[" else 0
+            brace += 1 if ch == "{" else 0
+        elif ch in (")", "]", "}"):
+            if (ch == ")" and paren == 0) or (ch == "]" and bracket == 0) or (ch == "}" and brace == 0):
+                return None
+            paren -= 1 if ch == ")" else 0
+            bracket -= 1 if ch == "]" else 0
+            brace -= 1 if ch == "}" else 0
+        elif angle == 0 and paren == 0 and bracket == 0 and brace == 0:
+            if ch == "=":
+                return i
+            if ch == ";":
+                return None
+        i += 1
+    return None
+
+
+def _skip_var_type_to_assign_rhs(code: str, after_name: int) -> int | None:
+    n = len(code)
+    i = _skip_ws(code, after_name)
+    if i < n and code[i] in ("!", "?"):
+        i = _skip_ws(code, i + 1)
+    if i < n and code[i] == ":":
+        eq_idx = _skip_type_annotation_to_eq(code, i + 1)
+        if eq_idx is None:
+            return None
+        i = eq_idx
+    if i >= n or code[i] != "=" or code[i : i + 2] in ("=>", "=="):
         return None
-    cur = rhs
+    return _unwrap_js_hoc_calls(code, i + 1)
+
+
+def _parse_js_rhs_fn_at(
+    stripped: str, name: str, hdr_start: int, rhs_idx: int
+) -> tuple[str, int, int, int, int] | None:
     n = len(stripped)
-    if stripped[cur : cur + 5] == "async" and (cur + 5 == n or stripped[cur + 5].isspace()):
+    cur = _unwrap_js_hoc_calls(stripped, rhs_idx)
+    if stripped[cur : cur + 5] == "async" and (cur + 5 < n and stripped[cur + 5].isspace()):
         cur = _skip_ws(stripped, cur + 5)
-    is_fn_kw = stripped[cur : cur + 8] == "function" and (cur + 8 < n and not stripped[cur + 8].isalnum())
+    is_fn_kw = stripped[cur : cur + 8] == "function" and (
+        cur + 8 < n and not (stripped[cur + 8].isalnum() or stripped[cur + 8] in ("_", "$"))
+    )
     if is_fn_kw:
         cur += 8
         while cur < n and (stripped[cur].isspace() or stripped[cur] == "*"):
             cur += 1
         while cur < n and (stripped[cur].isalnum() or stripped[cur] in ("_", "$")):
             cur += 1
-        return _parse_js_paren_fn(stripped, name, match.start(), cur, expect_arrow=False)
+        return _parse_js_paren_fn(stripped, name, hdr_start, cur, expect_arrow=False)
 
-    parsed = _parse_js_paren_fn(stripped, name, match.start(), cur, expect_arrow=True)
+    parsed = _parse_js_paren_fn(stripped, name, hdr_start, cur, expect_arrow=True)
     if parsed is not None:
         return parsed
     p_idx = _skip_angle_generics(stripped, cur)
@@ -1951,8 +2384,17 @@ def _parse_js_var_assigned_fn(stripped: str, match: Any) -> tuple[str, int, int,
     id_end = p_idx + 1
     while id_end < n and (stripped[id_end].isalnum() or stripped[id_end] in ("_", "$")):
         id_end += 1
+    if stripped[p_idx:id_end] in JS_NON_METHOD_NAMES:
+        return None
     body = _scan_js_post_params_to_body(stripped, id_end, expect_arrow=True)
-    return (name, match.start(), body[0], body[1], 1) if body is not None else None
+    return (name, hdr_start, body[0], body[1], 1) if body is not None else None
+
+
+def _parse_js_var_assigned_fn(stripped: str, match: Any) -> tuple[str, int, int, int, int] | None:
+    rhs = _skip_var_type_to_assign_rhs(stripped, match.end())
+    if rhs is None:
+        return None
+    return _parse_js_rhs_fn_at(stripped, match.group(1), match.start(), rhs)
 
 
 def _find_js_class_body_open(stripped: str, after_class: int) -> int:
@@ -2022,20 +2464,50 @@ def _build_js_brace_containers(stripped: str) -> list[tuple[int, int, int, str]]
     return containers
 
 
-def _enclosing_js_method_scope(
+def _enclosing_js_container_kind(
     pos: int, containers: list[tuple[int, int, int, str]]
-) -> str | None:
+) -> str:
     best_depth = -1
     best_kind = ""
     for open_pos, close_pos, depth, kind in containers:
         if open_pos < pos < close_pos and depth > best_depth:
             best_depth = depth
             best_kind = kind
-    if best_kind.startswith("class:"):
-        return best_kind[6:]
-    if best_kind == "obj":
-        return ""
-    return None
+    return best_kind
+
+
+def _parse_js_method_or_field_fn(
+    stripped: str,
+    match: Any,
+    containers: list[tuple[int, int, int, str]],
+    *,
+    has_classes: bool,
+) -> tuple[str, int, int, int, int] | None:
+    name = match.group(1)
+    after = match.end()
+    if name in JS_NON_METHOD_NAMES or after >= len(stripped):
+        return None
+    nxt_ch = stripped[after]
+    if nxt_ch in ("(", "<"):
+        span = _parse_js_paren_fn(stripped, name, match.start(1), after, expect_arrow=False)
+        if span is None:
+            return None
+        kind = _enclosing_js_container_kind(match.start(1), containers)
+        if not kind or kind == "block":
+            return None
+    elif has_classes and nxt_ch in ("=", ":", "!", "?"):
+        kind = _enclosing_js_container_kind(match.start(1), containers)
+        if not kind.startswith("class:"):
+            return None
+        rhs = _skip_var_type_to_assign_rhs(stripped, after)
+        span = _parse_js_rhs_fn_at(stripped, name, match.start(1), rhs) if rhs is not None else None
+        if span is None:
+            return None
+    else:
+        return None
+    cls_prefix = kind[6:] if kind.startswith("class:") else ""
+    qual_name = f"{cls_prefix}.{name}" if cls_prefix else name
+    return qual_name, span[1], span[2], span[3], span[4]
 
 
 def _collect_js_functions(stripped: str) -> list[tuple[str, int, int, int, int]]:
@@ -2050,20 +2522,18 @@ def _collect_js_functions(stripped: str) -> list[tuple[str, int, int, int, int]]
         if span is not None:
             raw_spans.setdefault(span[2], span)
 
+    for match in JS_EXPORT_DEFAULT_RE.finditer(stripped):
+        span = _parse_js_rhs_fn_at(stripped, "default", match.start(), match.end())
+        if span is not None:
+            raw_spans.setdefault(span[2], span)
+
     containers = _build_js_brace_containers(stripped)
-    if any(c[3] != "block" for c in containers):
+    has_classes = any(c[3].startswith("class:") for c in containers)
+    if has_classes or any(c[3] == "obj" for c in containers):
         for match in JS_METHOD_RE.finditer(stripped):
-            name = match.group(1)
-            if name in JS_NON_METHOD_NAMES:
-                continue
-            span = _parse_js_paren_fn(stripped, name, match.start(1), match.end(), expect_arrow=False)
-            if span is None or span[2] in raw_spans:
-                continue
-            cls_prefix = _enclosing_js_method_scope(match.start(1), containers)
-            if cls_prefix is None:
-                continue
-            qual_name = f"{cls_prefix}.{name}" if cls_prefix else name
-            raw_spans[span[2]] = (qual_name, span[1], span[2], span[3], span[4])
+            span = _parse_js_method_or_field_fn(stripped, match, containers, has_classes=has_classes)
+            if span is not None and span[2] not in raw_spans:
+                raw_spans[span[2]] = span
 
     return sorted(raw_spans.values(), key=lambda item: item[1])
 
@@ -2263,9 +2733,66 @@ def _is_js_asi_statement_end(tokens: list[str], nl_idx: int) -> bool:
     return nxt not in (".", "?.", "&&", "||", "??", "?", ":", "else")
 
 
+def _tag_member_body_tokens(raw_tokens: list[str]) -> list[str]:
+    tagged: list[str] = []
+    prev_non_nl = ""
+    for tok in raw_tokens:
+        if tok == "\n":
+            tagged.append(tok)
+            continue
+        if prev_non_nl in (".", "?.") and (tok[0].isalpha() or tok[0] in ("_", "$")):
+            tagged.append(f".{tok}")
+        else:
+            tagged.append(tok)
+        prev_non_nl = tagged[-1]
+    return tagged
+
+
+def _find_matching_token_brace(tokens: list[str], open_idx: int) -> int:
+    depth = 0
+    for idx in range(open_idx, len(tokens)):
+        if tokens[idx] == "{":
+            depth += 1
+        elif tokens[idx] == "}":
+            depth -= 1
+            if depth == 0:
+                return idx
+    return -1
+
+
+def _has_ctrl_body_after_semi(tokens: list[str], after_semi: int) -> bool:
+    grp = 0
+    for k in range(after_semi, len(tokens)):
+        tok = tokens[k]
+        if tok in ("(", "["):
+            grp += 1
+        elif tok in (")", "]"):
+            grp = max(0, grp - 1)
+        elif grp == 0:
+            if tok in ("\n", "}", "if", "for", "while", "switch", "match", "return"):
+                return False
+            if tok == "{":
+                return True
+    return False
+
+
+def _is_ctrl_header_brace(tokens: list[str], open_idx: int) -> bool:
+    close_idx = _find_matching_token_brace(tokens, open_idx)
+    if close_idx == -1 or close_idx + 1 >= len(tokens):
+        return False
+    nxt = tokens[close_idx + 1]
+    if nxt in ("{", ".", "==", "!=", "&&", "||", "["):
+        return True
+    if nxt == ";":
+        return _has_ctrl_body_after_semi(tokens, close_idx + 2)
+    return False
+
+
 class _BraceDepthTracker:
-    def __init__(self, *, is_js: bool) -> None:
-        self.is_js = is_js
+    def __init__(self, *, lang: str) -> None:
+        self.is_js = lang in ("typescript", "javascript")
+        base_kws = {"if", "for", "while", "switch", "try", "catch", "finally"}
+        self.ctrl_kws = base_kws | ({"match"} if lang == "rust" else set())
         self.cur_depth = 0
         self.inline_depth = 0
         self.saw_inline_tok = False
@@ -2274,6 +2801,11 @@ class _BraceDepthTracker:
         self.brace_stack: list[int] = []
         self.pending_ctrl = False
         self.ctrl_paren = 0
+        self.ctrl_bracket = 0
+        self.hdr_brace_depth = 0
+
+    def _at_ctrl_top(self) -> bool:
+        return self.ctrl_paren == 0 and self.ctrl_bracket == 0 and self.hdr_brace_depth == 0
 
     def on_newline(self, tokens: list[str], idx: int) -> None:
         if not self.is_js or self.inline_depth == 0 or self.pending_ctrl:
@@ -2282,16 +2814,36 @@ class _BraceDepthTracker:
             self.inline_depth = 0
             self.saw_inline_tok = False
 
-    def _on_ctrl_close_paren(self, tokens: list[str], idx: int) -> None:
-        self.ctrl_paren -= 1
-        if self.ctrl_paren == 0 and self.is_js and _next_non_nl_token(tokens, idx) != "{":
-            self.inline_depth += 1
-            self.saw_inline_tok = False
-            self.max_depth = max(self.max_depth, self.cur_depth + self.inline_depth)
-            self.pending_ctrl = False
+    def _on_open_group(self, tok: str) -> None:
+        if self.pending_ctrl and tok == "(":
+            self.ctrl_paren += 1
+            return
+        if self.pending_ctrl and not self.is_js and tok == "[":
+            self.ctrl_bracket += 1
+        self.expr_group += 1
+        if self.inline_depth > 0:
+            self.saw_inline_tok = True
 
-    def _on_open_brace(self) -> None:
-        delta = (1 + self.inline_depth) if (self.pending_ctrl and self.ctrl_paren == 0) else 0
+    def _on_close_group(self, tokens: list[str], idx: int, tok: str) -> None:
+        if self.pending_ctrl and tok == ")" and self.ctrl_paren > 0:
+            self.ctrl_paren -= 1
+            if self.ctrl_paren == 0 and self.is_js and _next_non_nl_token(tokens, idx) != "{":
+                self.inline_depth += 1
+                self.saw_inline_tok = False
+                self.max_depth = max(self.max_depth, self.cur_depth + self.inline_depth)
+                self.pending_ctrl = False
+            return
+        if self.pending_ctrl and not self.is_js and tok == "]" and self.ctrl_bracket > 0:
+            self.ctrl_bracket -= 1
+        self.expr_group = max(0, self.expr_group - 1)
+
+    def _on_open_brace(self, tokens: list[str], idx: int) -> None:
+        if self.pending_ctrl and not self.is_js and self.ctrl_paren == 0 and self.ctrl_bracket == 0:
+            if self.hdr_brace_depth > 0 or _is_ctrl_header_brace(tokens, idx):
+                self.hdr_brace_depth += 1
+                self.brace_stack.append(0)
+                return
+        delta = (1 + self.inline_depth) if (self.pending_ctrl and self._at_ctrl_top()) else 0
         if delta:
             self.inline_depth = 0
             self.saw_inline_tok = False
@@ -2301,26 +2853,22 @@ class _BraceDepthTracker:
         self.brace_stack.append(delta)
 
     def step(self, tokens: list[str], idx: int, tok: str) -> None:
-        if tok in ("if", "for", "while", "switch", "try", "match", "catch", "finally"):
-            self.pending_ctrl, self.ctrl_paren = True, 0
-        elif tok == "else":
+        if tok in self.ctrl_kws and self._at_ctrl_top():
+            self.pending_ctrl, self.ctrl_paren, self.ctrl_bracket = True, 0, 0
+        elif tok == "else" and self._at_ctrl_top():
             if _next_non_nl_token(tokens, idx) != "if":
-                self.pending_ctrl, self.ctrl_paren = True, 0
-        elif self.pending_ctrl and tok == "(":
-            self.ctrl_paren += 1
-        elif self.pending_ctrl and tok == ")" and self.ctrl_paren > 0:
-            self._on_ctrl_close_paren(tokens, idx)
+                self.pending_ctrl, self.ctrl_paren, self.ctrl_bracket = True, 0, 0
         elif tok == "{":
-            self._on_open_brace()
+            self._on_open_brace(tokens, idx)
         elif tok == "}":
+            if self.hdr_brace_depth > 0:
+                self.hdr_brace_depth -= 1
             delta = self.brace_stack.pop() if self.brace_stack else 0
             self.cur_depth = max(0, self.cur_depth - delta)
         elif tok in ("(", "["):
-            self.expr_group += 1
-            if self.inline_depth > 0:
-                self.saw_inline_tok = True
+            self._on_open_group(tok)
         elif tok in (")", "]"):
-            self.expr_group = max(0, self.expr_group - 1)
+            self._on_close_group(tokens, idx, tok)
         elif tok == ";" and self.ctrl_paren == 0 and self.is_js:
             self.inline_depth, self.saw_inline_tok, self.pending_ctrl = 0, False, False
         elif self.inline_depth > 0 and not self.pending_ctrl:
@@ -2328,10 +2876,10 @@ class _BraceDepthTracker:
 
 
 def _measure_brace_body(body_src: str, lang: str) -> tuple[int, int]:
-    tokens = BODY_TOKEN_RE.findall(body_src)
+    tokens = _tag_member_body_tokens(BODY_TOKEN_RE.findall(body_src))
     is_js = lang in ("typescript", "javascript")
     branches = 0
-    tracker = _BraceDepthTracker(is_js=is_js)
+    tracker = _BraceDepthTracker(lang=lang)
     for idx, tok in enumerate(tokens):
         if tok == "\n":
             tracker.on_newline(tokens, idx)
@@ -2356,11 +2904,13 @@ def _build_polyglot_functions(
     for idx, (name, hdr_start, b_open, b_close, params) in enumerate(spans):
         start_line = _offset_to_line(newlines, hdr_start)
         end_line = _offset_to_line(newlines, b_close)
-        body_chars = list(stripped[b_open + 1 : b_close])
-        base = b_open + 1
+        is_brace = b_open < len(stripped) and stripped[b_open] == "{"
+        inner_start = b_open + 1 if is_brace else b_open
+        inner_end = b_close if is_brace else b_close + 1
+        body_chars = list(stripped[inner_start:inner_end])
         for jdx, (_, sub_hdr, _, sub_close, _) in enumerate(spans):
-            if jdx != idx and b_open < sub_hdr and sub_close <= b_close:
-                _mask_span_preserve_newlines(body_chars, sub_hdr - base, sub_close + 1 - base)
+            if jdx != idx and inner_start <= sub_hdr and sub_close <= b_close:
+                _mask_span_preserve_newlines(body_chars, sub_hdr - inner_start, sub_close + 1 - inner_start)
         depth, branches = _measure_brace_body("".join(body_chars), lang)
         is_comp = ext in (".tsx", ".jsx") and "." not in name and bool(name) and "A" <= name[0] <= "Z"
         metrics.append(FuncMetric(name, start_line, end_line - start_line + 1, params, depth, branches, is_comp))
@@ -2372,12 +2922,14 @@ def _find_rust_annotated_item_end(stripped: str, start: int) -> int:
     i = start
     while i < n:
         i = _skip_ws(stripped, i)
-        if stripped[i : i + 2] == "#[":
-            end_attr = _find_matching_delim(stripped, i + 1, "[", "]")
-            if end_attr == -1:
-                return n
-            i = end_attr + 1
-            continue
+        if i < n and stripped[i] == "#":
+            after_hash = _skip_ws(stripped, i + 1)
+            if after_hash < n and stripped[after_hash] == "[":
+                end_attr = _find_matching_delim(stripped, after_hash, "[", "]")
+                if end_attr == -1:
+                    return n
+                i = end_attr + 1
+                continue
         break
 
     paren = 0
@@ -2421,6 +2973,20 @@ def _mask_rust_cfg_test_items(stripped: str) -> str:
     return "".join(chars)
 
 
+def _check_stripped_brace_balance(stripped: str, newlines: list[int]) -> tuple[int, str] | None:
+    open_offsets: list[int] = []
+    for idx, ch in enumerate(stripped):
+        if ch == "{":
+            open_offsets.append(idx)
+        elif ch == "}":
+            if not open_offsets:
+                return (_offset_to_line(newlines, idx), "Unbalanced braces or unclosed literal")
+            open_offsets.pop()
+    if open_offsets:
+        return (_offset_to_line(newlines, open_offsets[-1]), "Unbalanced braces or unclosed literal")
+    return None
+
+
 def _analyze_polyglot_file(
     rel_path: str,
     lang: str,
@@ -2431,13 +2997,15 @@ def _analyze_polyglot_file(
     ts_aliases: list[tuple[str, list[str]]] | None = None,
 ) -> FileAnalysis:
     text = text.lstrip("\ufeff")
-    stripped, comments, strings = lex_c_family(text, lang, ext)
+    stripped, comments, strings, lex_err = _lex_c_family_full(text, lang, ext)
     newlines = _build_newline_offsets(text)
     line_count = len(text.splitlines())
+    syntax_error = lex_err or _check_stripped_brace_balance(stripped, newlines)
 
     suppression_lines: list[int] = []
     for c_line, c_txt in comments:
-        for m in COMMENT_SUPPRESS_RE.finditer(c_txt):
+        rx = BLOCK_COMMENT_SUPPRESS_RE if c_txt.startswith("/*") else COMMENT_SUPPRESS_RE
+        for m in rx.finditer(c_txt):
             suppression_lines.append(c_line + c_txt[: m.start()].count("\n"))
     if lang == "rust":
         for m in RUST_ALLOW_RE.finditer(stripped):
@@ -2478,6 +3046,7 @@ def _analyze_polyglot_file(
         rust_unwrap_lines,
         imports,
         functions,
+        syntax_error,
     )
 
 
@@ -2495,23 +3064,56 @@ def _read_go_module_name(repo_root: Path) -> str:
     return ""
 
 
-def _parse_jsonc_dict(raw_text: str) -> dict[str, Any] | None:
-    stripped, _, strings = lex_c_family(raw_text, "javascript", ".js")
-    rebuilt: list[str] = []
-    i = 0
-    n = len(stripped)
+def _skip_jsonc_ws_and_comments(text: str, idx: int) -> int:
+    n = len(text)
+    i = idx
     while i < n:
-        if i in strings and stripped[i] == '"':
-            close_q = stripped.find('"', i + 1)
-            if close_q != -1:
-                rebuilt.append(json.dumps(strings[i]))
-                i = close_q + 1
+        if text[i].isspace():
+            i += 1
+        elif text[i : i + 2] == "//":
+            nl = text.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+        elif text[i : i + 2] == "/*":
+            end = text.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+        else:
+            break
+    return i
+
+
+def _parse_jsonc_dict(raw_text: str) -> dict[str, Any] | None:
+    text = raw_text.lstrip("\ufeff")
+    chunks: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == '"':
+            start = i
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            chunks.append(text[start:i])
+            continue
+        nxt = _skip_jsonc_ws_and_comments(text, i)
+        if nxt > i:
+            chunks.append(" ")
+            i = nxt
+            continue
+        if text[i] == ",":
+            after_comma = _skip_jsonc_ws_and_comments(text, i + 1)
+            if after_comma < n and text[after_comma] in ("}", "]"):
+                i = after_comma
                 continue
-        rebuilt.append(stripped[i])
+        chunks.append(text[i])
         i += 1
-    no_trailing_commas = re.sub(r",\s*([}\]])", r"\1", "".join(rebuilt))
     try:
-        data = json.loads(no_trailing_commas)
+        data = json.loads("".join(chunks))
     except ValueError:
         return None
     return data if isinstance(data, dict) else None
@@ -2555,6 +3157,7 @@ def analyze_source_files(repo_root: Path, rel_files: list[str]) -> list[FileAnal
     resolved_root = repo_root.resolve()
     go_module = _read_go_module_name(resolved_root)
     ts_aliases = _read_tsconfig_aliases(resolved_root)
+    has_src_dir = (resolved_root / "src").is_dir()
     analyses: list[FileAnalysis] = []
     for rel in rel_files:
         ext = posixpath.splitext(rel)[1].lower()
@@ -2570,7 +3173,7 @@ def analyze_source_files(repo_root: Path, rel_files: list[str]) -> list[FileAnal
             continue
         text = raw_bytes.decode("utf-8-sig", errors="ignore")
         if lang == "python":
-            analyses.append(_analyze_python_file(rel, text))
+            analyses.append(_analyze_python_file(rel, text, has_src_dir=has_src_dir))
         else:
             analyses.append(
                 _analyze_polyglot_file(rel, lang, ext, text, go_module=go_module, ts_aliases=ts_aliases)
@@ -3069,7 +3672,7 @@ def inspect_repository(
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     resolved_root = repo_root.resolve()
-    cfg_path = config_path if config_path is not None else (resolved_root / "code-health.json")
+    cfg_path = _resolve_config_path(resolved_root, config_path)
     inferred_cfg, _ = infer_repository_config(resolved_root)
     if config is not None:
         config_present = True
@@ -3138,7 +3741,7 @@ def init_config(
     force: bool = False,
 ) -> dict[str, Any]:
     resolved_root = repo_root.resolve()
-    cfg_path = config_path if config_path is not None else (resolved_root / "code-health.json")
+    cfg_path = _resolve_config_path(resolved_root, config_path)
     _assert_contained_in_repo(cfg_path, resolved_root)
     if cfg_path.exists() and not force:
         raise FileExistsError(f"Config already exists at {cfg_path} (pass --force to overwrite).")
@@ -3165,7 +3768,7 @@ def verify_repository(
 ) -> dict[str, Any]:
     resolved_root = repo_root.resolve()
     explicit_cfg = config_path is not None
-    cfg_path = config_path if config_path is not None else (resolved_root / "code-health.json")
+    cfg_path = _resolve_config_path(resolved_root, config_path)
 
     raw_cfg: dict[str, Any] | None = None
     if config is not None:

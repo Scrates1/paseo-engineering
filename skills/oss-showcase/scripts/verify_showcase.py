@@ -23,12 +23,19 @@ SUPPORTED_MERMAID_TYPES = (
     "xychart-beta",
 )
 
-FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+FENCE_OPEN_RE = re.compile(r"^[ \t]{0,6}(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?(`{3,}|~{3,})(.*)$")
 MD_TITLE_SUFFIX_RE = re.compile(r"""^(\S+)\s+(?:"[^"]*"|'[^']*')$""")
 HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
-HTML_ATTR_PATH_RE = re.compile(r"""\b(?:src|poster)\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE)
-HTML_HREF_RE = re.compile(r"""<(?:a|link)\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE)
+HTML_OPEN_TAG_RE = re.compile(
+    r"""<([A-Za-z][A-Za-z0-9:-]*)((?:(?:\s+|(?<=["']))[A-Za-z_:@][A-Za-z0-9_.:@-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|(?:(?!/>)[^<>"'\s])+))?)*)\s*/?>"""
+)
+HTML_TAG_ATTR_TOKEN_RE = re.compile(
+    r"""\s*([A-Za-z_:@][A-Za-z0-9_.:@-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|((?:(?!/>)[^<>"'\s])+)))?"""
+)
+HTML_ATTR_PATH_RE = re.compile(r"""^\s*(?:src|poster)\s*=\s*(?:"([^"]*)"|'([^']*)')\s*$""", re.IGNORECASE)
+HTML_HREF_RE = re.compile(r"""^\s*href\s*=\s*(?:"([^"]*)"|'([^']*)')\s*$""", re.IGNORECASE)
 DATA_I18N_RE = re.compile(r"""\bdata-i18n\s*=\s*(?:"([A-Za-z0-9_.-]+)"|'([A-Za-z0-9_.-]+)')""")
+MERMAID_BLOCK_DIRECTIVE_RE = re.compile(r"%%\{[\s\S]*?\}%%")
 SCRIPT_BLOCK_RE = re.compile(r"<script\b[^>]*>([\s\S]*?)</script>", re.IGNORECASE)
 STYLE_BLOCK_RE = re.compile(r"<style\b[^>]*>([\s\S]*?)</style>", re.IGNORECASE)
 PLACEHOLDER_RE = re.compile(r"(?:\bTODO\s*:|\bFIXME\s*:|Lorem ipsum)", re.IGNORECASE)
@@ -125,34 +132,56 @@ def _is_valid_repo_target(repo_root: Path, base_dir: Path, clean_target: str) ->
     return resolved.exists()
 
 
+def _strip_blockquote_markers(line: str, max_depth: int | None = None) -> tuple[str, int]:
+    depth = 0
+    cur = line
+    while max_depth is None or depth < max_depth:
+        m_bq = re.match(r"^[ \t]{0,3}>[ \t]?", cur)
+        if not m_bq:
+            break
+        depth += 1
+        cur = cur[m_bq.end() :]
+    return cur, depth
+
+
 def _parse_markdown_fences(md_text: str) -> tuple[str, list[tuple[str, str]]]:
     """Scan CommonMark line-anchored fenced code blocks; returns (prose_without_fences, [(info, content)])."""
     prose_lines: list[str] = []
     fenced_blocks: list[tuple[str, str]] = []
-    open_fence: tuple[str, int, str] | None = None
+    open_fence: tuple[str, int, str, int] | None = None
     block_lines: list[str] = []
 
-    for line in md_text.splitlines():
+    lines = md_text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
         if open_fence is None:
-            m_open = FENCE_OPEN_RE.match(line)
+            unquoted, bq_depth = _strip_blockquote_markers(line)
+            m_open = FENCE_OPEN_RE.match(unquoted)
             if m_open:
                 seq, rest = m_open.group(1), m_open.group(2)
-                f_char = seq[0]
-                if f_char == "`" and "`" in rest:
-                    prose_lines.append(line)
-                else:
-                    open_fence = (f_char, len(seq), rest.strip())
+                if not (seq[0] == "`" and "`" in rest):
+                    open_fence = (seq[0], len(seq), rest.strip(), bq_depth)
                     block_lines = []
-                continue
+                    idx += 1
+                    continue
             prose_lines.append(line)
+            idx += 1
         else:
-            f_char, f_len, info = open_fence
-            if re.match(rf"^[ \t]{{0,3}}{re.escape(f_char)}{{{f_len},}}[ \t]*$", line):
+            f_char, f_len, info, open_bq = open_fence
+            inner, line_bq = _strip_blockquote_markers(line, max_depth=open_bq)
+            if line_bq < open_bq:
+                fenced_blocks.append((info, "\n".join(block_lines)))
+                open_fence = None
+                block_lines = []
+                continue
+            if re.match(rf"^[ \t]{{0,6}}{re.escape(f_char)}{{{f_len},}}[ \t]*$", inner):
                 fenced_blocks.append((info, "\n".join(block_lines)))
                 open_fence = None
                 block_lines = []
             else:
-                block_lines.append(line)
+                block_lines.append(inner)
+            idx += 1
 
     if open_fence is not None:
         fenced_blocks.append((open_fence[2], "\n".join(block_lines)))
@@ -160,8 +189,8 @@ def _parse_markdown_fences(md_text: str) -> tuple[str, list[tuple[str, str]]]:
     return "\n".join(prose_lines), fenced_blocks
 
 
-def _strip_inline_code_and_html_comments(text: str) -> str:
-    """Remove inline backtick code spans and HTML comments from non-fenced Markdown prose."""
+def _strip_inline_code_and_html_comments(text: str, *, strip_comments: bool = True) -> str:
+    """Remove inline backtick code spans (and optionally HTML comments) from non-fenced Markdown prose."""
     out: list[str] = []
     i = 0
     n = len(text)
@@ -200,10 +229,9 @@ def _strip_inline_code_and_html_comments(text: str) -> str:
             continue
         if text.startswith("<!--", i):
             end_c = text.find("-->", i + 4)
-            if end_c == -1:
-                break
-            out.append(" ")
-            i = end_c + 3
+            next_i = n if end_c == -1 else end_c + 3
+            out.append(" " if strip_comments else text[i:next_i])
+            i = next_i
             continue
         out.append(text[i])
         i += 1
@@ -305,88 +333,213 @@ def _extract_markdown_link_targets(text: str) -> list[str]:
     return targets
 
 
+_JS_REGEX_KEYWORDS = frozenset({
+    "await", "case", "delete", "do", "else", "in", "instanceof",
+    "new", "of", "return", "throw", "typeof", "void", "yield",
+})
+_JS_CTRL_PAREN_KEYWORDS = frozenset({"if", "while", "for", "with"})
+
+
+def _js_prev_allows_regex(prev_tok: str) -> bool:
+    return prev_tok in ("", "REGEX_OK", ")_ctrl") or prev_tok in _JS_REGEX_KEYWORDS
+
+
+def _try_scan_showcase_js_regex(text: str, start: int, *, mask_strings: bool) -> tuple[int, str]:
+    """Scan a JS /body/flags regex literal at start; returns (end_idx, emitted_text) or (-1, '')."""
+    n = len(text)
+    if start + 1 >= n or text[start + 1] in ("/", "*", "\n", "\r"):
+        return -1, ""
+    j = start + 1
+    in_class = False
+    while j < n:
+        c = text[j]
+        if c in ("\n", "\r"):
+            return -1, ""
+        if c == "\\":
+            if j + 1 >= n or text[j + 1] in ("\n", "\r"):
+                return -1, ""
+            j += 2
+            continue
+        if c == "[":
+            in_class = True
+        elif c == "]" and in_class:
+            in_class = False
+        elif c == "/" and not in_class:
+            end = j + 1
+            while end < n and (text[end].isalnum() or text[end] in ("_", "$")):
+                end += 1
+            if not mask_strings:
+                return end, text[start:end]
+            masked_lit = "/" + (" " * (j - start - 1)) + "/" + (" " * (end - j - 1))
+            return end, masked_lit
+        j += 1
+    return -1, ""
+
+
+def _scan_js_string_or_comment(text: str, start: int, *, mask_strings: bool) -> tuple[int, str, bool]:
+    """Scan //, /* */, or quoted string at start; returns (end_idx, emitted, is_value_token)."""
+    n = len(text)
+    ch = text[start]
+    nxt = text[start + 1] if start + 1 < n else ""
+    if ch == "/" and nxt == "/":
+        nl = text.find("\n", start + 2)
+        end = n if nl == -1 else nl
+        return end, " " * (end - start), False
+    if ch == "/" and nxt == "*":
+        end_c = text.find("*/", start + 2)
+        end = n if end_c == -1 else end_c + 2
+        return end, "".join("\n" if c == "\n" else " " for c in text[start:end]), False
+    quote = ch
+    buf = [quote]
+    i = start + 1
+    while i < n:
+        c = text[i]
+        if c == "\\" and i + 1 < n:
+            if mask_strings:
+                buf.append(" ")
+                buf.append("\n" if text[i + 1] == "\n" else " ")
+            else:
+                buf.append(text[i : i + 2])
+            i += 2
+            continue
+        if c == quote or c == "\n":
+            buf.append(c)
+            i += 1
+            break
+        buf.append(" " if mask_strings else c)
+        i += 1
+    return i, "".join(buf), True
+
+
+def _step_js_template_literal(
+    text: str,
+    i: int,
+    tpl_brace_stack: list[int],
+    *,
+    mask_strings: bool,
+) -> tuple[int, str, bool]:
+    """Advance inside a JS template string; returns (next_i, emitted, still_in_template)."""
+    n = len(text)
+    ch = text[i]
+    if ch == "\\" and i + 1 < n:
+        emitted = (" \n" if text[i + 1] == "\n" else "  ") if mask_strings else text[i : i + 2]
+        return i + 2, emitted, True
+    if ch == "`":
+        return i + 1, "`", False
+    if ch == "$" and i + 1 < n and text[i + 1] == "{":
+        tpl_brace_stack.append(0)
+        return i + 2, (" (" if mask_strings else "${"), False
+    emitted = ("\n" if ch == "\n" else " ") if mask_strings else ch
+    return i + 1, emitted, True
+
+
+def _advance_js_punct_token(
+    text: str,
+    i: int,
+    prev_tok: str,
+    prev_prev_tok: str,
+    paren_ctrl_stack: list[bool],
+) -> tuple[int, str]:
+    n = len(text)
+    ch = text[i]
+    nxt = text[i + 1] if i + 1 < n else ""
+    if ch == "(":
+        is_ctrl = prev_tok in _JS_CTRL_PAREN_KEYWORDS or (prev_tok == "await" and prev_prev_tok == "for")
+        paren_ctrl_stack.append(is_ctrl)
+        return i + 1, "REGEX_OK"
+    if ch == ")":
+        is_ctrl = paren_ctrl_stack.pop() if paren_ctrl_stack else False
+        return i + 1, (")_ctrl" if is_ctrl else ")")
+    if ch == "]":
+        return i + 1, "]"
+    if (ch == "+" and nxt == "+") or (ch == "-" and nxt == "-"):
+        return i + 2, "POSTFIX"
+    if ch == "?" and nxt == "." and not (i + 2 < n and text[i + 2].isdigit()):
+        return i + 2, "."
+    if ch == ".":
+        if text[i : i + 3] == "...":
+            return i + 3, "REGEX_OK"
+        if nxt.isdigit():
+            k = i + 2
+            while k < n and (text[k].isalnum() or text[k] in ("_", ".")):
+                k += 1
+            return k, "VALUE"
+        return i + 1, "."
+    if ch == "!" and nxt != "=":
+        is_postfix = not _js_prev_allows_regex(prev_tok) and prev_tok != "."
+        return i + 1, ("POSTFIX" if is_postfix else "REGEX_OK")
+    return i + 1, "REGEX_OK"
+
+
 def _transform_js_lexemes(text: str, *, mask_strings: bool) -> str:
     """Strip JS // and /* */ comments while preserving exact 1-to-1 character offsets (optionally masking strings)."""
     out: list[str] = []
     i = 0
     n = len(text)
     tpl_brace_stack: list[int] = []
+    paren_ctrl_stack: list[bool] = []
     in_template_str = False
+    prev_tok = ""
+    prev_prev_tok = ""
 
     while i < n:
         if in_template_str:
-            ch = text[i]
-            if ch == "\\" and i + 1 < n:
-                if mask_strings:
-                    out.append(" ")
-                    out.append("\n" if text[i + 1] == "\n" else " ")
-                else:
-                    out.append(text[i : i + 2])
-                i += 2
-                continue
-            if ch == "`":
-                out.append("`")
-                i += 1
+            next_i, piece, still_tpl = _step_js_template_literal(
+                text, i, tpl_brace_stack, mask_strings=mask_strings
+            )
+            out.append(piece)
+            if not still_tpl:
                 in_template_str = False
-                continue
-            if ch == "$" and i + 1 < n and text[i + 1] == "{":
-                out.append(" (" if mask_strings else "${")
-                i += 2
-                tpl_brace_stack.append(0)
-                in_template_str = False
-                continue
-            out.append(("\n" if ch == "\n" else " ") if mask_strings else ch)
-            i += 1
+                prev_prev_tok, prev_tok = prev_tok, ("REGEX_OK" if text[i] == "$" else "VALUE")
+            i = next_i
             continue
 
         ch = text[i]
         nxt = text[i + 1] if i + 1 < n else ""
-        if ch == "/" and nxt == "/":
-            nl = text.find("\n", i + 2)
-            end = n if nl == -1 else nl
-            out.append(" " * (end - i))
-            i = end
-            continue
-        if ch == "/" and nxt == "*":
-            end_c = text.find("*/", i + 2)
-            end = n if end_c == -1 else end_c + 2
-            out.append("".join("\n" if c == "\n" else " " for c in text[i:end]))
-            i = end
-            continue
-        if ch in ('"', "'"):
-            quote = ch
-            out.append(quote)
+        if ch in " \t\r\n":
+            out.append(ch)
             i += 1
-            while i < n:
-                c = text[i]
-                if c == "\\" and i + 1 < n:
-                    if mask_strings:
-                        out.append(" ")
-                        out.append("\n" if text[i + 1] == "\n" else " ")
-                    else:
-                        out.append(text[i : i + 2])
-                    i += 2
+            continue
+        if (ch == "/" and nxt in ("/", "*")) or ch in ('"', "'"):
+            end_i, piece, is_val = _scan_js_string_or_comment(text, i, mask_strings=mask_strings)
+            out.append(piece)
+            if is_val:
+                prev_prev_tok, prev_tok = prev_tok, "VALUE"
+            i = end_i
+            continue
+        if ch == "/":
+            if _js_prev_allows_regex(prev_tok):
+                end_re, piece_re = _try_scan_showcase_js_regex(text, i, mask_strings=mask_strings)
+                if end_re != -1:
+                    out.append(piece_re)
+                    prev_prev_tok, prev_tok = prev_tok, "VALUE"
+                    i = end_re
                     continue
-                if c == quote:
-                    out.append(quote)
-                    i += 1
-                    break
-                if c == "\n":
-                    out.append("\n")
-                    i += 1
-                    break
-                out.append(" " if mask_strings else c)
-                i += 1
+            step = 2 if nxt == "=" else 1
+            out.append(text[i : i + step])
+            prev_prev_tok, prev_tok = prev_tok, "REGEX_OK"
+            i += step
             continue
         if ch == "`":
             out.append("`")
             i += 1
             in_template_str = True
             continue
+        if ch.isalnum() or ch in ("_", "$"):
+            k = i + 1
+            while k < n and (text[k].isalnum() or text[k] in ("_", "$")):
+                k += 1
+            word = text[i:k]
+            out.append(word)
+            tok = "IDENT" if prev_tok == "." else ("VALUE" if word[0].isdigit() else word)
+            prev_prev_tok, prev_tok = prev_tok, tok
+            i = k
+            continue
         if ch == "{":
             if tpl_brace_stack:
                 tpl_brace_stack[-1] += 1
             out.append("{")
+            prev_prev_tok, prev_tok = prev_tok, "REGEX_OK"
             i += 1
             continue
         if ch == "}":
@@ -399,10 +552,13 @@ def _transform_js_lexemes(text: str, *, mask_strings: bool) -> str:
                     continue
                 tpl_brace_stack[-1] -= 1
             out.append("}")
+            prev_prev_tok, prev_tok = prev_tok, "REGEX_OK"
             i += 1
             continue
-        out.append(ch)
-        i += 1
+        next_i, new_tok = _advance_js_punct_token(text, i, prev_tok, prev_prev_tok, paren_ctrl_stack)
+        out.append(text[i:next_i])
+        prev_prev_tok, prev_tok = prev_tok, new_tok
+        i = next_i
     return "".join(out)
 
 
@@ -469,10 +625,10 @@ def _extract_top_level_object_keys(obj_body: str) -> list[str]:
 def extract_i18n_locale_keys(script_text: str) -> dict[str, set[str]] | None:
     clean_js = _transform_js_lexemes(script_text, mask_strings=False)
     masked_js = _transform_js_lexemes(script_text, mask_strings=True)
-    match = re.search(r"\bI18N\s*=\s*\{", masked_js)
+    match = re.search(r"\bI18N\s*=\s*(?:Object\.freeze\s*\(\s*)?\{", masked_js)
     if not match:
         return None
-    open_brace = masked_js.find("{", match.start())
+    open_brace = match.end() - 1
     close_brace = _find_matching_brace(masked_js, open_brace)
     if close_brace == -1:
         return None
@@ -587,6 +743,7 @@ def _has_unquoted_mermaid_parens(block: str) -> bool:
         ("([", "])"),
         ("(((", ")))"),
         ("((", "))"),
+        ("(", ")"),
         ("{{", "}}"),
         ("[", "]"),
         ("{", "}"),
@@ -635,8 +792,9 @@ def _verify_mermaid_blocks(
         tokens = info.split()
         if not tokens or tokens[0] != "mermaid":
             continue
+        clean_block = MERMAID_BLOCK_DIRECTIVE_RE.sub("", block)
         first_line = ""
-        for line in block.splitlines():
+        for line in clean_block.splitlines():
             stripped = line.strip()
             if not stripped or stripped.startswith("%%"):
                 continue
@@ -648,12 +806,24 @@ def _verify_mermaid_blocks(
                 "path": rel_path,
                 "message": f"Unsupported or empty Mermaid diagram header: '{first_line or '<empty>'}'.",
             })
-        if (not first_line or first_line.startswith(("flowchart", "graph"))) and _has_unquoted_mermaid_parens(block):
+        if (not first_line or first_line.startswith(("flowchart", "graph"))) and _has_unquoted_mermaid_parens(clean_block):
             errors.append({
                 "rule": "unquoted_mermaid_label",
                 "path": rel_path,
                 "message": "Mermaid node label contains parentheses without quotes; use id[\"Label (Detail)\"].",
             })
+
+
+def _extract_html_open_tag_attrs(pattern: re.Pattern[str], text: str) -> list[str]:
+    values: list[str] = []
+    for m_tag in HTML_OPEN_TAG_RE.finditer(text):
+        for m_attr in HTML_TAG_ATTR_TOKEN_RE.finditer(m_tag.group(2)):
+            m_val = pattern.match(m_attr.group(0))
+            if m_val:
+                val = m_val.group(1) if m_val.group(1) is not None else m_val.group(2)
+                if val is not None:
+                    values.append(val)
+    return values
 
 
 def _extract_regex_attr_values(pattern: re.Pattern[str], text: str) -> list[str]:
@@ -676,11 +846,9 @@ def _verify_readme_file(repo_root: Path, readme_path: Path, errors: list[dict[st
     prose_no_fences, fenced_blocks = _parse_markdown_fences(text)
     _verify_mermaid_blocks(rel, fenced_blocks, errors)
 
-    prose_clean = _strip_inline_code_and_html_comments(prose_no_fences)
-    prose_no_inline_only = _strip_inline_code_and_html_comments(
-        HTML_COMMENT_RE.sub(lambda m: m.group(0).replace("`", " "), prose_no_fences)
-    )
-    if PLACEHOLDER_RE.search(prose_clean) or PLACEHOLDER_RE.search(prose_no_inline_only):
+    prose_with_comments = _strip_inline_code_and_html_comments(prose_no_fences, strip_comments=False)
+    prose_clean = _strip_inline_code_and_html_comments(prose_no_fences, strip_comments=True)
+    if PLACEHOLDER_RE.search(prose_with_comments):
         errors.append({
             "rule": "unfinished_placeholder",
             "path": rel,
@@ -697,8 +865,8 @@ def _verify_readme_file(repo_root: Path, readme_path: Path, errors: list[dict[st
         })
 
     targets = _extract_markdown_link_targets(prose_clean)
-    targets.extend(_extract_regex_attr_values(HTML_ATTR_PATH_RE, prose_clean))
-    targets.extend(_extract_regex_attr_values(HTML_HREF_RE, prose_clean))
+    targets.extend(_extract_html_open_tag_attrs(HTML_ATTR_PATH_RE, prose_clean))
+    targets.extend(_extract_html_open_tag_attrs(HTML_HREF_RE, prose_clean))
 
     for raw_target in targets:
         if _is_external_or_anchor(raw_target):
@@ -734,7 +902,7 @@ def _verify_docs_site(repo_root: Path, index_path: Path, errors: list[dict[str, 
         })
 
     # Verify relative src/poster assets inside static HTML (outside <script>/<style>/HTML comments)
-    for raw_target in _extract_regex_attr_values(HTML_ATTR_PATH_RE, html_markup):
+    for raw_target in _extract_html_open_tag_attrs(HTML_ATTR_PATH_RE, html_markup):
         if _is_external_or_anchor(raw_target) or "${" in raw_target:
             continue
         clean = _clean_rel_target(raw_target)
@@ -746,7 +914,7 @@ def _verify_docs_site(repo_root: Path, index_path: Path, errors: list[dict[str, 
             })
 
     # Verify relative <a href="..."> and <link href="..."> targets inside static HTML
-    for raw_target in _extract_regex_attr_values(HTML_HREF_RE, html_markup):
+    for raw_target in _extract_html_open_tag_attrs(HTML_HREF_RE, html_markup):
         if _is_external_or_anchor(raw_target) or "${" in raw_target:
             continue
         clean = _clean_rel_target(raw_target)

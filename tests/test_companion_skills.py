@@ -4,6 +4,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -1933,6 +1934,77 @@ class ReleaseToolTest(unittest.TestCase):
             self.assertIn("Fix RC failover race condition.", ver_stable["changelog"]["body"])
             self.assertIn("Add multi-region failover.", ver_stable["changelog"]["body"])
 
+    def test_relative_config_external_outputs_symlink_guards_and_git_plus_slugs(self) -> None:
+        self.assertEqual(
+            release_tool._extract_github_repo_slug_from_url("git+https://github.com/acme/tool.git"),
+            "acme/tool",
+        )
+        self.assertEqual(
+            release_tool._extract_github_repo_slug_from_url("git://github.com/acme/tool.git"),
+            "acme/tool",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            ext_cwd = base / "ext_cwd"
+            out_dir = base / "ci_out"
+            repo.mkdir()
+            ext_cwd.mkdir()
+            out_dir.mkdir()
+
+            (repo / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+            (repo / "CHANGELOG.md").write_text(
+                "# Changelog\n\n## 1.0.0 - 2026-12-08\n\n- Stable release.\n",
+                encoding="utf-8",
+            )
+            cfg_payload = json.dumps({
+                "projectName": "Tool",
+                "versionFiles": [{"path": "VERSION", "type": "raw"}],
+            })
+            (repo / "release.config.json").write_text(cfg_payload, encoding="utf-8")
+
+            ext_notes = out_dir / "release_notes.md"
+            ext_env = out_dir / "github.env"
+            prev_cwd = Path.cwd()
+            try:
+                os.chdir(ext_cwd)
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rc_ok = release_tool.main([
+                        "verify",
+                        "--repo", str(repo),
+                        "--config", "release.config.json",
+                        "--write-notes", str(ext_notes),
+                        "--github-env", str(ext_env),
+                    ])
+                self.assertEqual(rc_ok, 0)
+                self.assertTrue(ext_notes.is_file())
+                self.assertIn("BASE_VERSION=1.0.0", ext_env.read_text(encoding="utf-8"))
+
+                sym_env = out_dir / "sym.env"
+                sym_env.symlink_to(base / "target.env")
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rc_sym_env = release_tool.main([
+                        "verify",
+                        "--repo", str(repo),
+                        "--config", "release.config.json",
+                        "--github-env", str(sym_env),
+                    ])
+                self.assertEqual(rc_sym_env, 1)
+
+                outside_cfg = base / "outside.config.json"
+                outside_cfg.write_text(cfg_payload, encoding="utf-8")
+                (repo / "release.config.json").unlink()
+                (repo / "release.config.json").symlink_to(outside_cfg)
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rc_sym_cfg = release_tool.main([
+                        "verify",
+                        "--repo", str(repo),
+                        "--config", "release.config.json",
+                    ])
+                self.assertEqual(rc_sym_cfg, 1)
+            finally:
+                os.chdir(prev_cwd)
+
 
 class ShowcaseVerifierTest(unittest.TestCase):
     def test_clean_flagship_showcase_passes(self) -> None:
@@ -2157,6 +2229,68 @@ class ShowcaseVerifierTest(unittest.TestCase):
         payload = json.loads(res.stdout)
         self.assertTrue(payload["ok"])
 
+    def test_frozen_i18n_js_regex_prose_attrs_and_indented_mermaid_html_hazards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            clean_repo = base / "clean"
+            (clean_repo / "docs").mkdir(parents=True)
+            (clean_repo / ".gitattributes").write_text("docs export-ignore\n", encoding="utf-8")
+            (clean_repo / "README.md").write_text(
+                "# App\n\n**English** · [简体中文](README_zh.md)\n",
+                encoding="utf-8",
+            )
+            (clean_repo / "README_zh.md").write_text(
+                "# 应用\n\n[English](README.md) · **简体中文**\n",
+                encoding="utf-8",
+            )
+            (clean_repo / "docs" / "index.html").write_text(
+                "<!DOCTYPE html><html><head><style>"
+                "body { font-synthesis: none; } "
+                'html[lang="zh-CN"] .hero h1 { font-weight: 700; letter-spacing: 0.01em; }'
+                "</style></head><body>"
+                '<h1 data-i18n="hero_title">Hi</h1>'
+                '<p>Set src="virtual:main" and href="virtual:doc" in config.</p>'
+                "<script>\n"
+                'const I18N = Object.freeze({ en: { hero_title: "Hi" }, zh: { hero_title: "你好" } });\n'
+                "function readStore() {\n"
+                "  try {\n"
+                "    const r1 = /[{]/g; const r2 = /`/g;\n"
+                "    void [r1, r2];\n"
+                '    return window.localStorage.getItem("k");\n'
+                "  } catch {\n"
+                "    return null;\n"
+                "  }\n"
+                "}\n"
+                "</script></body></html>\n",
+                encoding="utf-8",
+            )
+            ok_res = verify_showcase.verify_repository_showcase(clean_repo, require_docs_site=True)
+            self.assertTrue(ok_res["ok"], f"Unexpected errors: {ok_res['errors']}")
+
+            bad_repo = base / "bad"
+            bad_repo.mkdir()
+            (bad_repo / "README.md").write_text(
+                "# Bad\n\n**English** · [简体中文](README_zh.md)\n\n"
+                "<!-- TODO: fill before launch -->\n"
+                '<a title="A -> B" href="missing.md">x</a>\n\n'
+                "- item\n\n"
+                "  ```mermaid\n"
+                "  flowchart TD\n"
+                "    A(Rounded (Unquoted)) --> B[Done]\n"
+                "  ```\n",
+                encoding="utf-8",
+            )
+            (bad_repo / "README_zh.md").write_text(
+                "# 坏示例\n\n[English](README.md) · **简体中文**\n",
+                encoding="utf-8",
+            )
+            bad_res = verify_showcase.verify_repository_showcase(bad_repo, require_docs_site=False)
+            self.assertFalse(bad_res["ok"])
+            bad_rules = {e["rule"] for e in bad_res["errors"]}
+            self.assertIn("unfinished_placeholder", bad_rules)
+            self.assertIn("broken_relative_link", bad_rules)
+            self.assertIn("unquoted_mermaid_label", bad_rules)
+
 
 class BranchRulesEngineTest(unittest.TestCase):
     def _write_governance_baseline(self, repo: Path) -> None:
@@ -2193,6 +2327,19 @@ class BranchRulesEngineTest(unittest.TestCase):
         custom = sync_branch_rules.parse_git_remote_url("https://git.example.com/team/core.git")
         self.assertEqual(custom["provider"], "other")
         self.assertEqual(custom["repoSlug"], "team/core")
+
+        gh_git_plus_https = sync_branch_rules.parse_git_remote_url("git+https://tok@github.com/acme/widget.git")
+        self.assertEqual(gh_git_plus_https["provider"], "github")
+        self.assertEqual(gh_git_plus_https["repoSlug"], "acme/widget")
+        self.assertNotIn("tok@", gh_git_plus_https["remoteUrl"])
+
+        gh_git_plus_ssh = sync_branch_rules.parse_git_remote_url("git+ssh://git@github.com:22/acme/widget.git")
+        self.assertEqual(gh_git_plus_ssh["provider"], "github")
+        self.assertEqual(gh_git_plus_ssh["repoSlug"], "acme/widget")
+
+        gh_git_proto = sync_branch_rules.parse_git_remote_url("git://github.com/acme/widget.git")
+        self.assertEqual(gh_git_proto["provider"], "github")
+        self.assertEqual(gh_git_proto["repoSlug"], "acme/widget")
 
         empty = sync_branch_rules.parse_git_remote_url("")
         self.assertEqual(empty["provider"], "none")
@@ -3856,6 +4003,262 @@ class CodeHealthEngineTest(unittest.TestCase):
             self.assertEqual(len(rs_unwraps), 1)
             self.assertTrue(any(v["rule"] == "suppression_ratchet" and v["actual"] == 1 for v in rs_v))
             self.assertTrue(any(v["rule"] == "max_positional_params" and v["symbol"] == "Engine.digest" for v in rs_v))
+
+    def test_p0_1_lexer_regex_after_brace_member_keywords_jsx_masking_and_unbalanced_ratchet_guard(self) -> None:
+        # 1. Regex after statement-closing `}` + member `.in`/`.delete`/`.return` divisions + JSX prose masking
+        tsx_src = (
+            "interface Box { in: number; out: number; delete: number; return: number }\n"
+            "type GenericId = <T>(x: T) => T;\n"
+            "export const keepGeneric = <T,>(x: T): T => x;\n"
+            "export function computeMid(s: string, box: Box): number {\n"
+            "  if (!s) { return 0; }\n"
+            "  /[{]/.test(s);\n"
+            "  const a = (box.in / 2) + (box.out / 2);\n"
+            "  const b = (box.delete / 2) + (box.return / 2) + ((box?.in ?? 0) / 2);\n"
+            "  return a + b;\n"
+            "}\n"
+            "export function HelpPanel({ ok }: { ok: boolean }) {\n"
+            "  return (\n"
+            "    <section data-url=\"https://example.com\">\n"
+            "      <code>Url: /users/list and https://example.com/api/*</code>\n"
+            "      <p>Filter: any — Select any user from 15\" monitor, don't blink</p>\n"
+            "      <>{ok ? <span>Note (1): any status</span> : null}</>\n"
+            "    </section>\n"
+            "  );\n"
+            "}\n"
+            "export function afterJsxMustStillParse(a: number, b: number, c: number, d: number, e: number, f: number) {\n"
+            "  return a + b + c + d + e + f;\n"
+            "}\n"
+        )
+        fa = check_code_health._analyze_polyglot_file("src/Panel.tsx", "typescript", ".tsx", tsx_src)
+        self.assertIsNone(fa.syntax_error)
+        self.assertEqual(fa.explicit_any_lines, [])
+        by_sym = {fn.symbol: fn for fn in fa.functions}
+        self.assertIn("computeMid", by_sym)
+        self.assertIn("HelpPanel", by_sym)
+        self.assertTrue(by_sym["HelpPanel"].is_component)
+        self.assertIn("afterJsxMustStillParse", by_sym)
+        self.assertEqual(by_sym["afterJsxMustStillParse"].params, 6)
+
+        # Real explicit `any` inside JSX `{...}` expression must still be caught
+        real_any_tsx = "export const Bad = ({ x }: { x: unknown }) => <div>{String(x as any)}</div>;\n"
+        fa_any = check_code_health._analyze_polyglot_file("src/Bad.tsx", "typescript", ".tsx", real_any_tsx)
+        self.assertEqual(len(fa_any.explicit_any_lines), 1)
+
+        # 2. Unbalanced braces / unclosed literals emit `syntax_error` and protect `ratchet["functions"]`
+        broken_samples = [
+            ("src/broken_brace.ts", "typescript", ".ts", "export function bigFn(a, b, c, d, e, f) {\n  if (a) {\n"),
+            ("src/extra_close.go", "go", ".go", "package p\nfunc run() {\n}\n}\n"),
+            ("src/unclosed_comment.rs", "rust", ".rs", "fn run() {}\n/* unclosed comment\n"),
+            ("src/unclosed_str.ts", "typescript", ".ts", 'export const s = "unclosed\nexport function f() {}\n'),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "src").mkdir()
+            ratchet_fns: dict[str, dict[str, int]] = {}
+            rel_list: list[str] = []
+            for rel, _, _, content in broken_samples:
+                (repo / rel).write_text(content, encoding="utf-8")
+                ratchet_fns[f"{rel}::bigFn"] = {"lines": 250, "params": 7}
+                rel_list.append(rel)
+
+            cfg = check_code_health.default_config()
+            cfg["ratchet"]["functions"] = dict(ratchet_fns)
+            cfg["ratchet"]["fileLines"] = {"src/broken_brace.ts": 999}
+            check_code_health.write_json_atomic(repo / "code-health.json", cfg, repo_root=repo)
+
+            ver = check_code_health.verify_repository(repo, update_ratchet_down=True)
+            self.assertFalse(ver["ok"])
+            syn_paths = {v["path"] for v in ver["violations"] if v["rule"] == "syntax_error"}
+            self.assertEqual(syn_paths, set(rel_list))
+
+            analyses = check_code_health.analyze_source_files(repo, rel_list)
+            tightened, _ = check_code_health.tighten_ratchet_down(analyses, cfg)
+            self.assertEqual(tightened["functions"], ratchet_fns)
+            self.assertEqual(tightened["fileLines"], {"src/broken_brace.ts": 999})
+
+    def test_p1_1_relative_config_from_different_cwd_and_repo_root_target_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "target-repo"
+            other_cwd = base / "other-cwd"
+            (repo / "src").mkdir(parents=True)
+            other_cwd.mkdir(parents=True)
+            (repo / "src" / "app.ts").write_text("export const x = 1;\n", encoding="utf-8")
+
+            prev_cwd = Path.cwd()
+            try:
+                os.chdir(other_cwd)
+                rel_cfg = Path("configs/code-health.json")
+                rc_init, _, err_init = self._run_cli(
+                    ["init", "--repo", str(repo), "--config", str(rel_cfg)]
+                )
+                self.assertEqual(rc_init, 0, f"init failed: {err_init}")
+                self.assertTrue((repo / "configs" / "code-health.json").is_file())
+
+                rc_insp, out_insp, _ = self._run_cli(
+                    ["inspect", "--repo", str(repo), "--config", str(rel_cfg), "--json"]
+                )
+                self.assertEqual(rc_insp, 0)
+                self.assertTrue(json.loads(out_insp)["configPresent"])
+
+                rc_ver, out_ver, _ = self._run_cli(
+                    ["verify", "--repo", str(repo), "--config", str(rel_cfg), "--json"]
+                )
+                self.assertEqual(rc_ver, 0)
+                self.assertTrue(json.loads(out_ver)["ok"])
+
+                # `--config .` and `--config <repo>` MUST fail with ValueError instead of overwriting directory
+                for bad_target in (".", str(repo), "src"):
+                    rc_bad, out_bad, _ = self._run_cli(
+                        ["init", "--repo", str(repo), "--config", bad_target, "--force", "--json"]
+                    )
+                    self.assertEqual(rc_bad, 1, f"Expected failure for --config {bad_target}")
+                    self.assertFalse(json.loads(out_bad)["ok"])
+            finally:
+                os.chdir(prev_cwd)
+
+    def test_p1_2_rule_schema_keys_and_brace_depth_tracker_precision(self) -> None:
+        for bad_rule_cfg in (
+            {"layerRules": [{"name": "typo", "from": "src/a/**", "forbids": "src/b/**"}]},
+            {"layerRules": [{"name": "missing-forbid", "from": "src/a/**"}]},
+            {"forbiddenPatterns": [{"id": "typo", "regex": "eval", "pattern": "wrong"}]},
+            {"forbiddenPatterns": [{"id": "bad-bool", "regex": "eval", "scanStrippedCode": "yes"}]},
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad_rule_cfg}"):
+                check_code_health._merge_config(bad_rule_cfg)
+
+        js_member_ctrl = (
+            "function check(s: string, p: Promise<number>) {\n"
+            "  const m = match(s) || s.match(/a/);\n"
+            "  const k = Symbol.for('k');\n"
+            "  void p.catch(() => 0);\n"
+            "  return [m, k];\n"
+            "}\n"
+        )
+        fa_js_ctrl = check_code_health._analyze_polyglot_file("src/ctrl.ts", "typescript", ".ts", js_member_ctrl)
+        fn_check = {fn.symbol: fn for fn in fa_js_ctrl.functions}["check"]
+        self.assertEqual(fn_check.depth, 0)
+        self.assertEqual(fn_check.branches, 1)
+
+        go_comp_hdr = (
+            "package p\n"
+            "type T struct{ v int }\n"
+            "func walk() int {\n"
+            "\tfor _, item := range []T{{1}, {2}} {\n"
+            "\t\tif cfg := (T{v: item.v}); cfg.v > 0 {\n"
+            "\t\t\tif sub := T{v: 3}; sub.v > 0 {\n"
+            "\t\t\t\treturn 1\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t}\n"
+            "\treturn 0\n"
+            "}\n"
+        )
+        fa_go_hdr = check_code_health._analyze_polyglot_file("walk.go", "go", ".go", go_comp_hdr)
+        self.assertEqual(fa_go_hdr.functions[0].depth, 3)
+
+        rs_comp_hdr = (
+            "# [allow(dead_code)]\n"
+            "fn eval_items(x: Option<i32>) -> i32 {\n"
+            "    for item in [Some(1), x] {\n"
+            "        match item {\n"
+            "            Some(v) => {\n"
+            "                if v > 0 {\n"
+            "                    return v;\n"
+            "                }\n"
+            "            }\n"
+            "            None => {}\n"
+            "        }\n"
+            "    }\n"
+            "    0\n"
+            "}\n"
+        )
+        fa_rs_hdr = check_code_health._analyze_polyglot_file("src/eval.rs", "rust", ".rs", rs_comp_hdr)
+        self.assertEqual(fa_rs_hdr.functions[0].depth, 3)
+        self.assertEqual(fa_rs_hdr.suppression_lines, [1])
+
+    def test_p1_2_and_p2_1_js_forms_suppressions_py_src_crlf_and_jsonc(self) -> None:
+        forms_tsx = (
+            "/*\r\n"
+            "  Legacy header\r\n"
+            "  @ts-nocheck\r\n"
+            "*/\r\n"
+            'const crlfStr = "line1 \\\r\nconst fake: any = 1;";\r\n'
+            "export const conciseTernary = (a: number, b: number, c: number, d: number, e: number, f: number) =>\r\n"
+            "  a > 0 ? <span>{crlfStr}</span> : null;\r\n"
+            "export const WrappedComp = React.memo(React.forwardRef((a: number, b: number, c: number, d: number, e: number, f: number) => (\r\n"
+            "  <div>{a + f}</div>\r\n"
+            ")));\r\n"
+            "export class Service {\r\n"
+            "  fieldArrow = (a: number, b: number, c: number, d: number, e: number, f: number) => a + f;\r\n"
+            "  #privMethod(a: number, b: number, c: number, d: number, e: number, f: number) { return a + f; }\r\n"
+            "  *genMethod(a: number, b: number, c: number, d: number, e: number, f: number) { yield a + f; }\r\n"
+            "}\r\n"
+            "export default (a: number, b: number, c: number, d: number, e: number, f: number) => a + b + c + d + e + f;\r\n"
+        )
+        fa_forms = check_code_health._analyze_polyglot_file("src/Forms.tsx", "typescript", ".tsx", forms_tsx)
+        self.assertIsNone(fa_forms.syntax_error)
+        self.assertEqual(fa_forms.explicit_any_lines, [])
+        self.assertEqual(fa_forms.suppression_lines, [3])
+        six_param_syms = {fn.symbol for fn in fa_forms.functions if fn.params == 6}
+        self.assertEqual(
+            six_param_syms,
+            {
+                "conciseTernary",
+                "WrappedComp",
+                "Service.fieldArrow",
+                "Service.#privMethod",
+                "Service.genMethod",
+                "default",
+            },
+        )
+        by_form_sym = {fn.symbol: fn for fn in fa_forms.functions}
+        self.assertEqual(by_form_sym["conciseTernary"].lines, 2)
+        self.assertEqual(by_form_sym["conciseTernary"].branches, 1)
+
+        anon_def_js = "export default function(a, b, c, d, e, f) {\n  return a + f;\n}\n"
+        fa_def = check_code_health._analyze_polyglot_file("src/def.js", "javascript", ".js", anon_def_js)
+        self.assertEqual([(fn.symbol, fn.params) for fn in fa_def.functions], [("default", 6)])
+
+        # Python src/-layout import resolution + mypy disable-error-code + JSONC \u002f escapes
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "src" / "client").mkdir(parents=True)
+            (repo / "src" / "server").mkdir(parents=True)
+            (repo / "src" / "server" / "db.py").write_text("DB = 1\n", encoding="utf-8")
+            (repo / "src" / "client" / "app.py").write_text(
+                "from server import db  # mypy: disable-error-code=\"import-not-found\"\n"
+                "import server.db\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "server" / "api.ts").write_text("export const API = 1;\n", encoding="utf-8")
+            (repo / "src" / "client" / "web.ts").write_text('import { API } from "@srv/api";\nvoid API;\n', encoding="utf-8")
+            (repo / "tsconfig.json").write_text(
+                "{\n"
+                '  // Preserve \\u002f and ", }" inside raw JSONC strings\n'
+                '  " description ": "keep , } and // intact",\n'
+                '  "compilerOptions": {\n'
+                '    "baseUrl": ".",\n'
+                '    "paths": {\n'
+                '      "@srv\\u002f*": ["src\\u002fserver\\u002f*"], /* comment before brace */\n'
+                "    },\n"
+                "  },\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            cfg = check_code_health.default_config()
+            cfg["layerRules"] = [
+                {"name": "no-server-in-client", "from": ["src/client/**"], "forbid": ["src/server/**"]},
+            ]
+            ver = check_code_health.verify_repository(repo, config=cfg)
+            self.assertFalse(ver["ok"])
+            py_layers = [v for v in ver["violations"] if v["path"] == "src/client/app.py" and v["rule"] == "layer_violation"]
+            self.assertEqual(len(py_layers), 2)
+            py_supps = [v for v in ver["violations"] if v["path"] == "src/client/app.py" and v["rule"] == "suppression_ratchet"]
+            self.assertEqual(len(py_supps), 1)
+            ts_layers = [v for v in ver["violations"] if v["path"] == "src/client/web.ts" and v["rule"] == "layer_violation"]
+            self.assertEqual(len(ts_layers), 1)
 
 
 if __name__ == "__main__":
