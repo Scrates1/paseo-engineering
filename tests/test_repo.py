@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -44,7 +45,7 @@ EXPECTED_SKILL_MD_FILES = {
 
 EXPECTED_SKILL_SCRIPTS = {
     "paseo-engineering": {"flow.py"},
-    "repo-hardening": {"check_privacy.py", "sync_branch_rules.py"},
+    "repo-hardening": {"check_privacy.py", "check_code_health.py", "sync_branch_rules.py"},
     "oss-showcase": {"verify_showcase.py"},
     "release-engineering": {"release_tool.py"},
 }
@@ -382,7 +383,7 @@ class RepoValidationTest(unittest.TestCase):
             self.assertTrue((REPO_ROOT / required_rel).is_file(), f"Missing governance/CI file: {required_rel}")
 
         gitattributes = (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
-        for ignored_entry in (".github export-ignore", "tests export-ignore", "AGENTS.md export-ignore"):
+        for ignored_entry in (".github export-ignore", "tests export-ignore", "AGENTS.md export-ignore", "code-health.json export-ignore"):
             self.assertIn(ignored_entry, gitattributes)
 
         uses_re = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)", re.MULTILINE)
@@ -470,6 +471,16 @@ class RepoValidationTest(unittest.TestCase):
                 self.assertIn(name, used_names, f"Unused import '{name}' in {rel}:{line}")
             for name, line in defined_priv.items():
                 self.assertIn(name, used_names, f"Unused private helper '{name}' in {rel}:{line}")
+
+    def test_code_health_harness_and_layer_isolation(self) -> None:
+        script = REPO_ROOT / "skills" / "repo-hardening" / "scripts" / "check_code_health.py"
+        spec = importlib.util.spec_from_file_location("repo_code_health", str(script))
+        self.assertIsNotNone(spec)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        report = mod.verify_repository(REPO_ROOT)
+        self.assertTrue(report["ok"], f"Code health violations: {report['violations']}")
 
 
 if __name__ == "__main__":

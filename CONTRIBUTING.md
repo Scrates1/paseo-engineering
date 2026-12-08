@@ -13,13 +13,16 @@ python3 -B skills/repo-hardening/scripts/check_privacy.py --repo . --include-unt
 # 2. CI workflow supply-chain & governance audit
 python3 -B skills/repo-hardening/scripts/sync_branch_rules.py audit --repo .
 
-# 3. Bilingual README & link/Mermaid verification
+# 3. Architectural layers, complexity & code-health ratchet verification
+python3 -B skills/repo-hardening/scripts/check_code_health.py verify --repo .
+
+# 4. Bilingual README & link/Mermaid verification
 python3 -B skills/oss-showcase/scripts/verify_showcase.py --repo .
 
-# 4. Full unit, E2E & AST hygiene test suite
+# 5. Full unit, E2E & AST hygiene test suite
 python3 -B -m unittest discover -s tests -p "test_*.py" -v
 
-# 5. Whitespace & conflict-marker check
+# 6. Whitespace & conflict-marker check
 git diff --check
 ```
 

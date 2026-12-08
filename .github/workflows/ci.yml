@@ -35,6 +35,9 @@ jobs:
       - name: CI workflow & governance security audit
         run: python3 -B skills/repo-hardening/scripts/sync_branch_rules.py audit --repo .
 
+      - name: Architectural layers, complexity & code-health ratchet check
+        run: python3 -B skills/repo-hardening/scripts/check_code_health.py verify --repo .
+
       - name: Bilingual README & showcase verification
         run: python3 -B skills/oss-showcase/scripts/verify_showcase.py --repo .
 
@@ -65,6 +68,7 @@ jobs:
               "paseo-engineering/skills/paseo-engineering/scripts/flow.py",
               "paseo-engineering/skills/repo-hardening/SKILL.md",
               "paseo-engineering/skills/repo-hardening/scripts/check_privacy.py",
+              "paseo-engineering/skills/repo-hardening/scripts/check_code_health.py",
               "paseo-engineering/skills/repo-hardening/scripts/sync_branch_rules.py",
               "paseo-engineering/skills/oss-showcase/SKILL.md",
               "paseo-engineering/skills/release-engineering/SKILL.md",
@@ -82,6 +86,7 @@ jobs:
               "paseo-engineering/.gitignore",
               "paseo-engineering/AGENTS.md",
               "paseo-engineering/CONTRIBUTING.md",
+              "paseo-engineering/code-health.json",
           }
           for name in names:
               assert name not in forbidden_exact, f"Forbidden dev entry leaked into archive: {name}"
@@ -113,6 +118,9 @@ jobs:
 
       - name: CI workflow & governance security audit (Windows)
         run: python -B skills/repo-hardening/scripts/sync_branch_rules.py audit --repo .
+
+      - name: Architectural layers, complexity & code-health ratchet check (Windows)
+        run: python -B skills/repo-hardening/scripts/check_code_health.py verify --repo .
 
       - name: Bilingual README & showcase verification (Windows)
         run: python -B skills/oss-showcase/scripts/verify_showcase.py --repo .

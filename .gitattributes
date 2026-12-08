@@ -10,4 +10,5 @@
 .gitignore export-ignore
 AGENTS.md export-ignore
 CONTRIBUTING.md export-ignore
+code-health.json export-ignore
 tests export-ignore

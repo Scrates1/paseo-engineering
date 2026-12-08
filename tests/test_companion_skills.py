@@ -25,6 +25,10 @@ check_privacy = load_module(
     REPO_ROOT / "skills" / "repo-hardening" / "scripts" / "check_privacy.py",
     "check_privacy",
 )
+check_code_health = load_module(
+    REPO_ROOT / "skills" / "repo-hardening" / "scripts" / "check_code_health.py",
+    "check_code_health",
+)
 sync_branch_rules = load_module(
     REPO_ROOT / "skills" / "repo-hardening" / "scripts" / "sync_branch_rules.py",
     "sync_branch_rules",
@@ -2972,6 +2976,886 @@ class BranchRulesEngineTest(unittest.TestCase):
             )
             self.assertFalse(fail_res["ok"])
             self.assertIn("Test (windows-latest)", fail_res["error"])
+
+
+class CodeHealthEngineTest(unittest.TestCase):
+    @staticmethod
+    def _run_cli(argv: list[str]) -> tuple[int, str, str]:
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            rc = check_code_health.main(argv)
+        return rc, out_buf.getvalue(), err_buf.getvalue()
+
+    def test_dogfooding_self_check_and_strict_internal_budgets(self) -> None:
+        script_path = REPO_ROOT / "skills" / "repo-hardening" / "scripts" / "check_code_health.py"
+        src = script_path.read_text(encoding="utf-8")
+
+        # 1. Verify every function inside check_code_health.py satisfies strict new-code budgets
+        analysis = check_code_health._analyze_python_file(
+            "skills/repo-hardening/scripts/check_code_health.py",
+            src,
+        )
+        self.assertGreater(len(analysis.functions), 30)
+        self.assertEqual(analysis.suppression_lines, [])
+        self.assertEqual(analysis.empty_catch_lines, [])
+        for fn in analysis.functions:
+            self.assertLessEqual(fn.lines, 120, f"{fn.symbol} exceeded 120 lines ({fn.lines})")
+            self.assertLessEqual(fn.params, 5, f"{fn.symbol} exceeded 5 positional params ({fn.params})")
+            self.assertLessEqual(fn.depth, 4, f"{fn.symbol} exceeded depth 4 ({fn.depth})")
+            self.assertLessEqual(fn.branches, 25, f"{fn.symbol} exceeded 25 branches ({fn.branches})")
+
+        # 2. Standalone CLI verify (-B, no bytecode) on check_code_health.py with 0 ratchet entries
+        with tempfile.TemporaryDirectory() as tmp:
+            isolated = Path(tmp) / "repo"
+            target = isolated / "skills" / "repo-hardening" / "scripts" / "check_code_health.py"
+            target.parent.mkdir(parents=True)
+            target.write_text(src, encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-B", str(script_path), "verify", "--repo", str(isolated), "--json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
+            payload = json.loads(proc.stdout)
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["violations"], [])
+
+            # 3. Full REPO_ROOT inferred ratchet + verify needs 0 ratchet entries for check_code_health.py
+            inferred_cfg, rel_files = check_code_health.infer_repository_config(REPO_ROOT)
+            repo_analyses = check_code_health.analyze_source_files(REPO_ROOT, rel_files)
+            ratchet = check_code_health.build_ratchet_from_analyses(repo_analyses, inferred_cfg)
+            rel_key = "skills/repo-hardening/scripts/check_code_health.py"
+            self.assertNotIn(rel_key, ratchet["fileLines"])
+            self.assertNotIn(rel_key, ratchet["suppressionsByFile"])
+            self.assertNotIn(rel_key, ratchet["explicitAnyByFile"])
+            self.assertEqual([k for k in ratchet["functions"] if k.startswith(rel_key + "::")], [])
+
+            in_mem_cfg = dict(inferred_cfg)
+            in_mem_cfg["ratchet"] = ratchet
+            ver_res = check_code_health.verify_repository(REPO_ROOT, config=in_mem_cfg)
+            self.assertTrue(ver_res["ok"], f"Unexpected REPO_ROOT violations: {ver_res['violations']}")
+
+    def test_python_ast_params_elif_depth_exceptions_suppressions_and_layers(self) -> None:
+        # Custom glob compiler with **/, /**, *, ?, and {a,b,c} brace expansion
+        self.assertTrue(check_code_health.glob_match("plugin/client/ui/View.tsx", "plugin/{client,shared}/**/*.{ts,tsx}"))
+        self.assertTrue(check_code_health.glob_match("plugin/shared/types.ts", "plugin/{client,shared}/**/*.{ts,tsx}"))
+        self.assertFalse(check_code_health.glob_match("plugin/server/db.ts", "plugin/{client,shared}/**/*.{ts,tsx}"))
+        self.assertTrue(check_code_health.glob_match("tests/unit/a.py", "**/tests/**"))
+        self.assertTrue(check_code_health.glob_match("pkg/tests/a.py", "**/tests/**"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "skills" / "alpha" / "scripts").mkdir(parents=True)
+            (repo / "skills" / "beta" / "scripts").mkdir(parents=True)
+            (repo / "scripts").mkdir(parents=True)
+            (repo / "skills" / "beta" / "scripts" / "helper.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (repo / "scripts" / "root_util.py").write_text("ROOT = 1\n", encoding="utf-8")
+
+            # Clean Python file: keyword-only `*` args, flat if/elif/elif chain, narrow except OSError, fake noqa in string
+            clean_py = (
+                '"""Docstring mentioning # noqa and # type: ignore must not trigger."""\n'
+                "import os\n\n"
+                "FAKE_DIRECTIVE = '# noqa: F401  # type: ignore'\n\n"
+                "def configure(a: int, b: int, c: int, *, opt1: bool = True, opt2: str = '', opt3: int = 0, opt4: int = 1) -> int:\n"
+                "    if a == 1:\n"
+                "        return 10\n"
+                "    elif a == 2:\n"
+                "        return 20\n"
+                "    elif a == 3:\n"
+                "        return 30\n"
+                "    elif a == 4:\n"
+                "        return 40\n"
+                "    elif a == 5:\n"
+                "        return 50\n"
+                "    else:\n"
+                "        try:\n"
+                "            os.stat('missing')\n"
+                "        except OSError:\n"
+                "            pass\n"
+                "        return b + c + opt3 + opt4\n\n"
+                "class Handler:\n"
+                "    def run(self, p1: int, p2: int, p3: int, p4: int, p5: int) -> int:\n"
+                "        return p1 + p2 + p3 + p4 + p5\n"
+            )
+            (repo / "skills" / "beta" / "scripts" / "clean.py").write_text(clean_py, encoding="utf-8")
+            clean_fa = check_code_health._analyze_python_file("skills/beta/scripts/clean.py", clean_py)
+            by_sym = {fn.symbol: fn for fn in clean_fa.functions}
+            self.assertEqual(by_sym["configure"].params, 3)
+            # if/elif/elif/else has depth 1, and try/except inside else brings max depth to 2 (NOT 6+)
+            self.assertEqual(by_sym["configure"].depth, 2)
+            self.assertEqual(by_sym["Handler.run"].params, 5)
+            self.assertEqual(clean_fa.suppression_lines, [])
+            self.assertEqual(clean_fa.empty_catch_lines, [])
+
+            # Violating Python file: cross-skill relative & absolute imports, >5 positional params, >5 depth, broad except, # noqa/# type: ignore
+            bad_py = (
+                "from ...beta.scripts import helper\n"
+                "import skills.beta.scripts.clean\n"
+                "from scripts import root_util\n\n"
+                "X = 1  # noqa: F401\n"
+                "Y = 2  # type: ignore[assignment]\n\n"
+                "class BadService:\n"
+                "    def overloaded(self, a, b, c, d, e, f):\n"
+                "        if a:\n"
+                "            for item in b:\n"
+                "                while c:\n"
+                "                    with d:\n"
+                "                        try:\n"
+                "                            if e and item:\n"
+                "                                return f\n"
+                "                        except Exception:\n"
+                "                            pass\n"
+                "        try:\n"
+                "            return helper.VALUE + root_util.ROOT\n"
+                "        except:\n"
+                "            ...\n"
+            )
+            (repo / "skills" / "alpha" / "scripts" / "bad.py").write_text(bad_py, encoding="utf-8")
+
+            self.assertEqual(self._run_cli(["init", "--repo", str(repo)])[0], 0)
+            ver = check_code_health.verify_repository(repo)
+            self.assertFalse(ver["ok"])
+
+            # Clean file had 0 violations
+            clean_violations = [v for v in ver["violations"] if v["path"] == "skills/beta/scripts/clean.py"]
+            self.assertEqual(clean_violations, [])
+
+            bad_violations = [v for v in ver["violations"] if v["path"] == "skills/alpha/scripts/bad.py"]
+            rules = [v["rule"] for v in bad_violations]
+            self.assertEqual(rules.count("layer_violation"), 3)
+            self.assertIn("suppression_ratchet", rules)
+            self.assertIn("max_positional_params", rules)
+            self.assertIn("max_function_depth", rules)
+            self.assertEqual(rules.count("empty_catch"), 2)
+            for v in bad_violations:
+                self.assertTrue(v.get("remediation"), f"Missing remediation on {v}")
+
+    def test_typescript_tsx_lexer_layers_components_and_forbidden_patterns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "plugin" / "client").mkdir(parents=True)
+            (repo / "plugin" / "server").mkdir(parents=True)
+            (repo / "plugin" / "shared").mkdir(parents=True)
+            (repo / "tests").mkdir(parents=True)
+
+            (repo / "plugin" / "shared" / "contracts.ts").write_text(
+                "export interface CardProps { a: string; b: string; c: string; d: string; e: string; f: string; }\n",
+                encoding="utf-8",
+            )
+            (repo / "plugin" / "server" / "secret.ts").write_text(
+                "export const SECRET_KEY = 'server-only';\n",
+                encoding="utf-8",
+            )
+
+            # Clean TS file filled with fake imports, fake `: any`, fake `@ts-ignore`, and fake `writeFileSync` in comments/strings/templates/regex
+            clean_ts = (
+                '// import { SECRET_KEY } from "../server/secret";\n'
+                "/*\n"
+                ' * import "../server/secret";\n'
+                " * const commentAny: any = 1;\n"
+                " */\n"
+                'import type { CardProps } from "../shared/contracts";\n'
+                'const strFake = \'import "../server/secret"; const s: any = 1; // @ts-ignore\';\n'
+                "const rxFake = /import\\s+['\"]\\.\\.\\/server\\/secret['\"]|: any/g;\n"
+                "const tplFake = `\n"
+                '  import "../server/secret";\n'
+                "  const t: any = ${strFake.length};\n"
+                "  // @ts-ignore\n"
+                '  writeFileSync("fake.txt", "noop");\n'
+                "`;\n"
+                "// Prose comment explaining why we never use @ts-ignore in client code.\n"
+                "export function useClean({ a, b, c, d, e, f }: CardProps): string {\n"
+                "  try {\n"
+                "    if (a === '1') {\n"
+                "      return b;\n"
+                "    } else if (a === '2') {\n"
+                "      return c;\n"
+                "    } else if (a === '3') {\n"
+                "      return d;\n"
+                "    }\n"
+                "    return e + f + String(rxFake.source.length) + tplFake.slice(0, 1);\n"
+                "  } catch (err) {\n"
+                "    /* Documented fallback when regex slice fails */\n"
+                "    return '';\n"
+                "  }\n"
+                "}\n"
+            )
+            (repo / "plugin" / "client" / "clean.ts").write_text(clean_ts, encoding="utf-8")
+
+            # PascalCase TSX component (185 lines: >140 maxFunctionLines, <=220 maxComponentLines -> PASSES!)
+            tsx_body = "\n".join([f"      <span>Line {idx}: Don't break JSX apostrophes</span>" for idx in range(175)])
+            clean_tsx = (
+                'import type { CardProps } from "../shared/contracts";\n\n'
+                "export function DashboardView({ a, b, c, d, e, f }: CardProps) {\n"
+                "  return (\n"
+                "    <section>\n"
+                f"{tsx_body}\n"
+                "      <footer>{a}{b}{c}{d}{e}{f}</footer>\n"
+                "    </section>\n"
+                "  );\n"
+                "}\n"
+            )
+            (repo / "plugin" / "client" / "DashboardView.tsx").write_text(clean_tsx, encoding="utf-8")
+
+            # Oversized TSX cases: camelCase helper >140 fails at 140; PascalCase component >220 fails at 220
+            camel_lines = "\n".join([f"  const c{i} = {i};" for i in range(145)])
+            pascal_lines = "\n".join([f"      <div>Row {i}</div>" for i in range(220)])
+            (repo / "plugin" / "client" / "Oversized.tsx").write_text(
+                f"export function helperInTsx() {{\n{camel_lines}\n  return 1;\n}}\n\n"
+                f"export function HugeWidget() {{\n  return (\n    <div>\n{pascal_lines}\n    </div>\n  );\n}}\n",
+                encoding="utf-8",
+            )
+
+            # Bad client TS: real server & node:fs imports, 6 positional params, explicit any (: any, as any, <any>), @ts-ignore, empty catch, duplicate symbol max
+            bad_client_ts = (
+                'import { SECRET_KEY } from "../server/secret";\n'
+                'import fs from "node:fs";\n\n'
+                "// @ts-ignore\n"
+                "export const unsafeCast = (x: any): Array<any> => {\n"
+                "  try {\n"
+                "    return [(x as any) ?? SECRET_KEY ?? typeof fs];\n"
+                "  } catch (e) {}\n"
+                "};\n\n"
+                "export function sixParams(a: number, b: number, c: number, d: number, e: number, f: number) {\n"
+                "  return a + b + c + d + e + f;\n"
+                "}\n\n"
+                "function dupSymbol(a: number) {\n"
+                "  return a;\n"
+                "}\n"
+                "function dupSymbol(a: number, b: number, c: number, d: number, e: number, f: number) {\n"
+                "  return a + b + c + d + e + f;\n"
+                "}\n"
+            )
+            (repo / "plugin" / "client" / "bad.ts").write_text(bad_client_ts, encoding="utf-8")
+
+            # Forbidden writeFileSync in plugin/server/io.ts vs allowed in tests/io.test.ts
+            (repo / "plugin" / "server" / "io.ts").write_text(
+                'import { writeFileSync } from "node:fs";\n'
+                'export function save() { writeFileSync("out.txt", "x"); }\n',
+                encoding="utf-8",
+            )
+            (repo / "tests" / "io.test.ts").write_text(
+                'import { writeFileSync } from "node:fs";\n'
+                'writeFileSync("fixture.txt", "ok");\n',
+                encoding="utf-8",
+            )
+
+            init_out = check_code_health.init_config(repo)
+            cfg = init_out["config"]
+            layer_names = {r["name"] for r in cfg["layerRules"]}
+            self.assertIn("client-no-server-plugin", layer_names)
+            self.assertIn("server-no-client-plugin", layer_names)
+            self.assertIn("shared-no-client-or-server-plugin", layer_names)
+
+            # Customize client layer remediation and add writeFileSync forbiddenPattern
+            for rule in cfg["layerRules"]:
+                if rule["name"] == "client-no-server-plugin":
+                    rule["remediation"] = "Use typed RPC defined in plugin/shared instead of server or node:* imports."
+            cfg["forbiddenPatterns"] = [
+                {
+                    "id": "no-sync-write",
+                    "globs": ["**/*.ts"],
+                    "excludeGlobs": ["tests/**"],
+                    "regex": r"\bwriteFileSync\s*\(",
+                    "scanStrippedCode": True,
+                    "remediation": "Use atomic async temp-file rename helper instead of writeFileSync.",
+                }
+            ]
+            check_code_health.write_json_atomic(repo / "code-health.json", cfg, repo_root=repo)
+
+            ver = check_code_health.verify_repository(repo)
+            self.assertFalse(ver["ok"])
+            by_file: dict[str, list[dict]] = {}
+            for v in ver["violations"]:
+                by_file.setdefault(v["path"], []).append(v)
+
+            self.assertNotIn("plugin/client/clean.ts", by_file)
+            self.assertNotIn("plugin/client/DashboardView.tsx", by_file)
+            self.assertNotIn("tests/io.test.ts", by_file)
+
+            oversized_limits = {
+                v["symbol"]: v["limit"]
+                for v in by_file["plugin/client/Oversized.tsx"]
+                if v["rule"] == "max_function_lines"
+            }
+            self.assertEqual(oversized_limits, {"helperInTsx": 140, "HugeWidget": 220})
+
+            bad_v = by_file["plugin/client/bad.ts"]
+            layer_v = [v for v in bad_v if v["rule"] == "layer_violation"]
+            self.assertEqual(len(layer_v), 2)
+            self.assertEqual(
+                layer_v[0]["remediation"],
+                "Use typed RPC defined in plugin/shared instead of server or node:* imports.",
+            )
+            self.assertTrue(any(v["rule"] == "explicit_any_ratchet" and v["actual"] == 3 for v in bad_v))
+            self.assertTrue(any(v["rule"] == "suppression_ratchet" and v["actual"] == 1 for v in bad_v))
+            self.assertTrue(any(v["rule"] == "empty_catch" for v in bad_v))
+            param_syms = {(v["symbol"], v["line"]) for v in bad_v if v["rule"] == "max_positional_params"}
+            self.assertIn(("sixParams", 11), param_syms)
+            self.assertIn(("dupSymbol", 18), param_syms)
+
+            io_v = by_file["plugin/server/io.ts"]
+            self.assertEqual(len(io_v), 1)
+            self.assertEqual(io_v[0]["rule"], "forbidden_pattern")
+            self.assertEqual(io_v[0]["remediation"], "Use atomic async temp-file rename helper instead of writeFileSync.")
+
+    def test_go_and_rust_analyzers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "client").mkdir(parents=True)
+            (repo / "server").mkdir(parents=True)
+            (repo / "src" / "client").mkdir(parents=True)
+            (repo / "src" / "server").mkdir(parents=True)
+            (repo / "tests").mkdir(parents=True)
+
+            (repo / "go.mod").write_text("module example.com/mesh\n\ngo 1.22\n", encoding="utf-8")
+            (repo / "server" / "store.go").write_text("package server\n", encoding="utf-8")
+            go_client = (
+                "package client\n\n"
+                "import (\n"
+                '\t"fmt"\n'
+                '\t"example.com/mesh/server"\n'
+                ")\n\n"
+                'const rawDoc = `import "example.com/mesh/server"`\n\n'
+                "//nolint:cyclop\n"
+                "type Client struct{}\n\n"
+                "func (c *Client) Send(a, b, d, e, f, g int) int {\n"
+                "\tif err := a; err > 0 {\n"
+                "\t\tfor i := 0; i < b; i++ {\n"
+                "\t\t\tif d > 0 {\n"
+                "\t\t\t\tswitch e {\n"
+                "\t\t\t\tcase 1:\n"
+                "\t\t\t\t\tif f > 0 {\n"
+                "\t\t\t\t\t\tif g > 0 {\n"
+                "\t\t\t\t\t\t\treturn fmt.Sprint(rawDoc) != \"\" && true ? 1 : 0\n"
+                "\t\t\t\t\t\t}\n"
+                "\t\t\t\t\t}\n"
+                "\t\t\t\t}\n"
+                "\t\t\t}\n"
+                "\t\t}\n"
+                "\t}\n"
+                "\treturn 0\n"
+                "}\n"
+            ).replace("? 1 : 0", "; return 1")
+            (repo / "client" / "cli.go").write_text(go_client, encoding="utf-8")
+
+            rust_client = (
+                "use crate::server::{auth, db};\n\n"
+                'const RAW_RS: &str = r#"use crate::server::hidden; #[allow(dead_code)] val.unwrap()"#;\n\n'
+                "#[allow(clippy::too_many_arguments)]\n"
+                "pub struct Session;\n\n"
+                "impl Session {\n"
+                "    pub fn borrow<'a, 'b>(&'a self, x: &'a str, y: &'b str, z: Option<i32>) -> &'a str {\n"
+                "        let _ = (y, RAW_RS, z.unwrap());\n"
+                "        x\n"
+                "    }\n"
+                "}\n\n"
+                "#[cfg(test)]\n"
+                "mod tests {\n"
+                "    #[test]\n"
+                "    fn allows_test_unwrap() {\n"
+                "        let v: Option<i32> = Some(1);\n"
+                "        assert_eq!(v.unwrap(), 1);\n"
+                "    }\n"
+                "}\n"
+            )
+            (repo / "src" / "client" / "mod.rs").write_text(rust_client, encoding="utf-8")
+            (repo / "tests" / "integration.rs").write_text(
+                "fn test_only() { let x: Option<i32> = Some(2); let _ = x.unwrap(); }\n",
+                encoding="utf-8",
+            )
+
+            cfg = check_code_health.default_config()
+            cfg["antiBypass"]["forbidRustUnwrap"] = True
+            cfg["layerRules"] = [
+                {
+                    "name": "go-client-no-server",
+                    "from": ["client/**"],
+                    "forbid": ["server/**"],
+                    "remediation": "Call server via gRPC/HTTP client interface instead of importing server packages.",
+                },
+                {
+                    "name": "rust-client-no-server",
+                    "from": ["src/client/**"],
+                    "forbid": ["src/server/**"],
+                    "remediation": "Depend on crate::shared traits instead of crate::server internals.",
+                },
+            ]
+            check_code_health.write_json_atomic(repo / "code-health.json", cfg, repo_root=repo)
+
+            ver = check_code_health.verify_repository(repo)
+            self.assertFalse(ver["ok"])
+            go_v = [v for v in ver["violations"] if v["path"] == "client/cli.go"]
+            go_rules = {v["rule"] for v in go_v}
+            self.assertIn("layer_violation", go_rules)
+            self.assertIn("suppression_ratchet", go_rules)
+            self.assertIn("max_positional_params", go_rules)
+            self.assertIn("max_function_depth", go_rules)
+
+            rs_v = [v for v in ver["violations"] if v["path"] == "src/client/mod.rs"]
+            self.assertEqual(len([v for v in rs_v if v["rule"] == "layer_violation"]), 2)
+            self.assertEqual(len([v for v in rs_v if v["rule"] == "suppression_ratchet"]), 1)
+            # Only the production .unwrap() on line 10 is flagged; raw string & #[cfg(test)] unwraps are ignored!
+            unwrap_v = [v for v in rs_v if v["rule"] == "rust_unwrap"]
+            self.assertEqual(len(unwrap_v), 1)
+            self.assertEqual(unwrap_v[0]["line"], 10)
+            # &'a self + 3 args = 3 positional params (<= 5 -> not flagged!)
+            self.assertFalse(any(v["rule"] == "max_positional_params" for v in rs_v))
+            # tests/integration.rs .unwrap() is excluded
+            self.assertEqual([v for v in ver["violations"] if v["path"] == "tests/integration.rs"], [])
+
+    def test_ratchet_lifecycle_and_symlink_containment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            (repo / "src").mkdir(parents=True)
+
+            def make_legacy_ts(*, total_lines: int, fn_lines: int, any_count: int, suppress: bool, params: int) -> str:
+                header: list[str] = []
+                if suppress:
+                    header.append("// eslint-disable-next-line @typescript-eslint/no-explicit-any")
+                for idx in range(any_count):
+                    header.append(f"export const anyVal{idx}: any = {idx};")
+                arg_list = ", ".join(f"p{i}: number" for i in range(params))
+                fn_body_count = max(1, fn_lines - 2)
+                fn_block = [f"export function legacyFn({arg_list}): number {{"]
+                fn_block.extend([f"  const step{i} = {i};" for i in range(fn_body_count - 1)])
+                fn_block.append("  return 1;")
+                fn_block.append("}")
+                used = len(header) + len(fn_block)
+                pad = [f"export const pad{i} = {i};" for i in range(max(0, total_lines - used))]
+                return "\n".join(header + fn_block + pad) + "\n"
+
+            legacy_file = repo / "src" / "legacy.ts"
+            legacy_file.write_text(
+                make_legacy_ts(total_lines=920, fn_lines=155, any_count=2, suppress=True, params=6),
+                encoding="utf-8",
+            )
+            (repo / "src" / "clean.ts").write_text("export const ok = 1;\n", encoding="utf-8")
+
+            # 1. inspect exits 0 and detects TypeScript hotspots
+            insp = check_code_health.inspect_repository(repo)
+            self.assertEqual(insp["languages"], ["typescript"])
+            self.assertEqual(insp["metrics"]["filesOverLineBudget"], 1)
+            self.assertEqual(insp["metrics"]["functionsOverBudget"], 1)
+            self.assertEqual(self._run_cli(["inspect", "--repo", str(repo)])[0], 0)
+
+            # 2. init --write-ratchet records exact ceilings ONLY for exceeding metrics
+            self.assertEqual(self._run_cli(["init", "--repo", str(repo), "--write-ratchet"])[0], 0)
+            # Refuses overwrite without --force
+            self.assertEqual(self._run_cli(["init", "--repo", str(repo)])[0], 1)
+
+            cfg = json.loads((repo / "code-health.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg["ratchet"]["fileLines"], {"src/legacy.ts": 920})
+            self.assertEqual(cfg["ratchet"]["explicitAnyByFile"], {"src/legacy.ts": 2})
+            self.assertEqual(cfg["ratchet"]["suppressionsByFile"], {"src/legacy.ts": 1})
+            self.assertEqual(
+                cfg["ratchet"]["functions"],
+                {"src/legacy.ts::legacyFn": {"lines": 155, "params": 6}},
+            )
+
+            # 3. verify passes at watermark
+            self.assertEqual(self._run_cli(["verify", "--repo", str(repo)])[0], 0)
+
+            # 4. +1 explicit `any` OR +1 line fails verify, emits remediation, and refuses ratchet update
+            legacy_file.write_text(
+                make_legacy_ts(total_lines=920, fn_lines=155, any_count=3, suppress=True, params=6),
+                encoding="utf-8",
+            )
+            rc_any, _, err_any = self._run_cli(["verify", "--repo", str(repo), "--update-ratchet-down"])
+            self.assertEqual(rc_any, 1)
+            self.assertIn("Remediation:", err_any)
+            legacy_file.write_text(
+                make_legacy_ts(total_lines=921, fn_lines=155, any_count=2, suppress=True, params=6),
+                encoding="utf-8",
+            )
+            self.assertEqual(self._run_cli(["verify", "--repo", str(repo)])[0], 1)
+
+            # 5. Partial refactor -> verify --update-ratchet-down shrinks ceilings & prunes fixed entries without raising others
+            legacy_file.write_text(
+                make_legacy_ts(total_lines=905, fn_lines=120, any_count=1, suppress=False, params=4),
+                encoding="utf-8",
+            )
+            (repo / "src" / "clean.ts").write_text("export const ok = 1;\nexport const ok2 = 2;\n", encoding="utf-8")
+            self.assertEqual(
+                self._run_cli(["verify", "--repo", str(repo), "--update-ratchet-down"])[0],
+                0,
+            )
+            cfg_mid = json.loads((repo / "code-health.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg_mid["ratchet"]["fileLines"], {"src/legacy.ts": 905})
+            self.assertEqual(cfg_mid["ratchet"]["explicitAnyByFile"], {"src/legacy.ts": 1})
+            self.assertEqual(cfg_mid["ratchet"]["suppressionsByFile"], {})
+            self.assertEqual(cfg_mid["ratchet"]["functions"], {})
+
+            # 6. Full refactor below budgets -> prunes all remaining ratchet entries to {}
+            legacy_file.write_text(
+                make_legacy_ts(total_lines=200, fn_lines=30, any_count=0, suppress=False, params=2),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                self._run_cli(["verify", "--repo", str(repo), "--update-ratchet-down"])[0],
+                0,
+            )
+            cfg_clean = json.loads((repo / "code-health.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                cfg_clean["ratchet"],
+                {"fileLines": {}, "explicitAnyByFile": {}, "suppressionsByFile": {}, "functions": {}},
+            )
+
+            # 7. Symlink containment: skip external symlinked source files & reject symlinked config/parent
+            outside_ts = base / "outside_bad.ts"
+            outside_ts.write_text("export const leak: any = 1; // @ts-ignore\n", encoding="utf-8")
+            (repo / "src" / "sym_leak.ts").symlink_to(outside_ts)
+            self.assertEqual(self._run_cli(["verify", "--repo", str(repo)])[0], 0)
+
+            # Dangling symlink at code-health.json must fail init (with and without --force) and verify
+            (repo / "code-health.json").unlink()
+            (repo / "code-health.json").symlink_to(base / "nonexistent-target.json")
+            self.assertEqual(self._run_cli(["init", "--repo", str(repo)])[0], 1)
+            self.assertEqual(self._run_cli(["init", "--repo", str(repo), "--force"])[0], 1)
+            self.assertEqual(self._run_cli(["verify", "--repo", str(repo)])[0], 1)
+
+            # Symlinked parent directory for --config must also be rejected
+            sym_dir = base / "sym_cfg_dir"
+            real_cfg_dir = base / "real_cfg_dir"
+            real_cfg_dir.mkdir()
+            sym_dir.symlink_to(real_cfg_dir, target_is_directory=True)
+            self.assertEqual(
+                self._run_cli(["init", "--repo", str(repo), "--config", str(sym_dir / "code-health.json")])[0],
+                1,
+            )
+
+    def test_redteam_schema_validation_string_globs_and_config_containment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            (repo / "src" / "client").mkdir(parents=True)
+            (repo / "src" / "server").mkdir(parents=True)
+            (repo / "tests").mkdir(parents=True)
+            (repo / ".next").mkdir(parents=True)
+            (repo / "coverage").mkdir(parents=True)
+            (repo / "out").mkdir(parents=True)
+
+            # Ignored build/coverage directories must not be scanned
+            for ignored_dir in (".next", "coverage", "out"):
+                (repo / ignored_dir / "bundle.ts").write_text("export const x: any = 1; // @ts-ignore\n", encoding="utf-8")
+
+            (repo / "src" / "server" / "db.ts").write_text("export const DB = 1;\n", encoding="utf-8")
+            (repo / "src" / "client" / "ui.ts").write_text(
+                'import { DB } from "../server/db";\nexport function f() { eval("1"); return DB; }\n',
+                encoding="utf-8",
+            )
+            (repo / "tests" / "ui.test.ts").write_text('eval("allowed in tests");\n', encoding="utf-8")
+
+            # P0-1: Single-string globs (instead of lists) + `./` and `\` ratchet path normalization
+            string_glob_cfg = {
+                "version": 1,
+                "ignoreGlobs": ["**/.next/**", "**/coverage/**", "**/out/**"],
+                "fileLineExemptGlobs": "tests/**",
+                "layerRules": [
+                    {
+                        "name": "single-str-rule",
+                        "from": "src/client/**",
+                        "forbid": "src/server/**",
+                        "remediation": "Do not import server in client.",
+                    }
+                ],
+                "forbiddenPatterns": [
+                    {
+                        "id": "no-eval",
+                        "globs": "**/*.ts",
+                        "excludeGlobs": "tests/**",
+                        "regex": r"\beval\s*\(",
+                        "remediation": "Never call eval.",
+                    }
+                ],
+                "ratchet": {
+                    "fileLines": {"./src\\client\\ui.ts": 950},
+                    "functions": {"./src\\client\\ui.ts::f": {"lines": 150}},
+                },
+            }
+            merged = check_code_health._merge_config(string_glob_cfg)
+            self.assertIn("src/client/ui.ts", merged["ratchet"]["fileLines"])
+            self.assertIn("src/client/ui.ts::f", merged["ratchet"]["functions"])
+
+            res = check_code_health.verify_repository(repo, config=string_glob_cfg)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["scannedSourceFiles"], 3)
+            matched_rules = [v["rule"] for v in res["violations"]]
+            self.assertEqual(sorted(matched_rules), ["forbidden_pattern", "layer_violation"])
+
+            # P1-4: Strict schema validation rejects malformed configs & invalid regex cleanly with --json
+            invalid_payloads = [
+                {"unknownTop": 1},
+                {"version": 2},
+                {"version": True},
+                {"budgets": {"maxFileLines": True}},
+                {"budgets": {"maxFileLines": 0}},
+                {"budgets": {"unknownBudget": 10}},
+                {"antiBypass": {"trackExplicitAny": 1}},
+                {"antiBypass": {"unknownFlag": True}},
+                {"ratchet": {"fileLines": {"src/a.ts": -1}}},
+                {"ratchet": {"fileLines": {"src/a.ts": True}}},
+                {"ratchet": {"unknownBucket": {}}},
+                {"ratchet": {"functions": {"bad_key_without_sep": {"lines": 10}}}},
+                {"ratchet": {"functions": {"src/a.ts::fn": {"unknownMetric": 10}}}},
+                {"forbiddenPatterns": [{"id": "broken-rx", "regex": "[unclosed"}]},
+            ]
+            cfg_file = repo / "code-health.json"
+            for bad_cfg in invalid_payloads:
+                cfg_file.write_text(json.dumps(bad_cfg), encoding="utf-8")
+                rc, out_json, _ = self._run_cli(["verify", "--repo", str(repo), "--json"])
+                self.assertEqual(rc, 1, f"Expected exit 1 for {bad_cfg}")
+                err_obj = json.loads(out_json)
+                self.assertFalse(err_obj["ok"])
+                self.assertTrue(err_obj["error"])
+
+            # External --config outside repo_root must be rejected
+            ext_cfg = base / "outside-code-health.json"
+            ext_cfg.write_text(json.dumps(check_code_health.default_config()), encoding="utf-8")
+            rc_ext, out_ext, _ = self._run_cli(
+                ["verify", "--repo", str(repo), "--config", str(ext_cfg), "--json"]
+            )
+            self.assertEqual(rc_ext, 1)
+            self.assertIn("must reside within repository root", json.loads(out_ext)["error"])
+
+    def test_redteam_js_ts_regex_vs_division_lexer_and_semicolon_free_asi(self) -> None:
+        # P0-2: `=> /`/.test(s)`, `count++ / total`, `x! / y`, `if (cond) /[/*]/.test(s)`, `!/re/.test(s)`
+        tricky_ts = (
+            "const hasBacktick = (s: string) => /`/.test(s);\n"
+            "export function mathDivs(x: number | null, count: number, total: number, s: string): number {\n"
+            "  let c = count;\n"
+            "  const r1 = c++ / total;\n"
+            "  const r2 = c-- / total;\n"
+            "  const r3 = x! / total;\n"
+            "  const r4 = (r1 + r2) / (r3 || 1);\n"
+            "  if (total > 0) /[/*]/.test(s);\n"
+            "  const neg = !/import/.test(s);\n"
+            "  return neg ? r4 : 0;\n"
+            "}\n"
+            "// Top-level call followed by standalone block must NOT be misparsed as a 6-param method!\n"
+            "mathDivs(1, 2, 3, 'ok');\n"
+            "const passthrough = (a: number, b: number, c: number, d: number, e: number, f: number) => a + f;\n"
+            "passthrough(1, 2, 3, 4, 5, 6)\n"
+            "{\n"
+            "  const blockScoped = 1;\n"
+            "  void blockScoped;\n"
+            "}\n"
+            "// P1-3: 6 flat semicolon-free guard clauses must measure depth == 1, NOT 6!\n"
+            "export function flatAsiGuards(a: number): number {\n"
+            "  if (a === 1) return 10\n"
+            "  if (a === 2) return 20\n"
+            "  if (a === 3) return 30\n"
+            "  if (a === 4) return 40\n"
+            "  if (a === 5) return 50\n"
+            "  if (a === 6) return 60\n"
+            "  return 0\n"
+            "}\n"
+            "// Real violation AFTER all tricky division/regex constructs must still be caught!\n"
+            "export class Store<T extends { id: string }> {\n"
+            "  saveItem(a: T, b: number, c: number, d: number, e: number, f: number) {\n"
+            "    return [a, b, c, d, e, f];\n"
+            "  }\n"
+            "}\n"
+        )
+        fa = check_code_health._analyze_polyglot_file("src/tricky.ts", "typescript", ".ts", tricky_ts)
+        by_sym = {fn.symbol: fn for fn in fa.functions}
+        self.assertIn("mathDivs", by_sym)
+        self.assertIn("flatAsiGuards", by_sym)
+        self.assertEqual(by_sym["flatAsiGuards"].depth, 1)
+        self.assertNotIn("passthrough", [fn.symbol for fn in fa.functions if fn.lines > 2])
+        self.assertIn("Store.saveItem", by_sym)
+        self.assertEqual(by_sym["Store.saveItem"].params, 6)
+
+    def test_redteam_utf8_bom_python_syntax_error_compound_defs_and_exact_elif(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "pkg").mkdir()
+
+            # P0-3: UTF-8 BOM on code-health.json and Python source
+            bom_cfg = "\ufeff" + json.dumps(check_code_health.default_config(), indent=2)
+            (repo / "code-health.json").write_bytes(bom_cfg.encode("utf-8"))
+
+            # Compound-block `def`, `# ruff: noqa`, `# mypy: ignore-errors`, and spoofed `else: \ if`
+            compound_py = (
+                "\ufeffimport sys\n"
+                "# ruff: noqa: F401\n"
+                "# mypy: ignore-errors\n\n"
+                "if sys.platform != 'never':\n"
+                "    def platform_fn(a, b, c, d, e, f):\n"
+                "        try:\n"
+                "            return a\n"
+                "        except:\n"
+                "            pass\n\n"
+                "def spoofed_else_if(a: bool, b: bool) -> int:\n"
+                "\x0c    if a:\n"
+                "        return 1\n"
+                "    else:\n"
+                "     if b:\n"
+                "         return 2\n"
+                "    return 0\n"
+            )
+            (repo / "pkg" / "compound.py").write_bytes(compound_py.encode("utf-8"))
+            fa_comp = check_code_health._analyze_python_file("pkg/compound.py", compound_py)
+            by_sym = {fn.symbol: fn for fn in fa_comp.functions}
+            self.assertIn("platform_fn", by_sym)
+            self.assertEqual(by_sym["platform_fn"].params, 6)
+            # Genuine `elif` would have depth 1; spoofed `else:\n \\\nif b:` MUST have depth 2!
+            self.assertEqual(by_sym["spoofed_else_if"].depth, 2)
+            self.assertEqual(len(fa_comp.suppression_lines), 2)
+            self.assertEqual(len(fa_comp.empty_catch_lines), 1)
+
+            # P0-4: SyntaxError file emits `syntax_error` violation and NEVER wipes existing ratchet entries
+            (repo / "pkg" / "broken.py").write_text("def broken(a, b:\n    pass\n", encoding="utf-8")
+            ver = check_code_health.verify_repository(repo)
+            self.assertFalse(ver["ok"])
+            self.assertTrue(any(v["rule"] == "syntax_error" and v["path"] == "pkg/broken.py" for v in ver["violations"]))
+
+            cfg_with_ratchet = check_code_health.default_config()
+            cfg_with_ratchet["ratchet"]["functions"] = {"pkg/broken.py::broken": {"lines": 200}}
+            cfg_with_ratchet["ratchet"]["fileLines"] = {"pkg/broken.py": 980}
+            analyses = check_code_health.analyze_source_files(repo, ["pkg/broken.py"])
+            tightened, _ = check_code_health.tighten_ratchet_down(analyses, cfg_with_ratchet)
+            self.assertEqual(tightened["functions"], {"pkg/broken.py::broken": {"lines": 200}})
+            self.assertEqual(tightened["fileLines"], {"pkg/broken.py": 980})
+
+    def test_redteam_rust_escapes_nested_comments_cfg_test_scoping_and_polyglot_signatures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            init_git_repo(repo)
+            sub = repo / "packages" / "app"
+            (sub / "src" / "client").mkdir(parents=True)
+            (sub / "src" / "server").mkdir(parents=True)
+            (sub / "go_pkg" / "client").mkdir(parents=True)
+            (sub / "go_pkg" / "server").mkdir(parents=True)
+
+            # JSONC tsconfig.json with comments, trailing commas, and path aliases
+            (sub / "tsconfig.json").write_text(
+                "{\n"
+                "  // JSONC comment\n"
+                '  "compilerOptions": {\n'
+                '    "baseUrl": ".",\n'
+                '    "paths": {\n'
+                '      "@server/*": ["src/server/*"],\n'
+                "    },\n"
+                "  },\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (sub / "src" / "server" / "db.ts").write_text("export const DB = 1;\n", encoding="utf-8")
+
+            # P1-1 & P1-2: TS complex types, paren-less JSX, dynamic backtick import, alias import, expanded `any` & suppressions
+            adv_tsx = (
+                "export const A = 1\n"
+                'import { DB } from "@server/db"\n'
+                "async function dynLoad() {\n"
+                "  return import(`../server/db`)\n"
+                "}\n"
+                "/**\n"
+                " * Multiline JSDoc\n"
+                " * @ts-ignore\n"
+                " */\n"
+                "// oxlint-disable-next-line no-explicit-any\n"
+                "// @ts-nocheck\n"
+                "type LooseAlias = any;\n"
+                "export type MapAny = Record<string, any>;\n"
+                "export type ArrAny = Promise<any[]>;\n"
+                "export type TupAny = [string, any];\n"
+                "const anyValue = 'anyone';\n"
+                "void Promise.any([Promise.resolve(anyValue), dynLoad()]);\n"
+                "export function retArr<T extends { id: string; n: number }>(a: T, b: number, c: number, d: number, e: number, f: number): { id: string }[] {\n"
+                "  void [b, c, d, e, f, DB];\n"
+                "  return [{ id: a.id }];\n"
+                "}\n"
+                "export const retFn = (a: number, b: number, c: number, d: number, e: number, f: number): (x: number) => number => {\n"
+                "  return (x: number) => a + b + c + d + e + f + x;\n"
+                "};\n"
+                "export const InlineComp: React.FC<{ a: string; b: number }> = (p1, p2, p3, p4, p5, p6) => <div><span>{String(p1)}{String(p6)}</span></div>;\n"
+            )
+            (sub / "src" / "client" / "View.tsx").write_text(adv_tsx, encoding="utf-8")
+
+            # Go spaceless `import _"..."`, `//lint:ignore`, `interface { ... }` return type, and `Receiver.Method` qualification
+            (sub / "go.mod").write_text("\ufeffmodule example.com/sub\n\ngo 1.22\n", encoding="utf-8")
+            (sub / "go_pkg" / "server" / "s.go").write_text("package server\n", encoding="utf-8")
+            (sub / "go_pkg" / "client" / "c.go").write_text(
+                "package client\n\n"
+                'import _"example.com/sub/go_pkg/server"\n\n'
+                "//lint:ignore U1000 keep\n"
+                "type Transport struct{}\n\n"
+                "func (t *Transport) Call(a, b, c, d, e, f int) interface { Close() error } {\n"
+                "\treturn nil\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            # P0-5: Rust `'\\'` escape, nested `/* /* */ */` block comments, `cr#"..."#`, item-scoped `#[cfg(test)]`, `[u8; 32]`, `impl` qualification
+            adv_rs = (
+                "/* Outer comment /* nested inner val.unwrap() #[allow(dead_code)] */ still in outer val.unwrap() */\n"
+                'const C_RAW: &core::ffi::CStr = cr#"val.unwrap() #[allow(dead_code)]"#;\n'
+                "#[cfg_attr(not(test), allow(dead_code))]\n"
+                "pub struct Engine;\n\n"
+                "#[cfg(test)]\n"
+                "fn test_only_helper() {\n"
+                "    let x: Option<i32> = Some(1);\n"
+                "    let _ = x.unwrap();\n"
+                "}\n\n"
+                "impl Engine {\n"
+                "    pub fn digest(&self, a: u8, b: u8, c: u8, d: u8, e: u8, f: u8) -> [u8; 32] {\n"
+                "        let slash = '\\\\';\n"
+                '        let label = "quote_sync";\n'
+                "        let opt: Option<u8> = Some(a);\n"
+                "        let v = opt.unwrap();\n"
+                "        let _ = (slash, label, C_RAW, b, c, d, e, f, v);\n"
+                "        [0u8; 32]\n"
+                "    }\n"
+                "}\n"
+            )
+            (sub / "src" / "lib.rs").write_text(adv_rs, encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+
+            # P2-3: Monorepo subdirectory inspect via `git -C <sub> ls-files` + new metrics
+            insp = check_code_health.inspect_repository(sub)
+            self.assertEqual(insp["languages"], ["typescript", "go", "rust"])
+            self.assertEqual(insp["metrics"]["rustUnwrapCount"], 1)
+            self.assertIn("emptyCatchCount", insp["metrics"])
+
+            cfg = check_code_health.default_config()
+            cfg["antiBypass"]["forbidRustUnwrap"] = True
+            cfg["layerRules"] = [
+                {"name": "ts-no-server", "from": "src/client/**", "forbid": "src/server/**"},
+                {"name": "go-no-server", "from": "go_pkg/client/**", "forbid": "go_pkg/server/**"},
+            ]
+            ver = check_code_health.verify_repository(sub, config=cfg)
+            self.assertFalse(ver["ok"])
+
+            by_file: dict[str, list[dict]] = {}
+            for v in ver["violations"]:
+                by_file.setdefault(v["path"], []).append(v)
+
+            # View.tsx: line 2 `@server/db` + line 4 `` `../server/db` `` layer violations, 4 explicit anys (0 on Promise.any/anyValue), 3 suppressions, 3 6-param functions
+            tsx_v = by_file["src/client/View.tsx"]
+            tsx_layers = [v["line"] for v in tsx_v if v["rule"] == "layer_violation"]
+            self.assertEqual(tsx_layers, [2, 4])
+            self.assertTrue(any(v["rule"] == "explicit_any_ratchet" and v["actual"] == 4 for v in tsx_v))
+            self.assertTrue(any(v["rule"] == "suppression_ratchet" and v["actual"] == 3 for v in tsx_v))
+            tsx_param_syms = {v["symbol"] for v in tsx_v if v["rule"] == "max_positional_params"}
+            self.assertEqual(tsx_param_syms, {"retArr", "retFn", "InlineComp"})
+
+            # Go: spaceless `import _"..."` caught, `//lint:ignore` caught, `Transport.Call` qualified & 6 params caught
+            go_v = by_file["go_pkg/client/c.go"]
+            self.assertTrue(any(v["rule"] == "layer_violation" for v in go_v))
+            self.assertTrue(any(v["rule"] == "suppression_ratchet" for v in go_v))
+            self.assertTrue(any(v["rule"] == "max_positional_params" and v["symbol"] == "Transport.Call" for v in go_v))
+
+            # Rust: production .unwrap() AFTER #[cfg(test)] item caught (exactly 1!), cfg_attr allow caught, Engine.digest qualified & 6 params caught
+            rs_v = by_file["src/lib.rs"]
+            rs_unwraps = [v for v in rs_v if v["rule"] == "rust_unwrap"]
+            self.assertEqual(len(rs_unwraps), 1)
+            self.assertTrue(any(v["rule"] == "suppression_ratchet" and v["actual"] == 1 for v in rs_v))
+            self.assertTrue(any(v["rule"] == "max_positional_params" and v["symbol"] == "Engine.digest" for v in rs_v))
 
 
 if __name__ == "__main__":
