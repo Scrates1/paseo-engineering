@@ -161,26 +161,9 @@
       "skills/release-engineering/scripts/release_tool.py::_yaml_read_or_update": {
         "branches": 41
       },
-      "skills/release-engineering/scripts/release_tool.py::inspect_repository": {
-        "lines": 459,
-        "branches": 161
-      },
       "skills/release-engineering/scripts/release_tool.py::load_release_config": {
         "lines": 160,
         "branches": 51
-      },
-      "skills/release-engineering/scripts/release_tool.py::prepare_release_files": {
-        "lines": 211,
-        "branches": 58
-      },
-      "skills/release-engineering/scripts/release_tool.py::verify_release_metadata": {
-        "lines": 318,
-        "depth": 7,
-        "branches": 91
-      },
-      "skills/repo-hardening/scripts/sync_branch_rules.py::apply_github_rulesets": {
-        "lines": 286,
-        "branches": 42
       },
       "skills/repo-hardening/scripts/sync_branch_rules.py::audit_repository_hardening": {
         "lines": 178,

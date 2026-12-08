@@ -1504,6 +1504,220 @@ def build_manual_fallback_guide(
     }
 
 
+def _resolve_apply_checks(
+    *,
+    repo_slug: str,
+    default_branch: str,
+    ref: str,
+    mode: str,
+    audit_report: dict[str, Any],
+    explicit_checks: list[str] | None,
+    approvals: int | None,
+    allow_unverified_checks: bool,
+    dry_run: bool,
+    token: str,
+    api_base: str,
+    api_caller: Any,
+    static_names: list[str],
+    display_check_names: list[str],
+    has_unexpanded_dynamic: bool,
+    has_codeowners: bool,
+    planned_rulesets: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Resolve live-verified required checks for ``apply_github_rulesets``.
+
+    Returns ``(verified_checks, early_result)``; when ``early_result`` is not None
+    the caller must return it unchanged (manual fallback, dry-run preview, or refusal).
+    """
+    live_check_res = resolve_and_verify_live_checks(
+        repo_slug=repo_slug,
+        ref=ref or default_branch,
+        audit_report=audit_report,
+        explicit_checks=explicit_checks,
+        token=token,
+        api_base=api_base,
+        api_caller=api_caller,
+    )
+
+    if not live_check_res["ok"]:
+        if not dry_run and live_check_res.get("httpStatus") in (401, 403) and not allow_unverified_checks:
+            guide = build_manual_fallback_guide(
+                provider="github",
+                repo_slug=repo_slug,
+                default_branch=default_branch,
+                mode=mode,
+                check_names=display_check_names,
+                reason=live_check_res["error"],
+                secret=token,
+            )
+            guide["ok"] = True
+            guide["plannedRulesets"] = planned_rulesets
+            return [], guide
+
+        if not allow_unverified_checks:
+            if dry_run:
+                preview_checks = live_check_res["checks"] or [
+                    {"context": n, "integration_id": GITHUB_ACTIONS_APP_ID} for n in static_names
+                ]
+                safety_rs, ci_rs = build_two_layer_rulesets(
+                    mode=mode,
+                    required_checks=preview_checks,
+                    approvals=approvals,
+                    has_codeowners=has_codeowners,
+                )
+                return [], {
+                    "ok": True,
+                    "applied": False,
+                    "dryRun": True,
+                    "warning": live_check_res["error"],
+                    "repoSlug": repo_slug,
+                    "defaultBranch": default_branch,
+                    "mode": mode,
+                    "requiredChecks": [c["context"] for c in preview_checks],
+                    "rulesets": [safety_rs, ci_rs],
+                }
+            return [], {
+                "ok": False,
+                "applied": False,
+                "error": live_check_res["error"],
+                "failedOrMissingChecks": live_check_res["failedOrMissing"],
+            }
+
+    verified_checks = live_check_res["checks"]
+    if allow_unverified_checks:
+        unresolved_expr = [
+            c["context"]
+            for c in verified_checks
+            if EXPR_RE.search(c["context"])
+        ]
+        if unresolved_expr or (not verified_checks and has_unexpanded_dynamic):
+            return [], {
+                "ok": False,
+                "applied": False,
+                "error": (
+                    "Refusing --allow-unverified-checks with unexpanded matrix/dynamic/reusable jobs; "
+                    "pass explicit --check <expanded-name> flags instead."
+                ),
+            }
+        if not verified_checks and static_names:
+            verified_checks = [
+                {"context": n, "integration_id": GITHUB_ACTIONS_APP_ID} for n in static_names
+            ]
+    return verified_checks, None
+
+
+def _upsert_two_layer_rulesets(
+    *,
+    repo_slug: str,
+    default_branch: str,
+    mode: str,
+    safety_rs: dict[str, Any],
+    ci_rs: dict[str, Any],
+    verified_checks: list[dict[str, Any]],
+    token: str,
+    api_base: str,
+    api_caller: Any,
+) -> dict[str, Any]:
+    """Create/update the two repository rulesets and read back effective branch rules."""
+    check_names = [c["context"] for c in verified_checks]
+    st_list, existing_list, list_err = _paginate_github_items(
+        api_caller,
+        f"/repos/{repo_slug}/rulesets?includes_parents=false",
+        list_key=None,
+        token=token,
+        api_base=api_base,
+    )
+    if st_list in (401, 403, 404):
+        msg = list_err.get("message", f"HTTP {st_list}") if isinstance(list_err, dict) else f"HTTP {st_list}"
+        guide = build_manual_fallback_guide(
+            provider="github",
+            repo_slug=repo_slug,
+            default_branch=default_branch,
+            mode=mode,
+            check_names=check_names,
+            reason=f"GitHub Rulesets API returned HTTP {st_list} ({msg}).",
+            secret=token,
+        )
+        guide["ok"] = True
+        guide["plannedRulesets"] = [safety_rs, ci_rs]
+        return guide
+    if st_list != 200:
+        return {
+            "ok": False,
+            "applied": False,
+            "error": f"Unexpected response listing rulesets: HTTP {st_list}",
+        }
+
+    existing_by_name = {
+        str(item.get("name") or ""): item.get("id")
+        for item in existing_list
+        if isinstance(item, dict)
+        and item.get("id") is not None
+        and item.get("source_type") in (None, "", "Repository")
+    }
+
+    operations: list[dict[str, Any]] = []
+    for payload in (safety_rs, ci_rs):
+        rname = payload["name"]
+        existing_id = existing_by_name.get(rname)
+        if existing_id is not None:
+            method, path, action = "PUT", f"/repos/{repo_slug}/rulesets/{existing_id}", "updated"
+        else:
+            method, path, action = "POST", f"/repos/{repo_slug}/rulesets", "created"
+        st_op, res_op = api_caller(method, path, token=token, api_base=api_base, payload=payload)
+        msg = res_op.get("message", f"HTTP {st_op}") if isinstance(res_op, dict) else f"HTTP {st_op}"
+
+        if st_op in (401, 403) and not operations:
+            guide = build_manual_fallback_guide(
+                provider="github",
+                repo_slug=repo_slug,
+                default_branch=default_branch,
+                mode=mode,
+                check_names=check_names,
+                reason=f"GitHub Rulesets write returned HTTP {st_op} ({msg}).",
+                secret=token,
+            )
+            guide["ok"] = True
+            guide["plannedRulesets"] = [safety_rs, ci_rs]
+            return guide
+        if st_op not in (200, 201):
+            return {
+                "ok": False,
+                "applied": bool(operations),
+                "operations": operations,
+                "error": f"Failed to upsert ruleset '{rname}': HTTP {st_op} ({_redact_text(str(msg), secret=token)})",
+            }
+        operations.append({
+            "name": rname,
+            "id": res_op.get("id", existing_id) if isinstance(res_op, dict) else existing_id,
+            "action": action,
+        })
+
+    encoded_branch = urllib.parse.quote(default_branch, safe="")
+    st_eff, eff_rules = api_caller(
+        "GET",
+        f"/repos/{repo_slug}/rules/branches/{encoded_branch}",
+        token=token,
+        api_base=api_base,
+    )
+    effective_types = (
+        [r.get("type") for r in eff_rules if isinstance(r, dict)]
+        if st_eff == 200 and isinstance(eff_rules, list)
+        else []
+    )
+
+    return {
+        "ok": True,
+        "applied": True,
+        "repoSlug": repo_slug,
+        "defaultBranch": default_branch,
+        "mode": mode,
+        "requiredChecks": check_names,
+        "operations": operations,
+        "effectiveRuleTypes": effective_types,
+    }
+
+
 def apply_github_rulesets(
     *,
     repo_slug: str,
@@ -1586,80 +1800,27 @@ def apply_github_rulesets(
         guide["plannedRulesets"] = [preview_safety, preview_ci]
         return guide
 
-    live_check_res = resolve_and_verify_live_checks(
+    verified_checks, early_result = _resolve_apply_checks(
         repo_slug=repo_slug,
-        ref=ref or default_branch,
+        default_branch=default_branch,
+        ref=ref,
+        mode=mode,
         audit_report=audit_report,
         explicit_checks=explicit_checks,
+        approvals=approvals,
+        allow_unverified_checks=allow_unverified_checks,
+        dry_run=dry_run,
         token=token,
         api_base=api_base,
         api_caller=api_caller,
+        static_names=static_names,
+        display_check_names=display_check_names,
+        has_unexpanded_dynamic=has_unexpanded_dynamic,
+        has_codeowners=has_codeowners,
+        planned_rulesets=[preview_safety, preview_ci],
     )
-
-    if not live_check_res["ok"]:
-        if not dry_run and live_check_res.get("httpStatus") in (401, 403) and not allow_unverified_checks:
-            guide = build_manual_fallback_guide(
-                provider="github",
-                repo_slug=repo_slug,
-                default_branch=default_branch,
-                mode=mode,
-                check_names=display_check_names,
-                reason=live_check_res["error"],
-                secret=token,
-            )
-            guide["ok"] = True
-            guide["plannedRulesets"] = [preview_safety, preview_ci]
-            return guide
-
-        if not allow_unverified_checks:
-            if dry_run:
-                preview_checks = live_check_res["checks"] or [
-                    {"context": n, "integration_id": GITHUB_ACTIONS_APP_ID} for n in static_names
-                ]
-                safety_rs, ci_rs = build_two_layer_rulesets(
-                    mode=mode,
-                    required_checks=preview_checks,
-                    approvals=approvals,
-                    has_codeowners=has_codeowners,
-                )
-                return {
-                    "ok": True,
-                    "applied": False,
-                    "dryRun": True,
-                    "warning": live_check_res["error"],
-                    "repoSlug": repo_slug,
-                    "defaultBranch": default_branch,
-                    "mode": mode,
-                    "requiredChecks": [c["context"] for c in preview_checks],
-                    "rulesets": [safety_rs, ci_rs],
-                }
-            return {
-                "ok": False,
-                "applied": False,
-                "error": live_check_res["error"],
-                "failedOrMissingChecks": live_check_res["failedOrMissing"],
-            }
-
-    verified_checks = live_check_res["checks"]
-    if allow_unverified_checks:
-        unresolved_expr = [
-            c["context"]
-            for c in verified_checks
-            if EXPR_RE.search(c["context"])
-        ]
-        if unresolved_expr or (not verified_checks and has_unexpanded_dynamic):
-            return {
-                "ok": False,
-                "applied": False,
-                "error": (
-                    "Refusing --allow-unverified-checks with unexpanded matrix/dynamic/reusable jobs; "
-                    "pass explicit --check <expanded-name> flags instead."
-                ),
-            }
-        if not verified_checks and static_names:
-            verified_checks = [
-                {"context": n, "integration_id": GITHUB_ACTIONS_APP_ID} for n in static_names
-            ]
+    if early_result is not None:
+        return early_result
 
     safety_rs, ci_rs = build_two_layer_rulesets(
         mode=mode,
@@ -1680,116 +1841,17 @@ def apply_github_rulesets(
             "rulesets": [safety_rs, ci_rs],
         }
 
-    st_list, existing_list, list_err = _paginate_github_items(
-        api_caller,
-        f"/repos/{repo_slug}/rulesets?includes_parents=false",
-        list_key=None,
+    return _upsert_two_layer_rulesets(
+        repo_slug=repo_slug,
+        default_branch=default_branch,
+        mode=mode,
+        safety_rs=safety_rs,
+        ci_rs=ci_rs,
+        verified_checks=verified_checks,
         token=token,
         api_base=api_base,
+        api_caller=api_caller,
     )
-    if st_list in (401, 403, 404):
-        msg = list_err.get("message", f"HTTP {st_list}") if isinstance(list_err, dict) else f"HTTP {st_list}"
-        guide = build_manual_fallback_guide(
-            provider="github",
-            repo_slug=repo_slug,
-            default_branch=default_branch,
-            mode=mode,
-            check_names=[c["context"] for c in verified_checks],
-            reason=f"GitHub Rulesets API returned HTTP {st_list} ({msg}).",
-            secret=token,
-        )
-        guide["ok"] = True
-        guide["plannedRulesets"] = [safety_rs, ci_rs]
-        return guide
-    if st_list != 200:
-        return {
-            "ok": False,
-            "applied": False,
-            "error": f"Unexpected response listing rulesets: HTTP {st_list}",
-        }
-
-    existing_by_name = {
-        str(item.get("name") or ""): item.get("id")
-        for item in existing_list
-        if isinstance(item, dict)
-        and item.get("id") is not None
-        and item.get("source_type") in (None, "", "Repository")
-    }
-
-    operations: list[dict[str, Any]] = []
-    for payload in (safety_rs, ci_rs):
-        rname = payload["name"]
-        existing_id = existing_by_name.get(rname)
-        if existing_id is not None:
-            st_op, res_op = api_caller(
-                "PUT",
-                f"/repos/{repo_slug}/rulesets/{existing_id}",
-                token=token,
-                api_base=api_base,
-                payload=payload,
-            )
-            action = "updated"
-        else:
-            st_op, res_op = api_caller(
-                "POST",
-                f"/repos/{repo_slug}/rulesets",
-                token=token,
-                api_base=api_base,
-                payload=payload,
-            )
-            action = "created"
-
-        if st_op in (401, 403) and not operations:
-            msg = res_op.get("message", f"HTTP {st_op}") if isinstance(res_op, dict) else f"HTTP {st_op}"
-            guide = build_manual_fallback_guide(
-                provider="github",
-                repo_slug=repo_slug,
-                default_branch=default_branch,
-                mode=mode,
-                check_names=[c["context"] for c in verified_checks],
-                reason=f"GitHub Rulesets write returned HTTP {st_op} ({msg}).",
-                secret=token,
-            )
-            guide["ok"] = True
-            guide["plannedRulesets"] = [safety_rs, ci_rs]
-            return guide
-        if st_op not in (200, 201):
-            msg = res_op.get("message", f"HTTP {st_op}") if isinstance(res_op, dict) else f"HTTP {st_op}"
-            return {
-                "ok": False,
-                "applied": bool(operations),
-                "operations": operations,
-                "error": f"Failed to upsert ruleset '{rname}': HTTP {st_op} ({_redact_text(str(msg), secret=token)})",
-            }
-        operations.append({
-            "name": rname,
-            "id": res_op.get("id", existing_id) if isinstance(res_op, dict) else existing_id,
-            "action": action,
-        })
-
-    encoded_branch = urllib.parse.quote(default_branch, safe="")
-    st_eff, eff_rules = api_caller(
-        "GET",
-        f"/repos/{repo_slug}/rules/branches/{encoded_branch}",
-        token=token,
-        api_base=api_base,
-    )
-    effective_types = (
-        [r.get("type") for r in eff_rules if isinstance(r, dict)]
-        if st_eff == 200 and isinstance(eff_rules, list)
-        else []
-    )
-
-    return {
-        "ok": True,
-        "applied": True,
-        "repoSlug": repo_slug,
-        "defaultBranch": default_branch,
-        "mode": mode,
-        "requiredChecks": [c["context"] for c in verified_checks],
-        "operations": operations,
-        "effectiveRuleTypes": effective_types,
-    }
 
 
 # ---------------------------------------------------------------------------
