@@ -1,0 +1,190 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify Release Tag, Skills & Tests (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify release metadata & CHANGELOG.md against tag
+        run: python3 -B skills/release-engineering/scripts/release_tool.py verify --repo . --tag "$GITHUB_REF_NAME"
+
+      - name: Privacy & secret leak scan
+        run: python3 -B skills/repo-hardening/scripts/check_privacy.py --repo .
+
+      - name: CI workflow & governance security audit
+        run: python3 -B skills/repo-hardening/scripts/sync_branch_rules.py audit --repo .
+
+      - name: Architectural layers, complexity & code-health ratchet check
+        run: python3 -B skills/repo-hardening/scripts/check_code_health.py verify --repo .
+
+      - name: Bilingual README & showcase verification
+        run: python3 -B skills/oss-showcase/scripts/verify_showcase.py --repo .
+
+      - name: Run unit, E2E & AST hygiene test suite
+        run: python3 -B -m unittest discover -s tests -p "test_*.py" -v
+
+  verify-windows:
+    name: Verify Release Tag & Tests (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify release metadata & CHANGELOG.md against tag (Windows)
+        run: python -B skills/release-engineering/scripts/release_tool.py verify --repo . --tag "$env:GITHUB_REF_NAME"
+
+      - name: Run unit, E2E & AST hygiene test suite (Windows)
+        run: python -B -m unittest discover -s tests -p "test_*.py" -v
+
+  publish:
+    name: Package, Attest & Publish Release
+    needs: [verify, verify-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Extract release metadata & notes
+        run: >-
+          python3 -B skills/release-engineering/scripts/release_tool.py verify
+          --repo .
+          --tag "${GITHUB_REF_NAME}"
+          --write-notes "${RUNNER_TEMP}/release-notes.md"
+          --github-env "${GITHUB_ENV}"
+
+      - name: Build clean release archive & verify purity
+        run: |
+          archive="paseo-engineering-${RELEASE_VERSION}.zip"
+          prefix="paseo-engineering-${RELEASE_VERSION}"
+          git archive --format=zip --prefix="${prefix}/" --output="${archive}" HEAD
+          python3 -B - "${archive}" "${prefix}" <<'PY'
+          import re, subprocess, sys, zipfile
+          archive, prefix = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(archive) as zf:
+              names = set(zf.namelist())
+          tracked = subprocess.run(
+              ["git", "ls-files", "-z"], check=True, capture_output=True, text=True
+          ).stdout.split("\0")
+          shipped = sorted(
+              rel for rel in tracked
+              if rel.startswith(("skills/", "profiles/"))
+              or rel in ("VERSION", "CHANGELOG.md", "LICENSE", "scripts/install.py")
+              or re.fullmatch(r"README[^/]*\.md", rel)
+              or re.fullmatch(r"profiles[^/]*\.json", rel)
+          )
+          skill_files = [rel for rel in shipped if rel.startswith("skills/")]
+          assert len(skill_files) >= 4, f"Too few tracked skill files: {skill_files}"
+          for rel in shipped:
+              assert f"{prefix}/{rel}" in names, f"Missing required archive entry: {prefix}/{rel}"
+          forbidden_prefixes = [
+              f"{prefix}/.github/",
+              f"{prefix}/tests/",
+          ]
+          forbidden_exact = {
+              f"{prefix}/.editorconfig",
+              f"{prefix}/.gitattributes",
+              f"{prefix}/.gitignore",
+              f"{prefix}/AGENTS.md",
+              f"{prefix}/CONTRIBUTING.md",
+              f"{prefix}/code-health.json",
+              f"{prefix}/release.config.json",
+          }
+          for name in names:
+              assert name not in forbidden_exact, f"Forbidden dev file in release archive: {name}"
+              for bad in forbidden_prefixes:
+                  assert not name.startswith(bad), f"Forbidden dev entry in release archive: {name}"
+          print(f"Archive verified cleanly ({len(names)} entries, {len(shipped)} required files).")
+          PY
+          sha256sum "${archive}" > "${archive}.sha256"
+          sha256sum -c "${archive}.sha256"
+          echo "RELEASE_ARCHIVE=${archive}" >> "${GITHUB_ENV}"
+
+      - name: Generate SLSA build provenance attestation
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ env.RELEASE_ARCHIVE }}
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" \
+              "${RELEASE_ARCHIVE}" \
+              "${RELEASE_ARCHIVE}.sha256" \
+              --clobber
+            edit_args=(
+              "${GITHUB_REF_NAME}"
+              --notes-file "${RUNNER_TEMP}/release-notes.md"
+              --title "${RELEASE_TITLE}"
+            )
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              edit_args+=(--prerelease)
+            else
+              edit_args+=(--prerelease=false --latest)
+            fi
+            gh release edit "${edit_args[@]}"
+          else
+            create_args=(
+              "${GITHUB_REF_NAME}"
+              "${RELEASE_ARCHIVE}"
+              "${RELEASE_ARCHIVE}.sha256"
+              --verify-tag
+              --notes-file "${RUNNER_TEMP}/release-notes.md"
+              --title "${RELEASE_TITLE}"
+            )
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              create_args+=(--prerelease)
+            else
+              create_args+=(--latest)
+            fi
+            gh release create "${create_args[@]}"
+          fi
+
+      - name: Verify published release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release view "${GITHUB_REF_NAME}" --json tagName,isPrerelease,assets

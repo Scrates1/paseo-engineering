@@ -70,6 +70,15 @@ FORBIDDEN_TOKEN_SHA256 = {
 TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{3,}")
 
 
+def _load_release_tool():
+    script = REPO_ROOT / "skills" / "release-engineering" / "scripts" / "release_tool.py"
+    spec = importlib.util.spec_from_file_location("repo_release_tool", str(script))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def scan_text_violations(text: str) -> list[str]:
     hits: list[str] = []
     for pat in FORBIDDEN_PATTERNS:
@@ -481,6 +490,88 @@ class RepoValidationTest(unittest.TestCase):
         spec.loader.exec_module(mod)
         report = mod.verify_repository(REPO_ROOT)
         self.assertTrue(report["ok"], f"Code health violations: {report['violations']}")
+
+    def test_release_pipeline_files_and_export_ignore_contract(self) -> None:
+        for rel in ("VERSION", "CHANGELOG.md", "release.config.json", ".github/workflows/release.yml"):
+            self.assertTrue((REPO_ROOT / rel).is_file(), f"Missing release pipeline file: {rel}")
+
+        gitattributes = (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
+        self.assertRegex(gitattributes, r"(?m)^release\.config\.json export-ignore$")
+        self.assertNotIn("scripts export-ignore", gitattributes)
+        self.assertNotRegex(gitattributes, r"(?m)^/?scripts(?:/\S*)?\s+export-ignore\b")
+
+        release_wf = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        for needle in (
+            'tags:\n      - "v*"',
+            "cancel-in-progress: false",
+            "needs: [verify, verify-windows]",
+            'release_tool.py verify --repo . --tag "$GITHUB_REF_NAME"',
+            'release_tool.py verify --repo . --tag "$env:GITHUB_REF_NAME"',
+            "actions/attest-build-provenance@",
+            '"git", "ls-files", "-z"',
+            '"scripts/install.py"',
+            'f"{prefix}/release.config.json"',
+        ):
+            self.assertIn(needle, release_wf, f"release.yml missing: {needle}")
+        self.assertNotIn("setup-node", release_wf)
+        self.assertNotIn('f"{prefix}/scripts/"', release_wf)
+
+        ci_wf = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertEqual(ci_wf.count("release_tool.py verify --repo ."), 2)
+        self.assertIn('"paseo-engineering/release.config.json"', ci_wf)
+        self.assertIn('"git", "ls-files", "-z"', ci_wf)
+
+    def test_self_repo_release_metadata_tracks_version_file(self) -> None:
+        release_tool = _load_release_tool()
+        version = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", version)
+        self.assertIsNotNone(match, f"VERSION must be a stable X.Y.Z SemVer, got {version!r}")
+        assert match is not None
+
+        for tag in ("", f"v{version}", f"v{version}-rc.1"):
+            with self.subTest(tag=tag):
+                res = release_tool.verify_release_metadata(REPO_ROOT, tag=tag)
+                self.assertTrue(res["ok"], f"Self-repo release verify failed for {tag!r}: {res['errors']}")
+                self.assertEqual(res["version"], version)
+                self.assertTrue(res["changelog"] and res["changelog"]["body"].strip())
+                self.assertEqual(res["config"]["projectName"], "Paseo Engineering")
+                self.assertEqual(res["config"]["repoSlug"], "Scrates1/paseo-engineering")
+                self.assertEqual(res["config"]["archivePrefix"], "paseo-engineering")
+                self.assertEqual(res["config"]["prereleaseMode"], "tag-only")
+                self.assertEqual(res["releaseInfo"]["isPrerelease"], tag.endswith("-rc.1"))
+
+        wrong_tag = f"v{int(match.group(1)) + 1}.0.0"
+        wrong = release_tool.verify_release_metadata(REPO_ROOT, tag=wrong_tag)
+        self.assertFalse(wrong["ok"], f"Mismatched tag {wrong_tag} must fail against VERSION {version}")
+
+        insp = release_tool.inspect_repository(REPO_ROOT)
+        self.assertTrue(insp["hasReleaseConfig"])
+        self.assertEqual(insp["detectedPrimaryVersion"], version)
+        self.assertTrue(insp["workflows"]["hasReleaseWorkflow"])
+        self.assertTrue(insp["workflows"]["hasSlsaProvenance"])
+        self.assertEqual(insp["workflows"]["unpinnedActionCount"], 0)
+
+    def test_cross_locale_profiles_key_set_technical_fields_and_skill_path_parity(self) -> None:
+        en = json.loads((REPO_ROOT / "profiles.json").read_text(encoding="utf-8"))
+        zh = json.loads((REPO_ROOT / "profiles.zh-CN.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(en.keys()), set(zh.keys()))
+        for key in ("version", "enable_paseo_tools", "skill_targets"):
+            self.assertEqual(en[key], zh[key], f"Top-level technical field drift: {key}")
+
+        self.assertEqual(len(en["profiles"]), len(zh["profiles"]))
+        localized = ("name", "notes")
+        for en_p, zh_p in zip(en["profiles"], zh["profiles"]):
+            with self.subTest(profile=en_p.get("id")):
+                self.assertEqual(set(en_p.keys()), set(zh_p.keys()))
+                for key in en_p:
+                    if key not in localized:
+                        self.assertEqual(en_p[key], zh_p[key], f"Technical field drift on '{key}'")
+
+        skill_path_re = re.compile(r"\{\{SKILL_PATH:([A-Za-z0-9._-]+)\}\}")
+        en_skills = set(skill_path_re.findall(en["append_system_prompt"]))
+        zh_skills = set(skill_path_re.findall(zh["append_system_prompt"]))
+        self.assertTrue(en_skills)
+        self.assertEqual(en_skills, zh_skills)
 
 
 if __name__ == "__main__":

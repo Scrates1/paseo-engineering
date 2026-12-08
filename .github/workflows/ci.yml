@@ -44,6 +44,9 @@ jobs:
       - name: Inspect repository release metadata shape
         run: python3 -B skills/release-engineering/scripts/release_tool.py inspect --repo .
 
+      - name: Verify release metadata & CHANGELOG.md alignment
+        run: python3 -B skills/release-engineering/scripts/release_tool.py verify --repo .
+
       - name: Run unit, E2E & AST hygiene test suite
         run: python3 -B -m unittest discover -s tests -p "test_*.py" -v
 
@@ -52,29 +55,23 @@ jobs:
           archive="${RUNNER_TEMP}/paseo-engineering-check.zip"
           git archive --format=zip --prefix="paseo-engineering/" --output="${archive}" HEAD
           python3 -B - "${archive}" <<'PY'
-          import sys, zipfile
+          import re, subprocess, sys, zipfile
           with zipfile.ZipFile(sys.argv[1]) as zf:
               names = set(zf.namelist())
-          required = [
-              "paseo-engineering/LICENSE",
-              "paseo-engineering/README.md",
-              "paseo-engineering/README.zh-CN.md",
-              "paseo-engineering/profiles.json",
-              "paseo-engineering/profiles.zh-CN.json",
-              "paseo-engineering/profiles/paseo-profiles.en.json",
-              "paseo-engineering/profiles/paseo-profiles.zh-CN.json",
-              "paseo-engineering/scripts/install.py",
-              "paseo-engineering/skills/paseo-engineering/SKILL.md",
-              "paseo-engineering/skills/paseo-engineering/scripts/flow.py",
-              "paseo-engineering/skills/repo-hardening/SKILL.md",
-              "paseo-engineering/skills/repo-hardening/scripts/check_privacy.py",
-              "paseo-engineering/skills/repo-hardening/scripts/check_code_health.py",
-              "paseo-engineering/skills/repo-hardening/scripts/sync_branch_rules.py",
-              "paseo-engineering/skills/oss-showcase/SKILL.md",
-              "paseo-engineering/skills/release-engineering/SKILL.md",
-              "paseo-engineering/skills/release-engineering/scripts/release_tool.py",
-          ]
-          for item in required:
+          tracked = subprocess.run(
+              ["git", "ls-files", "-z"], check=True, capture_output=True, text=True
+          ).stdout.split("\0")
+          shipped = sorted(
+              rel for rel in tracked
+              if rel.startswith(("skills/", "profiles/"))
+              or rel in ("VERSION", "CHANGELOG.md", "LICENSE", "scripts/install.py")
+              or re.fullmatch(r"README[^/]*\.md", rel)
+              or re.fullmatch(r"profiles[^/]*\.json", rel)
+          )
+          skill_files = [rel for rel in shipped if rel.startswith("skills/")]
+          assert len(skill_files) >= 4, f"Too few tracked skill files: {skill_files}"
+          for rel in shipped:
+              item = f"paseo-engineering/{rel}"
               assert item in names, f"Missing required archive entry: {item}"
           forbidden_prefixes = [
               "paseo-engineering/.github/",
@@ -87,12 +84,13 @@ jobs:
               "paseo-engineering/AGENTS.md",
               "paseo-engineering/CONTRIBUTING.md",
               "paseo-engineering/code-health.json",
+              "paseo-engineering/release.config.json",
           }
           for name in names:
               assert name not in forbidden_exact, f"Forbidden dev entry leaked into archive: {name}"
               for bad in forbidden_prefixes:
                   assert not name.startswith(bad), f"Forbidden dev entry leaked into archive: {name}"
-          print(f"Archive verified cleanly ({len(names)} files).")
+          print(f"Archive verified cleanly ({len(names)} entries, {len(shipped)} required files).")
           PY
 
       - name: Check whitespace and conflict markers
@@ -124,6 +122,9 @@ jobs:
 
       - name: Bilingual README & showcase verification (Windows)
         run: python -B skills/oss-showcase/scripts/verify_showcase.py --repo .
+
+      - name: Verify release metadata & CHANGELOG.md alignment (Windows)
+        run: python -B skills/release-engineering/scripts/release_tool.py verify --repo .
 
       - name: Run unit, E2E & AST hygiene test suite (Windows)
         run: python -B -m unittest discover -s tests -p "test_*.py" -v

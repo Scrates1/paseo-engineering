@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -2004,6 +2005,115 @@ class ReleaseToolTest(unittest.TestCase):
                 self.assertEqual(rc_sym_cfg, 1)
             finally:
                 os.chdir(prev_cwd)
+
+    @staticmethod
+    def _write_raw_version_repo(repo: Path, changelog_bytes: bytes) -> None:
+        repo.mkdir(parents=True, exist_ok=True)
+        (repo / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+        (repo / "CHANGELOG.md").write_bytes(changelog_bytes)
+        (repo / "release.config.json").write_text(
+            json.dumps({"projectName": "Tool", "versionFiles": [{"path": "VERSION", "type": "raw"}]}),
+            encoding="utf-8",
+        )
+
+    @staticmethod
+    def _run_release_cli_json(argv: list[str]) -> tuple[int, dict]:
+        out_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(io.StringIO()):
+            rc = release_tool.main(argv)
+        return rc, json.loads(out_buf.getvalue())
+
+    def test_zero_byte_changelog_fails_verify_write_notes_and_emit_manifest_without_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            self._write_raw_version_repo(repo, b"")
+            missing_msg = "CHANGELOG.md is missing a '## 1.0.0 - YYYY-MM-DD' section."
+
+            for tag in ("", "v1.0.0", "v1.0.0-rc.1"):
+                res = release_tool.verify_release_metadata(repo, tag=tag)
+                self.assertFalse(res["ok"], f"0-byte CHANGELOG.md must fail verify for tag={tag!r}")
+                self.assertIn(missing_msg, res["errors"])
+                self.assertIsNone(res["changelog"])
+
+            notes_path = base / "out" / "notes.md"
+            notes_path.parent.mkdir()
+            rc_notes, payload_notes = self._run_release_cli_json([
+                "verify",
+                "--repo", str(repo),
+                "--tag", "v1.0.0",
+                "--write-notes", str(notes_path),
+                "--json",
+            ])
+            self.assertEqual(rc_notes, 1)
+            self.assertIs(payload_notes["ok"], False)
+            self.assertIn(missing_msg, payload_notes["errors"])
+            self.assertFalse(any("NoneType" in err for err in payload_notes["errors"]))
+            self.assertFalse(notes_path.exists())
+
+            manifest_path = base / "out" / "version.json"
+            rc_emit, payload_emit = self._run_release_cli_json([
+                "emit-manifest",
+                "--repo", str(repo),
+                "--tag", "v1.0.0",
+                "--output", str(manifest_path),
+                "--json",
+            ])
+            self.assertEqual(rc_emit, 1)
+            self.assertIs(payload_emit["ok"], False)
+            self.assertIn(missing_msg, payload_emit["errors"])
+            self.assertFalse(manifest_path.exists())
+
+    def test_invalid_utf8_changelog_reports_read_error_without_spurious_missing_section(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._write_raw_version_repo(repo, b"\xff\xfe\x80")
+            for tag in ("", "v1.0.0"):
+                res = release_tool.verify_release_metadata(repo, tag=tag)
+                self.assertFalse(res["ok"])
+                self.assertIsNone(res["changelog"])
+                read_errors = [err for err in res["errors"] if err.startswith("Failed to read CHANGELOG.md")]
+                self.assertEqual(len(read_errors), 1, f"Unexpected errors: {res['errors']}")
+                self.assertFalse(
+                    any("missing a '## " in err for err in res["errors"]),
+                    f"Spurious missing-section error: {res['errors']}",
+                )
+
+    def test_cmd_verify_write_notes_guard_rejects_missing_changelog_section(self) -> None:
+        fake_result = {
+            "ok": True,
+            "errors": [],
+            "version": "1.0.0",
+            "buildMetadata": "",
+            "releaseInfo": release_tool.parse_release_tag("v1.0.0", project_name="Tool"),
+            "changelog": None,
+            "config": {
+                "projectName": "Tool",
+                "repoSlug": "acme/tool",
+                "archivePrefix": "tool",
+                "changelog": "CHANGELOG.md",
+                "prereleaseMode": "tag-only",
+                "tagPrefix": "",
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            notes_path = Path(tmp) / "notes.md"
+            with mock.patch.object(release_tool, "verify_release_metadata", return_value=fake_result) as fake_verify:
+                rc, payload = self._run_release_cli_json([
+                    "verify",
+                    "--repo", str(repo),
+                    "--tag", "v1.0.0",
+                    "--write-notes", str(notes_path),
+                    "--json",
+                ])
+            fake_verify.assert_called_once()
+            self.assertEqual(rc, 1)
+            self.assertIs(payload["ok"], False)
+            self.assertEqual(payload["errors"], ["Missing validated CHANGELOG section for release notes."])
+            self.assertIsNone(payload["changelog"])
+            self.assertFalse(notes_path.exists())
 
 
 class ShowcaseVerifierTest(unittest.TestCase):

@@ -3261,12 +3261,12 @@ def verify_release_metadata(
         if not changelog_path.is_file():
             errors.append(f"Missing changelog file: {changelog_rel}")
         elif primary_parsed:
+            cl_raw: str | None = None
             try:
                 cl_raw = _read_text_preserve_eol(changelog_path)
             except (OSError, UnicodeDecodeError) as exc:
                 errors.append(f"Failed to read {changelog_rel}: {exc}")
-                cl_raw = ""
-            if cl_raw:
+            if cl_raw is not None:
                 effective_is_pre = (
                     bool(release_info["isPrerelease"])
                     if release_info
@@ -3744,6 +3744,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
             _write_json_atomic(Path(args.write_version_manifest), manifest, repo_root=repo_root)
 
         if args.write_notes:
+            if not result.get("changelog"):
+                raise ValueError("Missing validated CHANGELOG section for release notes.")
             notes = format_release_notes(
                 base_version=info["baseVersion"],
                 release_version=info["releaseVersion"],

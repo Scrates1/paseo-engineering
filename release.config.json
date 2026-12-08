@@ -1,0 +1,14 @@
+{
+  "projectName": "Paseo Engineering",
+  "repoSlug": "Scrates1/paseo-engineering",
+  "archivePrefix": "paseo-engineering",
+  "changelog": "CHANGELOG.md",
+  "prereleaseMode": "tag-only",
+  "tagPrefix": "",
+  "versionFiles": [
+    {
+      "path": "VERSION",
+      "type": "raw"
+    }
+  ]
+}
