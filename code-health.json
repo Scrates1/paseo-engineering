@@ -38,11 +38,45 @@
   },
   "layerRules": [
     {
+      "name": "skill-script-isolation-autoresearch-loop",
+      "from": [
+        "skills/autoresearch-loop/scripts/**"
+      ],
+      "forbid": [
+        "skills/formal-spec-guard/**",
+        "skills/oss-showcase/**",
+        "skills/paseo-engineering/**",
+        "skills/release-engineering/**",
+        "skills/repo-hardening/**",
+        "scripts/**",
+        "tests/**"
+      ],
+      "remediation": "Keep 'skills/autoresearch-loop/scripts/' standalone and stdlib-only because each skill directory is installed independently. Never import across skills or from root 'scripts/' or 'tests/'."
+    },
+    {
+      "name": "skill-script-isolation-formal-spec-guard",
+      "from": [
+        "skills/formal-spec-guard/scripts/**"
+      ],
+      "forbid": [
+        "skills/autoresearch-loop/**",
+        "skills/oss-showcase/**",
+        "skills/paseo-engineering/**",
+        "skills/release-engineering/**",
+        "skills/repo-hardening/**",
+        "scripts/**",
+        "tests/**"
+      ],
+      "remediation": "Keep 'skills/formal-spec-guard/scripts/' standalone and stdlib-only because each skill directory is installed independently. Never import across skills or from root 'scripts/' or 'tests/'."
+    },
+    {
       "name": "skill-script-isolation-oss-showcase",
       "from": [
         "skills/oss-showcase/scripts/**"
       ],
       "forbid": [
+        "skills/autoresearch-loop/**",
+        "skills/formal-spec-guard/**",
         "skills/paseo-engineering/**",
         "skills/release-engineering/**",
         "skills/repo-hardening/**",
@@ -57,6 +91,8 @@
         "skills/paseo-engineering/scripts/**"
       ],
       "forbid": [
+        "skills/autoresearch-loop/**",
+        "skills/formal-spec-guard/**",
         "skills/oss-showcase/**",
         "skills/release-engineering/**",
         "skills/repo-hardening/**",
@@ -71,6 +107,8 @@
         "skills/release-engineering/scripts/**"
       ],
       "forbid": [
+        "skills/autoresearch-loop/**",
+        "skills/formal-spec-guard/**",
         "skills/oss-showcase/**",
         "skills/paseo-engineering/**",
         "skills/repo-hardening/**",
@@ -85,6 +123,8 @@
         "skills/repo-hardening/scripts/**"
       ],
       "forbid": [
+        "skills/autoresearch-loop/**",
+        "skills/formal-spec-guard/**",
         "skills/oss-showcase/**",
         "skills/paseo-engineering/**",
         "skills/release-engineering/**",

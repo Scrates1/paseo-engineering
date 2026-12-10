@@ -618,6 +618,68 @@ def ledger_lock(run_dir: Path) -> Iterator[None]:
         os.close(fd)
 
 
+@contextlib.contextmanager
+def host_bench_lock(paseo_home: Optional[str]) -> Iterator[None]:
+    base = Path(paseo_home or os.environ.get("PASEO_HOME") or (Path.home() / ".paseo")).expanduser()
+    _assert_not_symlink(base, "paseo home")
+    lock_dir = base / "locks"
+    _assert_not_symlink(lock_dir, "locks directory")
+    lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock_path = lock_dir / "heavy-bench.lock"
+    _assert_not_symlink(lock_path, "benchmark lock file")
+    if fcntl is None and msvcrt is None:  # pragma: no cover
+        yield
+        return
+    flags = os.O_RDWR | os.O_CREAT
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(str(lock_path), flags, 0o600)
+    except OSError as exc:
+        if lock_path.is_symlink():
+            raise FlowError(f"refusing symlinked benchmark lock file: {lock_path}") from exc
+        raise
+    locked = False
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
+        elif msvcrt is not None:  # pragma: no cover
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            locked = True
+        yield
+    finally:
+        if locked:
+            with contextlib.suppress(OSError):
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                elif msvcrt is not None:  # pragma: no cover
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        os.close(fd)
+
+
+def cmd_with_bench_lock(a: argparse.Namespace) -> int:
+    tokens = list(a.bench_cmd or [])
+    if tokens and tokens[0] == "--":
+        tokens = tokens[1:]
+    if not tokens:
+        raise FlowError("with-bench-lock requires a command after '--'")
+    timeout_sec = int(a.timeout) if a.timeout is not None else None
+    if timeout_sec is not None and timeout_sec < 1:
+        raise FlowError("--timeout must be >= 1")
+    use_shell = len(tokens) == 1
+    cmd_arg: Any = tokens[0] if use_shell else tokens
+    with host_bench_lock(a.paseo_home):
+        try:
+            proc = subprocess.run(cmd_arg, shell=use_shell, timeout=timeout_sec, check=False)
+        except subprocess.TimeoutExpired:
+            print(f"[flow] REJECTED: command timed out after {timeout_sec}s under bench lock", file=sys.stderr)
+            return 124
+    return int(proc.returncode)
+
+
 def log_event(st: Dict[str, Any], cmd: str, detail: str) -> None:
     st.setdefault("events", []).append({"at": now_iso(), "cmd": cmd, "detail": detail})
 
@@ -1210,6 +1272,204 @@ def cmd_assign_worker(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> st
     return f"worker {full} (family {fam}) assigned to {sl['id']}; slice state {sl['state']}"
 
 
+def _hash_regular_file(path: Path) -> str:
+    st_mode = path.stat().st_mode
+    exec_bit = 1 if (st_mode & 0o111) else 0
+    fh = hashlib.sha256()
+    with open(str(path), "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 18), b""):
+            fh.update(chunk)
+    return f"{exec_bit}:{fh.hexdigest()}"
+
+
+def _assert_contained_no_symlinks(wt_root: Path, candidate: Path, label: str) -> Path:
+    if candidate.is_symlink():
+        raise FlowError(f"HARD GATE #6: refusing symlinked frozen path {label!r}")
+    resolved = candidate.resolve()
+    try:
+        rel_parts = resolved.relative_to(wt_root).parts
+    except ValueError as exc:
+        raise FlowError(f"HARD GATE #6: frozen path {label!r} escapes worktree {wt_root}") from exc
+    cur = wt_root
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise FlowError(f"HARD GATE #6: refusing symlink inside frozen path {label!r}")
+    return resolved
+
+
+def compute_harness_manifest(wt: Path, rel_paths: List[str]) -> Tuple[str, Dict[str, str]]:
+    wt_root = wt.resolve()
+    if not rel_paths:
+        raise FlowError("--paths must name at least one harness file or directory")
+    entries: Dict[str, str] = {}
+    for raw in sorted(set(rel_paths)):
+        p = Path(raw)
+        if p.is_absolute() or ".." in p.parts:
+            raise FlowError(f"HARD GATE #6: frozen path must be relative to worktree: {raw!r}")
+        target = _assert_contained_no_symlinks(wt_root, wt_root / p, raw)
+        if not target.exists():
+            raise FlowError(f"HARD GATE #6: frozen path missing in worktree: {raw!r}")
+        if target.is_file():
+            entries[target.relative_to(wt_root).as_posix()] = _hash_regular_file(target)
+        elif target.is_dir():
+            for child in sorted(target.rglob("*")):
+                if ".git" in child.parts or "__pycache__" in child.parts:
+                    continue
+                if child.is_symlink():
+                    raise FlowError(f"HARD GATE #6: refusing symlink inside frozen directory: {raw!r}")
+                if child.is_file():
+                    entries[child.relative_to(wt_root).as_posix()] = _hash_regular_file(child)
+    if not entries:
+        raise FlowError("HARD GATE #6: frozen paths resolved to 0 files")
+    canonical = "\n".join(f"{k}={v}" for k, v in sorted(entries.items()))
+    return sha256_bytes(canonical.encode("utf-8")), entries
+
+
+def verify_harness_untampered(sl: Dict[str, Any], wt: Path) -> None:
+    lock = sl.get("harness_lock")
+    if not lock:
+        return
+    paths = list(lock.get("paths") or [])
+    digest, _ = compute_harness_manifest(wt, paths)
+    if digest != lock.get("manifest_sha256"):
+        raise FlowError(
+            "HARD GATE #6: frozen harness tampered in worktree "
+            f"(expected {str(lock.get('manifest_sha256'))[:12]}, got {digest[:12]})"
+        )
+    committed_diff = git_bytes(wt, "diff", "--binary", f"{sl['slice_base']}..HEAD", "--", *paths)
+    if committed_diff != b"":
+        raise FlowError("HARD GATE #6: commits between slice_base and HEAD modified locked harness paths")
+
+
+def verify_locked_harness_for_gate(sl: Dict[str, Any], wt: Path, head_sha: str) -> None:
+    lock = sl.get("harness_lock")
+    if not lock:
+        return
+    verify_harness_untampered(sl, wt)
+    cycles = list(sl.get("cycles") or [])
+    if not any(c.get("verdict") == "BASELINE" for c in cycles):
+        raise FlowError("HARD GATE #6: autoresearch slice requires at least one recorded BASELINE cycle receipt")
+    matching = [
+        c for c in cycles
+        if c.get("overall_status") == "pass"
+        and c.get("git_dirty") is False
+        and isinstance(c.get("git_commit"), str)
+        and len(c["git_commit"]) >= 7
+        and head_sha.startswith(c["git_commit"])
+    ]
+    if not matching:
+        raise FlowError(
+            f"HARD GATE #6: no clean passing cycle receipt (git_dirty=false) matches HEAD {head_sha[:12]}"
+        )
+    if lock.get("require_full_verify") and not any(
+        c.get("tier") == "full" or c.get("full_claim_eligible") is True for c in matching
+    ):
+        raise FlowError("HARD GATE #6: --require-full-verify requires a passing clean 'full' tier receipt on HEAD")
+    if lock.get("require_formal_spec") and not any(c.get("formal_spec_gate") == "pass" for c in matching):
+        raise FlowError("HARD GATE #6: --require-formal-spec requires gates.formal_spec=='pass' on HEAD receipt")
+
+
+def cmd_lock_harness(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
+    sl = get_slice(st, validate_id(a.slice))
+    if sl["kind"] != "production":
+        raise FlowError(f"lock-harness requires production slice (got {sl['kind']!r})")
+    if sl["state"] not in ("ISOLATED", "IMPLEMENTING"):
+        raise FlowError(f"lock-harness requires ISOLATED or IMPLEMENTING (slice is {sl['state']})")
+    if sl.get("harness_lock"):
+        raise FlowError(f"harness is already locked for slice {sl['id']}; re-locking is forbidden")
+    max_cycles = int(a.max_cycles)
+    if max_cycles < 1 or max_cycles > 200:
+        raise FlowError("--max-cycles must be in 1..200")
+    paths = parse_csv(non_empty(a.paths, "--paths"))
+    wt = Path(sl["worktree"])
+    if not wt.is_dir():
+        raise FlowError(f"slice worktree {wt} is missing")
+    if git_bytes(wt, "status", "--porcelain=v1", "-z", "-uall", "--", *paths) != b"":
+        raise FlowError("HARD GATE #6: harness paths have uncommitted or untracked changes; commit harness first")
+    if git_bytes(wt, "diff", "--binary", f"{sl['slice_base']}..HEAD", "--", *paths) != b"":
+        raise FlowError("HARD GATE #6: harness paths differ from slice_base; merge harness slice before locking")
+    digest, entries = compute_harness_manifest(wt, paths)
+    sl["harness_lock"] = {
+        "paths": paths,
+        "file_count": len(entries),
+        "manifest_sha256": digest,
+        "max_cycles": max_cycles,
+        "require_full_verify": bool(a.require_full_verify),
+        "require_formal_spec": bool(a.require_formal_spec),
+        "locked_at": now_iso(),
+    }
+    sl.setdefault("cycles", [])
+    sl["autoresearch_cycles"] = int(sl.get("autoresearch_cycles", 0))
+    return f"harness locked for {sl['id']} ({len(entries)} file(s), sha256={digest[:12]}, max_cycles={max_cycles})"
+
+
+def _load_cycle_receipt(wt: Path, receipt_arg: str) -> Tuple[str, Dict[str, Any]]:
+    raw = Path(non_empty(receipt_arg, "--receipt"))
+    cand = raw if raw.is_absolute() else (wt / raw)
+    _assert_not_symlink(cand, "cycle receipt")
+    if not cand.is_file():
+        raise FlowError(f"cycle receipt not found: {cand}")
+    try:
+        data = json.loads(cand.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise FlowError(f"invalid JSON in cycle receipt {cand}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise FlowError(f"cycle receipt root must be a JSON object: {cand}")
+    for req in ("git_commit", "git_dirty", "overall_status", "gates", "metrics"):
+        if req not in data:
+            raise FlowError(f"cycle receipt {cand} missing required field {req!r}")
+    if not isinstance(data["git_dirty"], bool) or not isinstance(data["gates"], dict):
+        raise FlowError(f"cycle receipt {cand} has malformed 'git_dirty' or 'gates'")
+    return str(cand), data
+
+
+def cmd_record_cycle(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
+    sl = get_slice(st, validate_id(a.slice))
+    lock = sl.get("harness_lock")
+    if not lock:
+        raise FlowError(f"record-cycle requires lock-harness first on slice {sl['id']}")
+    if sl["state"] not in ("ISOLATED", "IMPLEMENTING", "CHANGES_REQUESTED"):
+        raise FlowError(f"record-cycle is not legal in slice state {sl['state']}")
+    wt = Path(sl["worktree"])
+    if not wt.is_dir():
+        raise FlowError(f"slice worktree {wt} is missing")
+    verify_harness_untampered(sl, wt)
+
+    used = int(sl.get("autoresearch_cycles", 0))
+    cap = int(lock.get("max_cycles", 30))
+    if a.verdict != "BASELINE" and used >= cap:
+        raise FlowError(
+            f"autoresearch cycle budget ({cap}) exhausted on {sl['id']}; "
+            "enter-review with best clean commit or discard-slice"
+        )
+    rec_path, rec = _load_cycle_receipt(wt, a.receipt)
+    tier = (a.tier or str(rec.get("tier") or "probe")).strip().lower()
+    if tier not in ("mock", "probe", "full"):
+        raise FlowError(f"invalid cycle tier {tier!r}")
+    if a.verdict in ("BASELINE", "KEEP") and rec.get("overall_status") != "pass":
+        raise FlowError(f"verdict {a.verdict} requires receipt overall_status=='pass'")
+
+    gates = rec.get("gates") or {}
+    entry = {
+        "verdict": a.verdict,
+        "tier": tier,
+        "receipt": rec_path,
+        "git_commit": str(rec["git_commit"]).strip(),
+        "git_dirty": bool(rec["git_dirty"]),
+        "overall_status": str(rec["overall_status"]).strip().lower(),
+        "full_claim_eligible": bool(rec.get("full_claim_eligible", tier == "full" and rec["overall_status"] == "pass")),
+        "formal_spec_gate": str(gates.get("formal_spec") or ""),
+        "hypothesis": (a.hypothesis or "").strip(),
+        "at": now_iso(),
+    }
+    sl.setdefault("cycles", []).append(entry)
+    if a.verdict != "BASELINE":
+        used += 1
+        sl["autoresearch_cycles"] = used
+    return f"cycle {a.verdict} ({tier}) recorded for {sl['id']} [{used}/{cap}]"
+
+
 def cmd_record_verify_fail(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
     sl = get_slice(st, validate_id(a.slice))
     if sl["state"] not in ("IMPLEMENTING", "CHANGES_REQUESTED"):
@@ -1269,6 +1529,7 @@ def cmd_enter_review(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str
     if count <= 0:
         raise FlowError("HARD GATE #3: no commits on top of slice_base; nothing to review")
     head = git_out(wt, "rev-parse", "HEAD")
+    verify_locked_harness_for_gate(sl, wt, head)
     if head == sl.get("last_rejected_wt_head_sha"):
         raise FlowError("HARD GATE #3: HEAD equals the last rejected commit; zero-fix re-submission is blocked")
     if not fresh and head != sl.get("wt_head_sha"):
@@ -1405,6 +1666,7 @@ def cmd_integrate(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
         raise FlowError("HARD GATE #5: slice HEAD differs from approved_head_sha (unreviewed commits)")
     if git_out(repo, "rev-parse", f"refs/heads/{sl['branch']}") != approved:
         raise FlowError("HARD GATE #5: branch ref differs from approved_head_sha (unreviewed commits)")
+    verify_locked_harness_for_gate(sl, wt, approved)
 
     if a.into_worktree:
         target = Path(a.into_worktree).expanduser().resolve()
@@ -1690,6 +1952,10 @@ def next_commands(st: Dict[str, Any]) -> List[str]:
         "MUST_ESCALATE_GEAR2": ["discard-slice"],
     }
     for sid, sl in sorted(st.get("slices", {}).items()):
+        if sl["state"] in ("ISOLATED", "IMPLEMENTING") and sl["kind"] == "production" and not sl.get("harness_lock"):
+            out.append(f"lock-harness --slice {sid} --paths <csv>")
+        if sl["state"] in ("ISOLATED", "IMPLEMENTING", "CHANGES_REQUESTED") and sl.get("harness_lock"):
+            out.append(f"record-cycle --slice {sid} --verdict <BASELINE|KEEP|DISCARD|CAUGHT|CRASH> --receipt <json>")
         for c in per_state.get(sl["state"], []):
             if sl["kind"] == "probe" and c == "decide-spike":
                 continue
@@ -1706,7 +1972,8 @@ def status_payload(st: Dict[str, Any]) -> Dict[str, Any]:
         "aligned_slices": st.get("aligned_slices", []),
         "slices": {
             sid: {k: sl.get(k) for k in ("kind", "state", "branch", "worktree", "backend", "review_rounds",
-                                         "verify_fail_rounds", "approved_head_sha")}
+                                         "verify_fail_rounds", "autoresearch_cycles", "harness_lock",
+                                         "approved_head_sha")}
             for sid, sl in st.get("slices", {}).items()
         },
         "next": next_commands(st),
@@ -1857,6 +2124,24 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--slice", required=True)
     s.add_argument("--reason", required=True)
 
+    s = sub.add_parser("lock-harness")
+    s.add_argument("--slice", required=True)
+    s.add_argument("--paths", required=True, help="comma-separated frozen harness files/dirs inside worktree")
+    s.add_argument("--max-cycles", type=int, default=30)
+    s.add_argument("--require-full-verify", action="store_true")
+    s.add_argument("--require-formal-spec", action="store_true")
+
+    s = sub.add_parser("record-cycle")
+    s.add_argument("--slice", required=True)
+    s.add_argument("--verdict", choices=("BASELINE", "KEEP", "DISCARD", "CAUGHT", "CRASH"), required=True)
+    s.add_argument("--receipt", required=True)
+    s.add_argument("--tier", choices=("mock", "probe", "full"))
+    s.add_argument("--hypothesis")
+
+    s = sub.add_parser("with-bench-lock")
+    s.add_argument("--timeout", type=int, help="optional wall-clock timeout in seconds")
+    s.add_argument("bench_cmd", nargs=argparse.REMAINDER, help="command to run exclusively (after '--')")
+
     s = sub.add_parser("status")
     s.add_argument("--json", action="store_true")
     return p
@@ -1870,6 +2155,8 @@ HANDLERS = {
     "record-prereview": cmd_record_prereview,
     "isolate": cmd_isolate,
     "assign-worker": cmd_assign_worker,
+    "lock-harness": cmd_lock_harness,
+    "record-cycle": cmd_record_cycle,
     "record-verify-fail": cmd_record_verify_fail,
     "enter-review": cmd_enter_review,
     "record-review": cmd_record_review,
@@ -1887,6 +2174,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     _ensure_utf8_stdio()
     args = build_parser().parse_args(argv)
     try:
+        if args.command == "with-bench-lock":
+            return cmd_with_bench_lock(args)
         run_dir = resolve_run_dir(args)
         ctx = Ctx(run_dir, args.paseo_home)
         if args.command == "init":

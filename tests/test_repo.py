@@ -27,6 +27,15 @@ EXPECTED_SKILL_MD_FILES = {
         Path("references/mode-deep-solve.md"),
         Path("references/mode-explore-spike.md"),
     },
+    "autoresearch-loop": {
+        Path("SKILL.md"),
+        Path("references/ab-and-anti-drift-protocol.md"),
+    },
+    "formal-spec-guard": {
+        Path("SKILL.md"),
+        Path("references/tla-small-model-patterns.md"),
+        Path("references/zero-overhead-trace-emitters.md"),
+    },
     "repo-hardening": {
         Path("SKILL.md"),
         Path("references/stack-checks.md"),
@@ -45,6 +54,8 @@ EXPECTED_SKILL_MD_FILES = {
 
 EXPECTED_SKILL_SCRIPTS = {
     "paseo-engineering": {"flow.py"},
+    "autoresearch-loop": {"autoresearch_tool.py"},
+    "formal-spec-guard": {"spec_guard.py"},
     "repo-hardening": {"check_privacy.py", "check_code_health.py", "sync_branch_rules.py"},
     "oss-showcase": {"verify_showcase.py"},
     "release-engineering": {"release_tool.py"},

@@ -62,7 +62,7 @@
 | **硬守门员** | `scripts/flow.py`——仅依赖标准库（Python 3.8+）的状态机 | 在 `$PASEO_HOME/runs/<task-id>/` 下原子维护 `state.json` + `status.md`，并**用确定性代码拒绝非法状态跃迁**。 |
 | **原生隔离** | Paseo 受管 Worktree（`paseo workspace create --isolation worktree --mode branch-off --no-background`） | 每个写入切片拥有独立 `workspaceId` **与**物理目录；各角色以 `paseo run --workspace <workspaceId> --cwd <wt>` 启动，元数据与文件系统双重隔离（只传 `--cwd` 可能让会话仍挂在父级 workspace 上）。`--backend auto` 在 Paseo CLI/守护进程不可用时回退原生 `git worktree add`（也可显式使用 `--backend git`）。 |
 
-### 5 道确定性代码门禁
+### 6 道确定性代码门禁
 
 | # | 被硬拦截的违规 | 强制手段 |
 | :--- | :--- | :--- |
@@ -71,6 +71,7 @@
 | 3 | **主目录被篡改**（含未跟踪文件字节篡改） | 每个节点都比对 `HEAD` 与 `main_diff_hash`（status + 二进制 diff + 每个未跟踪文件的 SHA-256）快照。 |
 | 4 | **绕过 2 轮封顶** | 轮次计数写入 `state.json`：Gear 1 自动升入 Gear 2；Gear 2/3 进入 `ROUND_CAP_REACHED`，只剩 `resolve-dispute`（重诊 / 丢弃 / 升级用户）可走。 |
 | 5 | **带病 / 有冲突合入，或合并 `spike` / `probe` 分支** | `integrate` 要求 `kind == production`、`REVIEW_PASSED`、`0` 个未决 blocker 且有固定 `approved_head_sha`，先试合并，冲突则中止为 `NEEDS_REBASE`。 |
+| 6 | **篡改已冻结的压测/规约考卷，或拿脏目录/旧日志充数** | `lock-harness` 锁定隔离树内 `bench/`、`specs/` 与 `autoresearch.json` 的 SHA-256 清单，并将内层 `record-cycle` 多轮试错与外层 2 轮封顶解耦；`enter-review` 与 `integrate` 硬拦截任何考卷字节改动，且强制要求绑定当前 `HEAD` 的干净树（`git_dirty == false`）通过凭据。 |
 
 逃生口始终有界：`--re-triage` 是合规改道方式；`--user-override "<理由>"` 只能跳过**工作流顺序 / 路由**，永远不能绕过跨家族规则、干净已提交审批规则、`spike`/`probe` 不可合入或无冲突合入。
 
@@ -144,12 +145,14 @@ sequenceDiagram
 | **缺陷与精度专项卡** | [`lens-bug-precision.md`](skills/paseo-engineering/references/lens-bug-precision.md) | 红绿最小复现先行、源头不变量修复（严禁下游判空掩盖）、全仓同源普查、正反双向回归（防修漏报引误报）。 |
 | **重构与架构专项卡** | [`lens-refactor-arch.md`](skills/paseo-engineering/references/lens-refactor-arch.md) | 反射/SPI/外部契约全盘点、单轨收敛清理旧轨（防永久双轨泥潭）、可观察行为快照等价。 |
 
-### 配套仓库正规化、门面官网与发布工程 Skill
+### 配套定量优化循环、形式化验证、仓库加固与发布工程 Skill
 
-`install.py` 会同步安装三套独立、可按技术栈自适应触发的配套 Skill（同样采用单轨英文规范、自动按用户语言回复），覆盖从新项目初始化、开源门面与交互官网打造到标准化发版的完整工程闭环：
+`install.py` 会同步安装五套独立、可按场景挂载或单独调用的配套 Skill（同样采用单轨英文规范、自动按用户语言回复），覆盖从高频定量性能冲刺、亚秒级 TLA+ 并发验证到仓库治理、开源门面和标准化发版的完整工程闭环：
 
 | Skill | 入口与配套脚本 | 自动化能力 |
 | :--- | :--- | :--- |
+| **`autoresearch-loop`** | [`skills/autoresearch-loop/SKILL.md`](skills/autoresearch-loop/SKILL.md) + `scripts/autoresearch_tool.py` | 驱动冻结考卷下的单变量定量优化内循环（`Mock` / `Probe` / `Full` 三级靶场字段硬隔离、宿主机压测互斥锁 `~/.paseo/locks/heavy-bench.lock`、单全局倒计时与进程树孤儿清理、崩溃/超时强制原子覆盖回退收据、`calibrate` 实测底噪与发热降频告警、先归档 `.patch` 与 `Negatives` 失败记录再精确回滚 `editablePaths`、以及 `A1/B1/A2/B2` 交替抗漂移 A/B 复核）。 |
+| **`formal-spec-guard`** | [`skills/formal-spec-guard/SKILL.md`](skills/formal-spec-guard/SKILL.md) + `scripts/spec_guard.py` | 基于 `everystate` 执行 `< 1 秒` TLA+ 状态机模型检测（多核安全性 + 单线程时序活性 `~>`）、反向变异三联精确匹配（退出码 + 状态 + 具体违反的不变量名，防 `TypeOK` 假阳性）、最小可达状态数防空跑，以及 PID 隔离的单元测试 JSONL 运行轨迹对齐（强制 `ignored == 0` 与关键动作 100% 覆盖）。 |
 | **`repo-hardening`** | [`skills/repo-hardening/SKILL.md`](skills/repo-hardening/SKILL.md) + `scripts/{check_privacy,check_code_health,sync_branch_rules}.py` | 自动探测项目技术栈与托管平台，落盘 `AGENTS.md` / `CONTRIBUTING.md` / `SECURITY.md` / `CODEOWNERS` / Dependabot / `.gitattributes` `export-ignore` / `code-health.json`，通过三引擎执行单向架构分层边界、文件/函数规模与复杂度棘轮（Ratchet）、禁绕过注释锁与自带重构处方的报错提示，配合毫秒级原生 Linter（`tsc --noEmit`、Biome/`oxlint`、Ruff、Clippy、`golangci-lint`）及隐私密钥防泄漏门禁，锁定 GitHub Actions 40 位 Commit SHA 与 `persist-credentials: false`，并在核验云端双平台 CI 实跑全绿后幂等配置防死锁双层分支保护 Rulesets（支持 `solo` 个人直推与 `team` 团队强审两档）。 |
 | **`oss-showcase`** | [`skills/oss-showcase/SKILL.md`](skills/oss-showcase/SKILL.md) + `scripts/verify_showcase.py` | 先从源码与真实 UI 提取事实清单（零胡编），按「3 秒人话测试」生成中英双语 `README`；旗舰档额外构建 1:1 还原真实界面的 `docs/index.html` 在线交互工作台（含沙箱 `localStorage` 容错与 `IBM Plex Sans SC` 中文光学排版）及 Playwright 1080p 演示视频管线，并经确定性校验与小白红队验收。 |
 | **`release-engineering`** | [`skills/release-engineering/SKILL.md`](skills/release-engineering/SKILL.md) + `scripts/release_tool.py` | 自动识别项目技术栈、角色与 6 类分发形态（`inspect`），全内存原子暂存并同步多格式版本文件与锁文件（`raw`/`json`/`toml`/`yaml`/`xml`/`properties`/`regex`/`glob`、Flutter `+build`、`Cargo.lock`/`uv.lock`/`package-lock.json`、Go `/v2+` 路径校验、`tag-only` 或 SemVer/PEP 440 `manifest` 下的 `-alpha.N`/`-beta.N`/`-rc.N` 预发布、Monorepo `tagPrefix`），强制 PR 优先、OIDC 免密钥发布、多渠道预发布硬隔离、SLSA 溯源、安全止损/Yank/向前热修流程，以及零限流克制更新提醒规范（`git ls-remote` 或静态 `version.json`，对库/SDK 与 MCP/LSP stdio 服务自动硬阻断）。 |
@@ -191,7 +194,7 @@ python3 scripts/install.py --lang en
 ```
 
 安装脚本执行的无损合并操作：
-- 将技能（含 POSIX 下保持可执行的辅助脚本 `scripts/flow.py`、`scripts/check_privacy.py`、`scripts/check_code_health.py`、`scripts/sync_branch_rules.py`、`scripts/verify_showcase.py` 与 `scripts/release_tool.py`）安装至 `~/.paseo/skills/{paseo-engineering,repo-hardening,oss-showcase,release-engineering}/`（可通过 `--skills` 仅安装子集）；
+- 将技能（含 POSIX 下保持可执行的辅助脚本 `scripts/flow.py`、`scripts/autoresearch_tool.py`、`scripts/spec_guard.py`、`scripts/check_privacy.py`、`scripts/check_code_health.py`、`scripts/sync_branch_rules.py`、`scripts/verify_showcase.py` 与 `scripts/release_tool.py`）安装至 `~/.paseo/skills/{paseo-engineering,autoresearch-loop,formal-spec-guard,repo-hardening,oss-showcase,release-engineering}/`（可通过 `--skills` 仅安装子集）；
 - 自动软链（Windows 或 `--copy` 时复制）至 `~/.gemini/config/skills/`、`~/.codex/skills/`、`~/.agents/skills/`；
 - 原子备份 `~/.paseo/config.json`（保留原权限如 `0600`），**按 `<!-- paseo-engineering:start/end -->` 标记块与 `paseo_eng_*` 角色 ID 增量合并更新**（完整保留已有的其他共享提示块与用户自定义 Profile），并调用 `paseo reload` 无中断热重载。*(若目标主机可用模型列表不同，可通过 `paseo provider models <provider>` 核对并按需调整 `profiles/` 中的模型 ID。)*
 
@@ -214,6 +217,8 @@ python3 scripts/install.py --lang zh-CN --skills repo-hardening,oss-showcase,rel
 | 夜间挂机全自动跑到底 | *“选通过红队反证的最优根源方案，直接全自动推进到底”* |
 | 看似小事但怀疑水深，强制深度会诊 | *“别打补丁，按 Gear 2 多 Agent 探源和异构审查来做”* |
 | 重启或配额切换后断点续跑 | *“执行 `flow.py status` / 读一下运行账本（`status.md`）继续刚才的任务”* |
+| 冻结考卷跑多轮定量性能极限冲刺 | *“先审并 `lock-harness` 锁定 `Probe/Full` 压测靶场，再让单 Worker 用 `autoresearch-loop` 跑 15 轮优化”* |
+| 给多线程池/状态机加 1 秒形式化验证 | *“用 `formal-spec-guard` 补齐 `.tla` 安全性/活性检查、反向变异自检与单测 JSON 轨迹核对”* |
 | 新建仓库初始化或架构棘轮、企业级 CI/安全加固 | *“用 `repo-hardening` 补齐治理文档、架构分层与复杂度棘轮、隐私扫描和 SHA 锁定 CI”* |
 | 打造双语开源 README、交互官网与演示视频 | *“用 `oss-showcase` 给本仓库做人话双语 README、1:1 交互官网和演示视频”* |
 | 搭建发布流水线或执行 RC/正式版发版 | *“用 `release-engineering` 切 `release/vX.Y.Z`、校验 `CHANGELOG.md` 并配置 SLSA 发布”* |

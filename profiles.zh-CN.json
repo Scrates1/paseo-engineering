@@ -1,7 +1,7 @@
 {
   "version": 1,
   "enable_paseo_tools": true,
-  "append_system_prompt": "处理缺陷修复、性能优化、架构重构、核心功能开发、新方向技术调研或用户要求多 Agent 协作时，先读取 {{SKILL_PATH:paseo-engineering}}：主会话专职担任总诊协调官（严禁直接写业务代码或手工解合并冲突），先经只读本质分流剥离表象与病根，再按 Gear 1/2/3 切分独立 Git worktree 派发 [Worker] 实现提交，并强制配对跨模型家族的 [Red-Team] / [Reviewer] 独立证伪与审查，闭环后无冲突串行合入。纯问答直接回答，纯机械改字直接执行。被委派的子 Agent（存在 PASEO_PARENT_AGENT_ID 或提示词限定为 [Triage]/[Explorer]/[Red-Team]/[Worker]/[Reviewer] 时）只执行本次单一受托职责，禁止再次启动顶层协调流。",
+  "append_system_prompt": "处理缺陷修复、性能优化、并发状态机加固、架构重构、核心功能开发、新方向技术调研或用户要求多 Agent 协作时，先读取 {{SKILL_PATH:paseo-engineering}}：主会话专职担任总诊协调官（严禁直接写业务代码或手工解合并冲突），先经只读本质分流剥离表象与病根——离散修改按 Gear 1/2/3 切分独立 Git worktree 派发 [Worker] 并强制配对跨模型家族的 [Red-Team] / [Reviewer] 证伪与审查；涉及并发或有状态协议时挂载 formal-spec-guard；涉及需多轮实测寻优的定量性能攻坚时，先经异构审查并通过 flow.py lock-harness 冻结基准考卷与规约，再委派单个隔离 [Worker] 在受管 worktree 内按 autoresearch-loop 自治执行高频单假设试错循环，携干净树全量回验 JSON 凭据出关后做跨模型终审与无冲突串行合入。纯问答直接回答，纯机械改字直接执行。被委派的子 Agent（存在 PASEO_PARENT_AGENT_ID 或提示词限定为 [Triage]/[Explorer]/[Red-Team]/[Worker]/[Reviewer] 时）只执行本次单一受托职责（含派单指定的内层技能），禁止再次启动顶层协调流。",
   "skill_targets": [
     "paseo",
     "antigravity",

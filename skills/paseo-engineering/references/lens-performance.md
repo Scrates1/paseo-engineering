@@ -25,8 +25,9 @@ Before introducing any cache, pre-filter index, or incremental structure, prove 
 ## 4. Controlled Benchmarking & Mutual Exclusion
 
 - **Freeze control variables**: Identical inputs, runtime version, heap flags, thread counts, and packaging layout across baseline and candidate runs.
-- **Physical isolation**: Never overlap timed runs with heavy builds or test suites; acquire an exclusive lockfile, pin CPU/NUMA affinity where supported, and log background host load.
+- **Physical isolation**: Never overlap timed runs with heavy builds or test suites; acquire the host-wide exclusive benchmark mutex via `flow.py with-bench-lock -- <cmd>` (or `autoresearch_tool.py`), pin CPU/NUMA affinity where supported, and log background host load.
 - **No heavy profilers in official timing**: Run high-overhead profilers/tracers in dedicated diagnostic passes, separate from official wall-time/RSS acceptance runs.
+- **Frozen-harness inner loop (`autoresearch-loop` + `formal-spec-guard`)**: When exploring `>= 2` quantitative micro-architectural hypotheses on an isolatable hot module, bootstrap and cross-model-review a fast `< 60s` `Probe` + `Full` harness (and TLA+ spec for stateful concurrency) in Slice 1, lock its SHA-256 manifest in Slice 2 via `flow.py lock-harness --require-full-verify`, and let a single `[Worker]` iterate via `autoresearch_tool.py` before final clean-HEAD `Full` verification and cross-model review.
 
 ## 5. Zero Output/Diagnostic Drift & Clean Revert on Miss
 

@@ -62,7 +62,7 @@ Prompts alone cannot stop a tired agent from skipping a gate. Paseo Engineering 
 | **Hard gatekeeper** | `scripts/flow.py` — a stdlib-only (Python 3.8+) state machine | Atomically maintains `$PASEO_HOME/runs/<task-id>/state.json` + `status.md` and **rejects illegal transitions with deterministic code**. |
 | **Native isolation** | Paseo managed worktree (`paseo workspace create --isolation worktree --mode branch-off --no-background`) | Every write slice gets its own `workspaceId` **and** physical directory; roles launch with `paseo run --workspace <workspaceId> --cwd <wt>`, so metadata and filesystem are both isolated (passing only `--cwd` can leave a session attached to the parent's workspace). `--backend auto` falls back to native `git worktree add` when the Paseo CLI/daemon is unavailable (or use `--backend git` explicitly). |
 
-### Five Deterministic Code Gates
+### Six Deterministic Code Gates
 
 | # | Violation Hard-Blocked | Enforcement |
 | :--- | :--- | :--- |
@@ -71,6 +71,7 @@ Prompts alone cannot stop a tired agent from skipping a gate. Paseo Engineering 
 | 3 | **Main-checkout tampering** (including byte edits to untracked files) | Every checkpoint compares `HEAD` and `main_diff_hash` (status + binary diff + SHA-256 of each untracked file) with the snapshot. |
 | 4 | **Bypassing the 2-round cap** | Round counters live in `state.json`: Gear 1 auto-escalates to Gear 2; Gear 2/3 land in `ROUND_CAP_REACHED`, leaving only `resolve-dispute` (re-triage / discard / user-escalate). |
 | 5 | **Merging a sick or conflicting slice, or a `spike` / `probe` branch** | `integrate` demands `kind == production`, `REVIEW_PASSED`, `0` open blockers and a pinned `approved_head_sha`, dry-runs the merge, and aborts to `NEEDS_REBASE` on conflict. |
+| 6 | **Tampering with a frozen benchmark/spec harness, or submitting dirty/stale receipts** | `lock-harness` pins the SHA-256 manifest of `bench/`, `specs/`, and `autoresearch.json` inside the worktree while decoupling inner `record-cycle` trials from the 2-round cap; `enter-review` and `integrate` reject any byte change to locked paths and demand a clean-tree (`git_dirty == false`) passing receipt bound to `HEAD`. |
 
 Escape hatches stay bounded: `--re-triage` changes course legitimately, and `--user-override "<reason>"` may skip only **workflow order / routing**—never the cross-family rule, the clean-approved-commit rule, `spike`/`probe` non-mergeability, or conflict-free merging.
 
@@ -144,12 +145,14 @@ Only the compact router in `SKILL.md` loads initially; detailed mode runbooks an
 | **Bug & Precision Lens** | [`lens-bug-precision.md`](skills/paseo-engineering/references/lens-bug-precision.md) | Red-Green deterministic reproduction first, upstream invariant fixes (no symptom short-circuits), sibling sweep, bidirectional FN × FP regression guards. |
 | **Refactor & Arch Lens** | [`lens-refactor-arch.md`](skills/paseo-engineering/references/lens-refactor-arch.md) | Reflection/SPI/external contract inventory, single-track convergence (delete obsolete tracks), observable snapshot equivalence. |
 
-### Companion Repository, Showcase & Release Skills
+### Companion Optimization, Verification, Repository & Release Skills
 
-`install.py` also installs three standalone, stack-adaptive companion skills (maintained in a single canonical English track—models automatically respond in the user's language) covering repository governance, flagship OSS documentation/websites, and supply-chain releases:
+`install.py` also installs five standalone, stack-adaptive companion skills (maintained in a single canonical English track—models automatically respond in the user's language) covering quantitative inner-loop optimization, sub-second TLA+ formal verification, repository governance, flagship OSS documentation/websites, and supply-chain releases:
 
 | Skill | Entrypoint & Helper Script | What It Automates |
 | :--- | :--- | :--- |
+| **`autoresearch-loop`** | [`skills/autoresearch-loop/SKILL.md`](skills/autoresearch-loop/SKILL.md) + `scripts/autoresearch_tool.py` | Runs bounded single-hypothesis inner optimization loops (`Mock` / `Probe` / `Full` tier isolation, host benchmark mutex `~/.paseo/locks/heavy-bench.lock`, single monotonic wall-clock deadline with process-tree orphan cleanup, atomic fallback receipts on crash/timeout, `calibrate` noise-floor & thermal-drift detection, safe `editablePaths` rollbacks with archived `.patch` + `Negatives` history, and interleaved `A1/B1/A2/B2` drift-proof A/B verification). |
+| **`formal-spec-guard`** | [`skills/formal-spec-guard/SKILL.md`](skills/formal-spec-guard/SKILL.md) + `scripts/spec_guard.py` | Enforces `< 1s` TLA+ model checking via `everystate` (multi-core safety + single-worker temporal liveness `~>`), exact-property triple-matched broken-mutation guards (`exit code + status + violated property name`), minimum distinct-state floors, and PID-isolated runtime JSONL trace conformance (`ignored == 0` + 100% required-action coverage). |
 | **`repo-hardening`** | [`skills/repo-hardening/SKILL.md`](skills/repo-hardening/SKILL.md) + `scripts/{check_privacy,check_code_health,sync_branch_rules}.py` | Detects project stacks & Git hosts, sets up `AGENTS.md` / `CONTRIBUTING.md` / `SECURITY.md` / `CODEOWNERS` / Dependabot / `.gitattributes` `export-ignore` / `code-health.json`, enforces unidirectional architectural layer boundaries, file/function complexity & size ratchets, anti-bypass disable locks, and remediation-injecting errors alongside millisecond native linters (`tsc --noEmit`, Biome/`oxlint`, Ruff, Clippy, `golangci-lint`) and privacy/secret scans, pins GitHub Actions to live 40-char Commit SHAs with `persist-credentials: false`, verifies live cloud check-runs, and idempotently applies anti-deadlock two-layer branch protection rulesets (`solo` or `team`). |
 | **`oss-showcase`** | [`skills/oss-showcase/SKILL.md`](skills/oss-showcase/SKILL.md) + `scripts/verify_showcase.py` | Extracts a zero-hallucination code/UI fact inventory, enforces the 3-second plain-language test across bilingual `README` files, and (for flagship repos) builds a 1:1 interactive `docs/index.html` playground (sandbox-safe `localStorage`, `IBM Plex Sans SC` CJK optical typography) + 1080p launch video pipeline verified by headless browser & newcomer Red-Team audits. |
 | **`release-engineering`** | [`skills/release-engineering/SKILL.md`](skills/release-engineering/SKILL.md) + `scripts/release_tool.py` | Auto-discovers project stacks, roles & 6 distribution shapes (`inspect`), atomically stages multi-format version files & lockfiles (`raw`/`json`/`toml`/`yaml`/`xml`/`properties`/`regex`/`glob`, Flutter `+build`, `Cargo.lock`/`uv.lock`/`package-lock.json`, Go `/v2+` checks, `tag-only` or SemVer/PEP 440 `manifest` `-alpha.N`/`-beta.N`/`-rc.N` pre-releases, monorepo `tagPrefix`), enforces OIDC Trusted Publishing, multi-channel pre-release isolation, SLSA provenance, safe rollback/yank/hotfix SOPs, and optional zero-rate-limit runtime update notifications (`git ls-remote` or static `version.json`, auto-blocked on libraries & MCP/LSP stdio servers). |
@@ -191,7 +194,7 @@ python3 scripts/install.py --lang zh-CN
 ```
 
 What `install.py` configures safely (non-destructively):
-- Installs canonical skill files (including executable helper scripts `scripts/flow.py`, `scripts/check_privacy.py`, `scripts/check_code_health.py`, `scripts/sync_branch_rules.py`, `scripts/verify_showcase.py`, and `scripts/release_tool.py` on POSIX) to `~/.paseo/skills/{paseo-engineering,repo-hardening,oss-showcase,release-engineering}/` (use `--skills` to install a subset);
+- Installs canonical skill files (including executable helper scripts `scripts/flow.py`, `scripts/autoresearch_tool.py`, `scripts/spec_guard.py`, `scripts/check_privacy.py`, `scripts/check_code_health.py`, `scripts/sync_branch_rules.py`, `scripts/verify_showcase.py`, and `scripts/release_tool.py` on POSIX) to `~/.paseo/skills/{paseo-engineering,autoresearch-loop,formal-spec-guard,repo-hardening,oss-showcase,release-engineering}/` (use `--skills` to install a subset);
 - Links (or copies with `--copy` / on Windows) each selected skill into `~/.gemini/config/skills/`, `~/.codex/skills/`, and `~/.agents/skills/`;
 - Atomically backs up `~/.paseo/config.json` (preserving `0600` permissions), **non-destructively upserts** the `<!-- paseo-engineering:start/end -->` prompt block and `paseo_eng_*` role profiles while keeping any existing shared blocks or custom profiles intact, and runs `paseo reload` live. *(Check `paseo provider models <provider>` to adjust default model IDs in `profiles/` if your host exposes different model tiers.)*
 
@@ -214,6 +217,8 @@ New Paseo sessions route tasks automatically—you can also steer explicitly in 
 | Unattended overnight run | *"Pick the strongest root-cause option that survives Red-Team falsification and run end-to-end."* |
 | Force full Gear 2 rigor on a deceptive bug | *"Do not patch symptoms—run Gear 2 multi-agent discovery and cross-model review."* |
 | Resume after daemon restart or quota failover | *"Run `flow.py status` / read the run ledger (`status.md`) and continue the current task."* |
+| Quantitative performance loop under frozen harness | *"Freeze a Probe/Full benchmark harness with `lock-harness` and run 15 cycles of `autoresearch-loop`."* |
+| Sub-second TLA+ formal concurrency guard | *"Use `formal-spec-guard` to verify safety/liveness specs, broken mutations, and runtime trace conformance."* |
 | Bootstrap or harden a repository's architecture, CI & governance | *"Use `repo-hardening` to standardize governance files, architectural & complexity ratchets, privacy checks, and SHA-pinned CI."* |
 | Craft plain-language bilingual READMEs, interactive `docs/index.html` & demo film | *"Use `oss-showcase` to build bilingual READMEs, a 1:1 interactive website, and a 1080p launch video."* |
 | Set up release automation or cut an RC / stable release | *"Use `release-engineering` to prepare `release/vX.Y.Z`, verify `CHANGELOG.md`, and set up SLSA releases."* |

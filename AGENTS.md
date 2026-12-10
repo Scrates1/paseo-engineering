@@ -1,7 +1,7 @@
 # AGENTS.md — Paseo Engineering Skill Pack Invariants
 
 ## 1. Canonical Single-Track Skill Architecture
-- All skills live strictly under `skills/{paseo-engineering,repo-hardening,oss-showcase,release-engineering}/` in a single canonical English track (agents automatically reply in the user's language). Never create duplicate `skills/zh-CN/` trees.
+- All skills live strictly under `skills/{paseo-engineering,autoresearch-loop,formal-spec-guard,repo-hardening,oss-showcase,release-engineering}/` in a single canonical English track (agents automatically reply in the user's language). Never create duplicate `skills/zh-CN/` trees.
 - Root fleet manifests [`profiles.json`](profiles.json) and [`profiles.zh-CN.json`](profiles.zh-CN.json) must stay synchronized with [`profiles/paseo-profiles.en.json`](profiles/paseo-profiles.en.json) and [`profiles/paseo-profiles.zh-CN.json`](profiles/paseo-profiles.zh-CN.json) (formatted with 2-space indent, `ensure_ascii=False`, and trailing LF).
 
 ## 2. Python 3.8+ Zero-Dependency Script Contract
