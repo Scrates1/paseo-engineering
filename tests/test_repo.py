@@ -238,6 +238,11 @@ class RepoValidationTest(unittest.TestCase):
                 self.assertIn("user_custom", profile_ids)
                 self.assertIn("paseo_auto_dev_worker", profile_ids)
                 self.assertEqual(len(profile_ids), 10)
+                profiles_by_id = {p["id"]: p for p in updated["daemon"]["agentProfiles"]}
+                self.assertEqual(profiles_by_id["paseo_eng_coordinator"]["model"], "gemini-4-carbon")
+                self.assertEqual(profiles_by_id["paseo_eng_coordinator"]["thinkingOptionId"], "high")
+                self.assertEqual(profiles_by_id["paseo_eng_reviewer_gemini"]["model"], "gemini-4-neon")
+                self.assertEqual(profiles_by_id["paseo_eng_reviewer_gemini"]["thinkingOptionId"], "xhigh")
                 if os.name != "nt":
                     self.assertEqual(cfg.stat().st_mode & 0o777, 0o600)
 
@@ -596,6 +601,49 @@ class RepoValidationTest(unittest.TestCase):
         zh_skills = set(skill_path_re.findall(zh["append_system_prompt"]))
         self.assertTrue(en_skills)
         self.assertEqual(en_skills, zh_skills)
+
+    def test_antigravity_profiles_use_canonical_model_ids_and_thinking_option_ids(self) -> None:
+        suffixed_re = re.compile(r"-(?:low|medium|high|xhigh)$", re.IGNORECASE)
+        allowed_thinking = {"low", "medium", "high", "xhigh"}
+        expected_antigravity = {
+            "paseo_eng_coordinator": ("gemini-4-carbon", "high"),
+            "paseo_eng_triage": ("gemini-4-carbon", "high"),
+            "paseo_eng_explorer": ("gemini-4-carbon", "high"),
+            "paseo_eng_redteam_claude": ("claude-opus-5-5", "high"),
+            "paseo_eng_worker_claude": ("claude-opus-5-5", "high"),
+            "paseo_eng_reviewer_gemini": ("gemini-4-neon", "xhigh"),
+        }
+        manifests = [
+            ("profiles.json", "profiles"),
+            ("profiles.zh-CN.json", "profiles"),
+            ("profiles/paseo-profiles.en.json", "agentProfiles"),
+            ("profiles/paseo-profiles.zh-CN.json", "agentProfiles"),
+        ]
+        snapshots: list[dict[str, tuple[str, str]]] = []
+
+        for rel_path, key in manifests:
+            with self.subTest(manifest=rel_path):
+                raw = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
+                data = json.loads(raw)
+                self.assertEqual(raw, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+                ag_entries = [p for p in data[key] if p.get("provider") == "antigravity"]
+                self.assertEqual(len(ag_entries), len(expected_antigravity))
+                seen: dict[str, tuple[str, str]] = {}
+                for entry in ag_entries:
+                    pid = entry["id"]
+                    model = entry.get("model", "")
+                    thinking = entry.get("thinkingOptionId")
+                    self.assertIsNone(
+                        suffixed_re.search(model),
+                        f"{rel_path}:{pid} embeds deprecated thinking suffix in model '{model}'",
+                    )
+                    self.assertIn(thinking, allowed_thinking, f"{rel_path}:{pid} invalid thinkingOptionId={thinking!r}")
+                    seen[pid] = (model, thinking)
+                self.assertEqual(seen, expected_antigravity)
+                snapshots.append(seen)
+
+        for snap in snapshots[1:]:
+            self.assertEqual(snap, snapshots[0])
 
 
 if __name__ == "__main__":
