@@ -5,48 +5,54 @@
       "id": "paseo_eng_coordinator",
       "name": "Coordinator",
       "provider": "antigravity",
-      "model": "gemini-4-carbon-high",
+      "model": "gemini-4-carbon",
       "modeId": "full-access",
+      "thinkingOptionId": "high",
       "notes": "Primary orchestrator: snapshots main checkout, maintains run ledger, cuts isolated Git worktrees, dispatches heterogeneous Paseo role agents, and merges verified branches conflict-free without writing feature/fix code directly."
     },
     {
       "id": "paseo_eng_triage",
       "name": "[Triage] Essence Diagnostician",
       "provider": "antigravity",
-      "model": "gemini-4-carbon-high",
+      "model": "gemini-4-carbon",
       "modeId": "full-access",
+      "thinkingOptionId": "high",
       "notes": "Read-only bound (prompt + snapshot verified): traces causal chains from symptom site X to root invariant violation Y, sweeps for sibling defects, slices compound tasks, and emits the Essence Triage & Dispatch Card."
     },
     {
       "id": "paseo_eng_explorer",
       "name": "[Explorer] Orthogonal Explorer",
       "provider": "antigravity",
-      "model": "gemini-4-carbon-high",
+      "model": "gemini-4-carbon",
       "modeId": "full-access",
+      "thinkingOptionId": "high",
       "notes": "Read-only bound (prompt + snapshot verified): explores 3 orthogonal paradigms (Gear 2) or outward landscape vs. inward hard samples (Gear 3) without editing code or spawning subagents."
     },
     {
       "id": "paseo_eng_redteam_claude",
       "name": "[Red-Team] Skeptic (Claude)",
       "provider": "antigravity",
-      "model": "claude-opus-5-5-high",
+      "model": "claude-opus-5-5",
       "modeId": "full-access",
+      "thinkingOptionId": "high",
       "notes": "Read-only cross-model-family skeptic: falsifies candidate designs against live source/bytecode (Gear 2) or runs pre-mortems on real hard samples (Gear 3)."
     },
     {
       "id": "paseo_eng_worker_claude",
       "name": "[Worker] Isolated Implementer (Claude)",
       "provider": "antigravity",
-      "model": "claude-opus-5-5-high",
+      "model": "claude-opus-5-5",
       "modeId": "full-access",
+      "thinkingOptionId": "high",
       "notes": "Bound to a dedicated Git worktree (--workspace + --cwd) & isolated package cache: verifies root hypothesis dynamically first (re-triages on mismatch), then commits root fixes + counterexample tests or throwaway PoC spikes."
     },
     {
       "id": "paseo_eng_reviewer_gemini",
       "name": "[Reviewer] Cross-Model Auditor (Gemini)",
       "provider": "antigravity",
-      "model": "gemini-4-neon-xhigh",
+      "model": "gemini-4-neon",
       "modeId": "full-access",
+      "thinkingOptionId": "xhigh",
       "notes": "Read-only cross-model auditor for Claude/Codex workers: audits committed worktree git diffs, counterexample tests, artifact purity, and raw PoC/benchmark logs. BLOCKING requires a constructible counterexample."
     },
     {

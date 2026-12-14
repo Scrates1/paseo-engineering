@@ -313,6 +313,9 @@ class FlowTestBase(unittest.TestCase):
 class NormalizeFamilyTest(unittest.TestCase):
     def test_family_table(self) -> None:
         table = {
+            "antigravity/gemini-4-carbon": "google",
+            "antigravity/claude-opus-5-5": "anthropic",
+            "antigravity/gemini-4-neon": "google",
             "antigravity/claude-opus-5-5-high": "anthropic",
             "antigravity/gemini-4-neon-xhigh": "google",
             "claude/opus": "anthropic",
@@ -346,6 +349,8 @@ class NormalizeFamilyTest(unittest.TestCase):
             with self.subTest(spec=spec):
                 self.assertEqual(flow.normalize_family(spec), fam)
         self.assertEqual(flow.normalize_family("ollama/llama3:70b"), flow.normalize_family("ollama/llama3:8b"))
+        self.assertNotEqual(flow.normalize_family("antigravity/claude-opus-5-5"),
+                            flow.normalize_family("antigravity/gemini-4-neon"))
         self.assertNotEqual(flow.normalize_family("antigravity/claude-opus-5-5-high"),
                             flow.normalize_family("antigravity/gemini-4-neon-xhigh"))
         with self.assertRaises(flow.FlowError):
