@@ -59,7 +59,7 @@
       "id": "paseo_eng_worker_codex",
       "name": "[Worker] Isolated Implementer (Codex)",
       "provider": "codex",
-      "model": "gpt-6.1-sol",
+      "model": "gpt-6.3-astra",
       "modeId": "full-access",
       "thinkingOptionId": "high",
       "notes": "Bound to a dedicated Git worktree (--workspace + --cwd) & isolated package cache: verifies root-cause assumptions first, commits root fixes and counterexample tests, and returns raw verification logs."
@@ -68,7 +68,7 @@
       "id": "paseo_eng_reviewer_codex",
       "name": "[Reviewer] Cross-Model Auditor (Codex)",
       "provider": "codex",
-      "model": "gpt-6.1-sol",
+      "model": "gpt-6.3-astra",
       "modeId": "auto-review",
       "thinkingOptionId": "xhigh",
       "notes": "Read-only bound (prompt + Coordinator main/worktree snapshot verified) cross-model skeptic/auditor for Gemini/Claude workers: performs Red-Team falsification, dual-lens diff review, and raw data audits."

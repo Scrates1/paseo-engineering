@@ -67,7 +67,7 @@
       "id": "paseo_eng_worker_codex",
       "name": "[Worker] 隔离执行员 (Codex)",
       "provider": "codex",
-      "model": "gpt-6.1-sol",
+      "model": "gpt-6.3-astra",
       "modeId": "full-access",
       "thinkingOptionId": "high",
       "notes": "物理绑定独立 Git worktree (--workspace + --cwd) 与隔离包缓存：先验证根因假设，再执行源头修复与反例单测、完成分支提交并返回原始验证证据。"
@@ -76,7 +76,7 @@
       "id": "paseo_eng_reviewer_codex",
       "name": "[Reviewer] 异构审查官 (Codex)",
       "provider": "codex",
-      "model": "gpt-6.1-sol",
+      "model": "gpt-6.3-astra",
       "modeId": "auto-review",
       "thinkingOptionId": "xhigh",
       "notes": "只读约束（提示词+协调官双快照校验）跨模型红队与审查官：面向 Gemini/Claude 执行员执行代码证伪、双视角 diff 审查与原始数据审计。"
