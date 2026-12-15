@@ -645,6 +645,70 @@ class RepoValidationTest(unittest.TestCase):
         for snap in snapshots[1:]:
             self.assertEqual(snap, snapshots[0])
 
+    def test_release_showcase_bridge_workflows_ordering_and_three_skill_handoff(self) -> None:
+        release_wf = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        publish_section = release_wf.split("\n  publish:\n", 1)[1]
+        pos_extract = publish_section.index('--write-notes "${RUNNER_TEMP}/release-notes.md"')
+        pos_gate = publish_section.index('--release-notes "${RUNNER_TEMP}/release-notes.md"')
+        pos_attest = publish_section.index("actions/attest-build-provenance@")
+        pos_upload = publish_section.index("gh release upload")
+        pos_edit = publish_section.index("gh release edit")
+        pos_create = publish_section.index("gh release create")
+        pos_readback = publish_section.index('--json body --jq \'.body\' > "${RUNNER_TEMP}/published-release-notes.md"')
+        pos_readback_verify = publish_section.index('--release-notes "${RUNNER_TEMP}/published-release-notes.md"')
+
+        self.assertLess(pos_extract, pos_gate)
+        self.assertLess(pos_gate, pos_attest)
+        self.assertLess(pos_gate, pos_upload)
+        self.assertLess(pos_gate, pos_edit)
+        self.assertLess(pos_gate, pos_create)
+        self.assertLess(pos_create, pos_readback)
+        self.assertLess(pos_readback, pos_readback_verify)
+        self.assertIn('--match-file "${RUNNER_TEMP}/release-notes.md"', publish_section[pos_readback_verify:])
+        self.assertEqual(publish_section.count('--notes-file "${RUNNER_TEMP}/release-notes.md"'), 2)
+
+        # Verify Linux & Windows pre-publish jobs and ci.yml also run notes showcase verification
+        self.assertIn('--release-notes "${RUNNER_TEMP}/release-notes.md"', release_wf.split("\n  verify-windows:\n", 1)[0])
+        self.assertIn('--release-notes "$env:RUNNER_TEMP/release-notes.md"', release_wf)
+        ci_wf = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn('--release-notes "${RUNNER_TEMP}/release-notes.md"', ci_wf)
+        self.assertIn('--release-notes "$env:RUNNER_TEMP/release-notes.md"', ci_wf)
+
+        # Verify release-workflow.md template enforces vendoring both scripts, pre-write gate, and live body read-back
+        wf_tpl = (REPO_ROOT / "skills" / "release-engineering" / "references" / "release-workflow.md").read_text(encoding="utf-8")
+        self.assertIn("scripts/release_tool.py", wf_tpl)
+        self.assertIn("scripts/verify_showcase.py", wf_tpl)
+        tpl_shape5_yaml = wf_tpl.split("### Shape 5", 1)[1].split("```yaml", 1)[1].split("```", 1)[0]
+        pos_tpl_write = tpl_shape5_yaml.index('--write-notes "${RUNNER_TEMP}/release-notes.md"')
+        pos_tpl_gate = tpl_shape5_yaml.index('scripts/verify_showcase.py --release-notes "${RUNNER_TEMP}/release-notes.md"')
+        self.assertLess(pos_tpl_write, pos_tpl_gate)
+        self.assertLess(pos_tpl_gate, tpl_shape5_yaml.index("gh release upload"))
+        self.assertLess(pos_tpl_gate, tpl_shape5_yaml.index("gh release edit"))
+        self.assertLess(pos_tpl_gate, tpl_shape5_yaml.index("gh release create"))
+        self.assertIn("--json body --jq '.body'", wf_tpl)
+        self.assertIn("--match-file", wf_tpl)
+
+        # Verify verify_showcase.py does not duplicate release_tool.py's prose analyzer / term allowlist
+        vs_src = (REPO_ROOT / "skills" / "oss-showcase" / "scripts" / "verify_showcase.py").read_text(encoding="utf-8")
+        self.assertNotIn("NOTES_TECH_ALLOWLIST", vs_src)
+        self.assertNotIn("_find_notes_english_leaks_in_zh", vs_src)
+
+        # Verify three-skill handoff across SKILL.md files (proactive loading, role allocation, no extra user stop)
+        rel_skill = (REPO_ROOT / "skills" / "release-engineering" / "SKILL.md").read_text(encoding="utf-8")
+        oss_skill = (REPO_ROOT / "skills" / "oss-showcase" / "SKILL.md").read_text(encoding="utf-8")
+        eng_skill = (REPO_ROOT / "skills" / "paseo-engineering" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("oss-showcase", rel_skill)
+        self.assertIn("scripts/verify_showcase.py", rel_skill)
+        self.assertIn("proactively load", rel_skill)
+        self.assertIn("Release Page & Release Notes Acceptance Branch", oss_skill)
+        self.assertIn("--expect-sha256", oss_skill)
+        self.assertIn("never sufficient", oss_skill)
+        self.assertIn("without adding an extra human confirmation stop", oss_skill)
+        self.assertIn("Release & Showcase Three-Skill Handoff", eng_skill)
+        self.assertIn("Perspective Allocation Across Existing Roles", eng_skill)
+        self.assertIn("no new profile", eng_skill)
+        self.assertIn("zero nested subagent dispatching", eng_skill)
+
 
 if __name__ == "__main__":
     unittest.main()

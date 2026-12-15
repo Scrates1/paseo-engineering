@@ -20,8 +20,9 @@ git ls-remote --tags https://github.com/actions/attest-build-provenance refs/tag
 2. **Hardened `actions/checkout`, Explicit `timeout-minutes` & Least-Privilege Permissions**:
    - Always pass `persist-credentials: false` on `actions/checkout` so `GITHUB_TOKEN` is never written to `.git/config` where build scripts or third-party package hooks could read it (add `fetch-depth: 0` if running `git describe` or branch ancestry checks). When invoking `gh release` in `run:` steps, explicitly declare `env: { GH_TOKEN: ${{ github.token }} }` on that step (GitHub Actions does not auto-export `GH_TOKEN` into shell steps).
    - Set explicit `timeout-minutes` on every job (e.g. `15`–`30`), and declare top-level `permissions: contents: read`. Elevate permissions (`contents: write`, `packages: write`, `id-token: write`, `attestations: write`) **only** on the narrowest publish job(s) gated by `needs: [validate]`.
-3. **Deterministic Metadata Gate & Multi-Job `$GITHUB_OUTPUT` (`validate` job)**:
-   - Run the vendored `python3 scripts/release_tool.py verify` in `validate` and expose job `outputs` so separate downstream registry/tap jobs gate cleanly at the **job `if:` level** (avoiding unnecessary OIDC token minting or runner startup when skipped):
+3. **Deterministic Metadata & Release-Notes Gate + Multi-Job `$GITHUB_OUTPUT` (`validate` job)**:
+   - Vendor **both** standalone scripts into the repository (`scripts/release_tool.py` and `scripts/verify_showcase.py`, `chmod +x`, zero cross-skill imports; legacy single-script repos remain supported independently).
+   - Run the vendored `python3 scripts/release_tool.py verify` in `validate` to write `${RUNNER_TEMP}/release-notes.md` and expose job `outputs`, then immediately verify **the exact same file** with `python3 scripts/verify_showcase.py --release-notes "${RUNNER_TEMP}/release-notes.md"` **before** any downstream publish job starts (avoiding unnecessary OIDC token minting, attestations, or partial writes when notes fail):
      ```yaml
      jobs:
        validate:
@@ -49,10 +50,13 @@ git ls-remote --tags https://github.com/actions/attest-build-provenance refs/tag
                python3 scripts/release_tool.py verify \
                  --repo . \
                  --tag "${GITHUB_REF_NAME}" \
+                 --write-notes "${RUNNER_TEMP}/release-notes.md" \
                  --github-output "${GITHUB_OUTPUT}"
+           - name: Verify final release notes showcase gate
+             run: python3 scripts/verify_showcase.py --release-notes "${RUNNER_TEMP}/release-notes.md"
      ```
    - Run full test suites, lockfile parity checks, dependency audits, privacy checks, and assert `git status --porcelain --ignore-submodules=none` is empty after build.
-   - Inside single-job or per-job `publish` steps, `--write-notes "${RUNNER_TEMP}/release-notes.md"` and `--github-env "${GITHUB_ENV}"` export uppercase `BASE_VERSION`, `RELEASE_VERSION`, `PEP440_VERSION`, `RELEASE_TAG`, `TAG_PREFIX`, `PRERELEASE_MODE`, `IS_PRERELEASE`, `PRERELEASE_CHANNEL`, `NPM_DIST_TAG`, `RELEASE_TITLE`, `BUILD_METADATA`, and `ARCHIVE_PREFIX`.
+   - Inside every `publish` job, extract `${RUNNER_TEMP}/release-notes.md` (`--write-notes "${RUNNER_TEMP}/release-notes.md"` and `--github-env "${GITHUB_ENV}"`, exporting uppercase `BASE_VERSION`, `RELEASE_VERSION`, `PEP440_VERSION`, `RELEASE_TAG`, `TAG_PREFIX`, `PRERELEASE_MODE`, `IS_PRERELEASE`, `PRERELEASE_CHANNEL`, `NPM_DIST_TAG`, `RELEASE_TITLE`, `BUILD_METADATA`, and `ARCHIVE_PREFIX`) and run `python3 scripts/verify_showcase.py --release-notes "${RUNNER_TEMP}/release-notes.md"` **strictly before any publish write operation** (including `gh release upload --clobber`, `gh release edit`, `gh release create`, attestations, or registry uploads) so a failed notes gate produces **zero external writes**.
 
 ---
 
@@ -123,8 +127,17 @@ git ls-remote --tags https://github.com/actions/attest-build-provenance refs/tag
 ### Shape 5 · Source, Plugin & Skill Archives (`git archive`)
 
 - Configure `.gitattributes` `export-ignore` on dev-only paths (`.github`, `tests`, `scripts`, `release.config.json`, linter configs, heavy docs media).
-- Build deterministic archive, assert zero dev-path leaks, generate portable `.sha256`, attest with `actions/attest-build-provenance`, and publish using an **idempotent rerun-safe GitHub Release step** (with `env: { GH_TOKEN: ${{ github.token }} }`):
+- Build deterministic archive, assert zero dev-path leaks, generate portable `.sha256`, attest with `actions/attest-build-provenance`, and publish using an **idempotent rerun-safe GitHub Release step** (with `env: { GH_TOKEN: ${{ github.token }} }`)—gating the exact `--notes-file` with `scripts/verify_showcase.py --release-notes` **strictly before** any `gh release upload --clobber`, `gh release edit`, or `gh release create`:
   ```yaml
+  - name: Extract & verify final release notes before publish
+    run: |
+      python3 scripts/release_tool.py verify \
+        --repo . \
+        --tag "${GITHUB_REF_NAME}" \
+        --write-notes "${RUNNER_TEMP}/release-notes.md" \
+        --github-env "${GITHUB_ENV}"
+      python3 scripts/verify_showcase.py --release-notes "${RUNNER_TEMP}/release-notes.md"
+
   - name: Build & publish verified GitHub Release
     env:
       GH_TOKEN: ${{ github.token }}
@@ -148,10 +161,11 @@ git ls-remote --tags https://github.com/actions/attest-build-provenance refs/tag
       COMMON_FLAGS=(--title "${RELEASE_TITLE}" --notes-file "${RUNNER_TEMP}/release-notes.md")
       if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
         gh release upload "${RELEASE_TAG}" "${RELEASE_ARCHIVE}" "${RELEASE_ARCHIVE}.sha256" --clobber
+        # On rerun, publish any leftover draft without passing --latest so older tag retries never roll back /releases/latest.
         if [[ "${IS_PRERELEASE}" == "true" ]]; then
-          gh release edit "${RELEASE_TAG}" "${COMMON_FLAGS[@]}" --prerelease
+          gh release edit "${RELEASE_TAG}" --draft=false "${COMMON_FLAGS[@]}" --prerelease
         else
-          gh release edit "${RELEASE_TAG}" "${COMMON_FLAGS[@]}" --prerelease=false --latest
+          gh release edit "${RELEASE_TAG}" --draft=false "${COMMON_FLAGS[@]}" --prerelease=false
         fi
       else
         if [[ "${IS_PRERELEASE}" == "true" ]]; then
@@ -174,11 +188,17 @@ git ls-remote --tags https://github.com/actions/attest-build-provenance refs/tag
 
 Never declare a release complete without verifying the live published artifacts across every active channel:
 
-- **GitHub Release & Pre-Release Flag**:
+- **GitHub Release, Pre-Release Flag & Live Body Read-Back**:
   ```bash
-  gh release view "${RELEASE_TAG}" --json tagName,isPrerelease,assets
+  gh release view "${RELEASE_TAG}" --json tagName,isDraft,isPrerelease,assets
+  NOTES_DIR="${RUNNER_TEMP:-$(mktemp -d)}"
+  gh release view "${RELEASE_TAG}" --json body --jq '.body' > "${NOTES_DIR}/published-release-notes.md"
+  python3 scripts/verify_showcase.py \
+    --release-notes "${NOTES_DIR}/published-release-notes.md" \
+    --match-file "${NOTES_DIR}/release-notes.md"
   ```
-  Confirm `isPrerelease` matches `IS_PRERELEASE`, `.sha256` / archives are non-empty, and (for stable releases) `/releases/latest` resolves to `${RELEASE_TAG}`.
+  *(If `scripts/verify_showcase.py` is not vendored in the repo, invoke the installed skill's bundled copy—e.g. `~/.paseo/skills/oss-showcase/scripts/verify_showcase.py`—or pass `--expect-sha256 <reviewed-sha256>` when checking against an audited hash.)*
+  Confirm `isDraft` is `false`, `isPrerelease` matches `IS_PRERELEASE`, applicable channel artifacts (`.sha256`/archives only when shipping archives; otherwise registry package/image digest/tag) are intact, the live read-back `body` matches the pre-verified `release-notes.md` (no silent truncation, broken links, or stale draft body), and (for stable releases) `/releases/latest` resolves to `${RELEASE_TAG}`.
 - **SLSA Provenance**: `gh attestation verify <downloaded-artifact> --repo <owner/repo>`
 - **npm**: `npm view <pkg> dist-tags --json` (confirm `latest` was **not** overwritten by an alpha/beta/RC, and `version` matches on stable).
 - **PyPI / crates.io**: Verify package metadata version and clean install in an isolated temporary environment.

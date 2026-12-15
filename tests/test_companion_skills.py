@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -2115,6 +2116,435 @@ class ReleaseToolTest(unittest.TestCase):
             self.assertIsNone(payload["changelog"])
             self.assertFalse(notes_path.exists())
 
+    def test_blocks_legacy_mixed_language_try_changelog_and_formats_zh_and_bilingual(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # 1. Legacy mixed-language Try changelog MUST be blocked before writing notes
+            bad_repo = base / "bad-mixed"
+            bad_repo.mkdir()
+            (bad_repo / "VERSION").write_text("0.2.0\n", encoding="utf-8")
+            (bad_repo / "CHANGELOG.md").write_text(
+                "# Changelog\n\n## 0.2.0 - 2026-12-15\n\n"
+                "### 新增\n- 支持多机自动同步配置。\n\n"
+                "### 安装\n```bash\npaseo plugin install example/demo\n```\n\n"
+                "### Multi-device Try\n"
+                "- Install on desktop A.\n"
+                "- Run sync on laptop B.\n"
+                "- Verify status on server C.\n",
+                encoding="utf-8",
+            )
+            bad_notes = base / "bad-notes.md"
+            rc_bad, payload_bad = self._run_release_cli_json([
+                "verify", "--repo", str(bad_repo), "--tag", "v0.2.0",
+                "--write-notes", str(bad_notes), "--json",
+            ])
+            self.assertEqual(rc_bad, 1)
+            self.assertFalse(payload_bad["ok"])
+            self.assertFalse(bad_notes.exists())
+            self.assertTrue(any("mixes Chinese and English" in e for e in payload_bad["errors"]))
+
+            # 2. Pure Chinese with product names, CLI, URLs, code fences & technical terms MUST pass without English shell
+            zh_repo = base / "zh-clean"
+            zh_repo.mkdir()
+            (zh_repo / "VERSION").write_text("0.2.0\n", encoding="utf-8")
+            (zh_repo / "release.config.json").write_text(
+                json.dumps({
+                    "projectName": "Demo Sync",
+                    "repoSlug": "example/demo",
+                    "archivePrefix": "demo",
+                    "changelog": "CHANGELOG.md",
+                    "prereleaseMode": "tag-only",
+                    "versionFiles": [{"path": "VERSION", "type": "raw"}],
+                }),
+                encoding="utf-8",
+            )
+            (zh_repo / "CHANGELOG.md").write_text(
+                "# 更新日志\n\n## 0.2.0 - 2026-12-15\n\n"
+                "### 新增\n"
+                "- **Paseo Fleet**：支持在 macOS / Linux / Windows 通过 GitHub Actions 执行 OIDC 与 SLSA 发布。\n"
+                "- 新增 `verify_showcase.py --release-notes` 独立验收入口，参考 [CHANGELOG.md](https://github.com/example/demo/blob/v0.2.0/CHANGELOG.md)。\n\n"
+                "### 安装\n"
+                "```bash\n"
+                "# Install on desktop A and verify status\n"
+                "python3 scripts/install.py --lang zh-CN\n"
+                "```\n"
+                "- 安装完成后执行 `paseo status` 检查同步状态。\n",
+                encoding="utf-8",
+            )
+            zh_notes = base / "zh-rc-notes.md"
+            rc_zh, _ = self._run_release_cli_json([
+                "verify", "--repo", str(zh_repo), "--tag", "v0.2.0-rc.1",
+                "--write-notes", str(zh_notes), "--json",
+            ])
+            self.assertEqual(rc_zh, 0)
+            zh_txt = zh_notes.read_text(encoding="utf-8")
+            self.assertIn("## 0.2.0-rc.1 更新内容", zh_txt)
+            self.assertIn("本版本为**预发布候选版**", zh_txt)
+            self.assertIn("## 校验与历史", zh_txt)
+            self.assertIn("`demo-0.2.0-rc.1.zip.sha256`", zh_txt)
+            self.assertNotIn("What's Changed", zh_txt)
+            self.assertNotIn("## Verification", zh_txt)
+            self.assertNotIn("pre-release candidate", zh_txt)
+            self.assertTrue(verify_showcase.verify_release_notes_file(zh_notes)["ok"])
+
+            # 3. Partitioned bilingual (both ### 中文 first and ### English first, with #### subsections)
+            for idx, body_cl in enumerate((
+                "### 中文\n\n- 新增多机配置同步。\n- 修复压缩包校验。\n\n### English\n\n- Added multi-device config sync.\n- Fixed archive checksum.\n",
+                "### English\n\n#### Added\n- Added multi-device config sync.\n\n### 中文\n\n#### 新增\n- 新增多机配置同步。\n",
+            )):
+                bi_repo = base / f"bi-{idx}"
+                bi_repo.mkdir()
+                (bi_repo / "VERSION").write_text("0.3.0\n", encoding="utf-8")
+                (bi_repo / "release.config.json").write_text(
+                    json.dumps({
+                        "projectName": "Demo Sync",
+                        "repoSlug": "example/demo",
+                        "archivePrefix": "demo",
+                        "changelog": "CHANGELOG.md",
+                        "prereleaseMode": "tag-only",
+                        "versionFiles": [{"path": "VERSION", "type": "raw"}],
+                    }),
+                    encoding="utf-8",
+                )
+                (bi_repo / "CHANGELOG.md").write_text(f"# Changelog\n\n## 0.3.0 - 2026-12-15\n\n{body_cl}", encoding="utf-8")
+                bi_notes = base / f"bi-{idx}-notes.md"
+                rc_bi, _ = self._run_release_cli_json([
+                    "verify", "--repo", str(bi_repo), "--tag", "v0.3.0-rc.1",
+                    "--write-notes", str(bi_notes), "--json",
+                ])
+                self.assertEqual(rc_bi, 0)
+                bi_txt = bi_notes.read_text(encoding="utf-8")
+                self.assertTrue(bi_txt.startswith("## 0.3.0-rc.1\n"))
+                self.assertIn("### 中文", bi_txt)
+                self.assertIn("### English", bi_txt)
+                self.assertIn("本版本为**预发布候选版**", bi_txt)
+                self.assertIn("This is a **pre-release candidate**", bi_txt)
+                self.assertIn("#### 校验与历史", bi_txt)
+                self.assertIn("#### Verification", bi_txt)
+                vs_bi = verify_showcase.verify_release_notes_file(bi_notes)
+                self.assertTrue(vs_bi["ok"], f"Bilingual notes failed showcase gate: {vs_bi['errors']}")
+                self.assertEqual(vs_bi["locale"], "bilingual")
+
+    def test_bilingual_and_mixed_language_counterexamples_rejected_by_release_tool(self) -> None:
+        bad_cases = [
+            ("missing_en", "### 中文\n\n- 新增功能。\n"),
+            ("missing_zh", "### English\n\n- Added feature.\n"),
+            ("dup_zh", "### 中文\n\n- 一。\n\n### English\n\n- One.\n\n### 中文\n\n- 二。\n"),
+            ("empty_zh", "### 中文\n\n### English\n\n- Added feature.\n"),
+            ("unequal_counts", "### 中文\n\n- 第一项。\n- 第二项。\n\n### English\n\n- First item.\n"),
+            ("stray_before", "Intro sentence.\n\n### 中文\n\n- 第一项。\n\n### English\n\n- First item.\n"),
+            ("stray_h3", "### 中文\n\n- 第一项。\n\n### English\n\n- First item.\n\n### Multi-device Try\n- Install on desktop A.\n"),
+            ("en_in_zh", "### 中文\n\n- Install on desktop A.\n\n### English\n\n- Install on desktop A.\n"),
+            ("zh_in_en", "### 中文\n\n- 支持多机同步。\n\n### English\n\n- 支持多机同步。\n"),
+            ("short_en_in_zh", "- 修复启动失败。Try it.\n"),
+            ("short_en_in_zh_ascii_dot", "- 修复启动失败. Try it.\n"),
+            ("short_en_in_bilingual_zh", "### 中文\n\n- 修复启动失败。Try it.\n\n### English\n\n- Fixed startup failure.\n"),
+            ("short_en_after_url_in_zh", "- 详见 https://docs.example.com/指南。Try it.\n"),
+            ("trailing_en_sentence", "- 支持多机同步。Install on desktop A and run sync now.\n"),
+        ]
+        for label, body in bad_cases:
+            with self.subTest(case=label):
+                errs = release_tool.validate_changelog_body(body)
+                self.assertTrue(errs, f"Expected validation error for {label}")
+                with self.assertRaises(ValueError):
+                    release_tool.format_release_notes(
+                        base_version="0.2.0",
+                        release_version="0.2.0",
+                        is_prerelease=False,
+                        changelog_body=body,
+                    )
+
+        # Benign proper-noun / acronym terms after Chinese sentence boundary must NOT false-positive
+        benign_zh = "- 修复启动失败。GitHub Actions / Paseo Fleet / SHA-256 / macOS / Keep a Changelog。\n"
+        self.assertEqual(release_tool.validate_changelog_body(benign_zh), [])
+
+        # Fenced code block containing '### 中文' inside an English changelog must NOT trigger false positive
+        en_with_fence = (
+            "- Documented bilingual partition syntax.\n\n"
+            "```markdown\n"
+            "### 中文\n"
+            "- 示例条目。\n"
+            "```\n"
+        )
+        self.assertEqual(release_tool.validate_changelog_body(en_with_fence), [])
+        rendered = release_tool.format_release_notes(
+            base_version="0.2.0",
+            release_version="0.2.0",
+            is_prerelease=False,
+            changelog_body=en_with_fence,
+        )
+        self.assertIn("## What's Changed in 0.2.0", rendered)
+
+    def test_bidirectional_zh_en_sentence_boundaries_and_internal_dots(self) -> None:
+        bad_cases = [
+            ("leading_try_it", "- Try it. 修复启动失败。\n"),
+            ("leading_install_desktop", "- Install on desktop A. 新增多机同步。\n"),
+            ("leading_try_it_no_space", "- Try it.修复启动失败。\n"),
+            ("leading_install_no_space", "- Install on desktop A.新增多机同步。\n"),
+            ("trailing_try_it_no_space", "- 修复启动失败.Try it.\n"),
+            ("trailing_install_no_space", "- 新增多机同步.Install on desktop A.\n"),
+            ("leading_excl_no_space", "- Try it!修复启动失败。\n"),
+            ("leading_qmark_no_space", "- Try it?修复启动失败。\n"),
+            ("trailing_excl_no_space", "- 修复启动失败!Try it!\n"),
+            ("trailing_qmark_no_space", "- 修复启动失败?Try it?\n"),
+            ("middle_try_it", "- 前置说明。Try it. 修复启动失败。\n"),
+            ("middle_try_it_no_space", "- 前置说明.Try it.修复启动失败。\n"),
+            ("middle_install", "- 前置说明。Install on desktop A. 后续说明。\n"),
+            ("quoted_ascii_leading", '- "Try it." 修复启动失败。\n'),
+            ("quoted_ascii_leading_no_space", '- "Try it."修复启动失败。\n'),
+            ("quoted_curly_leading_no_space", "- “Try it.”修复启动失败。\n"),
+            ("quoted_single_leading", "- 'Try it.' 修复启动失败。\n"),
+            ("quoted_cjk_leading_no_space", "- 「Try it.」修复启动失败。\n"),
+            ("paren_leading", "- (Try it.) 修复启动失败。\n"),
+            ("quoted_trailing_no_space", '- 修复启动失败."Try it."\n'),
+            ("quoted_curly_trailing", "- 修复启动失败。“Try it.”\n"),
+            ("quoted_both_no_space", "- “修复启动失败.”“Try it.”\n"),
+            ("quoted_cjk_before_dot_no_space", "- 「修复启动失败」.Try it.\n"),
+            ("quoted_middle_no_space", '- 前置说明."Try it."后续说明。\n'),
+            ("quoted_excl_after_quote", '- "Try it"! 修复启动失败。\n'),
+            ("multiline_leading_try_it", "- Try it.\n  修复启动失败。\n"),
+            ("multiline_leading_install", "- Install on desktop A.\n  新增多机同步。\n"),
+            ("multiline_trailing_try_it", "- 修复启动失败。\n  Try it.\n"),
+            (
+                "bilingual_leading_try_it",
+                "### 中文\n\n- Try it. 修复启动失败。\n\n### English\n\n- Try it. Fixed startup failure.\n",
+            ),
+            (
+                "bilingual_leading_install",
+                "### 中文\n\n- Install on desktop A. 新增多机同步。\n\n### English\n\n- Install on desktop A. Added multi-device sync.\n",
+            ),
+            (
+                "bilingual_middle_try_it",
+                "### 中文\n\n- 前置说明。Try it. 修复启动失败。\n\n### English\n\n- Prefix. Fixed startup failure.\n",
+            ),
+            (
+                "bilingual_quoted_no_space",
+                '### 中文\n\n- "Try it."修复启动失败。\n\n### English\n\n- Fixed startup failure.\n',
+            ),
+        ]
+        for label, body in bad_cases:
+            with self.subTest(bad_case=label):
+                errs = release_tool.validate_changelog_body(body)
+                self.assertTrue(errs, f"Expected validation error for {label}")
+                with self.assertRaises(ValueError):
+                    release_tool.format_release_notes(
+                        base_version="0.2.0",
+                        release_version="0.2.0",
+                        is_prerelease=False,
+                        changelog_body=body,
+                    )
+
+        for nl_case in (
+            "Try it.\n修复启动失败。",
+            "修复启动失败。\r\nTry it.",
+            "Try it\n修复启动失败。",
+        ):
+            with self.subTest(newline_direct=nl_case):
+                self.assertTrue(release_tool._find_english_leak_in_zh_lines([nl_case]))
+
+        good_cases = [
+            ("internal_eg_nodejs", "- macOS / npm（e.g. Node.js）支持多机同步。\n"),
+            ("internal_eg_paren", "- macOS / npm (e.g. Linux) 修复启动失败。\n"),
+            ("internal_eg_ie", "- 修复启动失败，e.g. macOS / npm 与 i.e. Node.js 20。\n"),
+            ("internal_dotted_tech", "- 支持 Node.js、ASP.NET、Socket.IO 与 Python 3.12（v1.2）运行。\n"),
+            ("internal_dotfile_ellipsis", "- macOS / npm .env 配置与 ... 省略提示修复。\n"),
+            ("leading_proper_nouns", "- GitHub Actions / Paseo Fleet. 修复启动失败。\n"),
+            ("leading_acronyms", "- SHA-256 / OIDC / SLSA. 修复启动失败。\n"),
+            ("leading_keep_a_changelog", "- Keep a Changelog. 修复启动失败。\n"),
+            ("trailing_proper_nouns_ascii_dot", "- 修复启动失败. GitHub Actions / Paseo Fleet.\n"),
+            (
+                "version_cli_url",
+                "- 升级至 v1.2.3-rc.1 并执行 --write-notes 与 release_tool.py，详见 [指南](https://docs.example.com/try-it)。\n",
+            ),
+            ("inline_code_en_sentences", "- 使用 `Try it.` 与 `Install on desktop A.` 示例命令完成验证。\n"),
+        ]
+        for label, body in good_cases:
+            with self.subTest(good_case=label):
+                self.assertEqual(release_tool.validate_changelog_body(body), [])
+
+        bi_benign = (
+            "### 中文\n\n"
+            "- 支持 macOS / npm（e.g. Node.js）并通过 --write-notes 校验 v1.2.3，详见 [指南](https://docs.example.com/guide)。\n\n"
+            "### English\n\n"
+            "- Support macOS / npm (e.g. Node.js) and verify v1.2.3 via --write-notes; see [guide](https://docs.example.com/guide).\n"
+        )
+        self.assertEqual(release_tool.validate_changelog_body(bi_benign), [])
+        rendered = release_tool.format_release_notes(
+            base_version="0.2.0",
+            release_version="0.2.0",
+            is_prerelease=False,
+            changelog_body=bi_benign,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_p = Path(tmp) / "notes.md"
+            notes_p.write_text(rendered, encoding="utf-8")
+            vs_res = verify_showcase.verify_release_notes_file(notes_p)
+            self.assertTrue(vs_res["ok"], f"Unexpected showcase failure: {vs_res['errors']}")
+
+    def test_cleaned_token_trailing_sentence_boundaries_and_url_dots(self) -> None:
+        bad_cases = [
+            ("zh_url_read_guide", "- Read the guide at https://docs.example.com. 修复启动失败。\n"),
+            ("zh_url_try_it", "- Try it at https://docs.example.com. 修复启动失败。\n"),
+            ("zh_url_excl", "- Try it at https://docs.example.com! 修复启动失败。\n"),
+            ("zh_url_qmark", "- Try it at https://docs.example.com? 修复启动失败。\n"),
+            ("zh_url_no_space_cjk", "- Try it at https://docs.example.com.修复启动失败。\n"),
+            ("zh_url_quoted_inside", '- Read the guide at "https://docs.example.com." 修复启动失败。\n'),
+            ("zh_url_quoted_outside", '- Read the guide at "https://docs.example.com". 修复启动失败。\n'),
+            ("zh_url_quoted_no_space", '- Try it at "https://docs.example.com."修复启动失败。\n'),
+            ("zh_url_bold", "- **Read the guide at https://docs.example.com.** 修复启动失败。\n"),
+            ("zh_url_trailing_en", "- 详见 https://docs.example.com. Try it.\n"),
+            ("zh_mailto_leading_en", "- Contact us at mailto:ops@example.com. 修复启动失败。\n"),
+            ("zh_rel_path_dot", "- Check the scripts/install.py. 修复启动失败。\n"),
+            ("zh_rel_path_no_space", "- Check the docs/guide.修复启动失败。\n"),
+            ("zh_rel_path_trailing_en", "- 详见 docs/guide. Try it.\n"),
+            ("zh_filename_dot", "- Check the README.md. 修复启动失败。\n"),
+            ("zh_semver_dot", "- Upgrade to v1.2.3-rc.1. 修复启动失败。\n"),
+            ("zh_cli_flag_dot", "- Run with --write-notes. 修复启动失败。\n"),
+            ("zh_inline_code_dot", "- Run the command `paseo sync`. 修复启动失败。\n"),
+            (
+                "bi_url_read_guide",
+                "### 中文\n\n- Read the guide at https://docs.example.com. 修复启动失败。\n\n"
+                "### English\n\n- Read the guide at https://docs.example.com. Fixed startup failure.\n",
+            ),
+            (
+                "bi_url_try_it",
+                "### 中文\n\n- Try it at https://docs.example.com. 修复启动失败。\n\n"
+                "### English\n\n- Try it at https://docs.example.com. Fixed startup failure.\n",
+            ),
+            (
+                "bi_rel_path_dot",
+                "### 中文\n\n- Check the scripts/install.py. 修复启动失败。\n\n"
+                "### English\n\n- Check the scripts/install.py. Fixed startup failure.\n",
+            ),
+            (
+                "bi_url_trailing_en",
+                "### 中文\n\n- 详见 https://docs.example.com. Try it.\n\n"
+                "### English\n\n- See https://docs.example.com. Try it.\n",
+            ),
+        ]
+        for label, body in bad_cases:
+            with self.subTest(bad_case=label):
+                errs = release_tool.validate_changelog_body(body)
+                self.assertTrue(errs, f"Expected validation error for {label}")
+                with self.assertRaises(ValueError):
+                    release_tool.format_release_notes(
+                        base_version="0.2.0",
+                        release_version="0.2.0",
+                        is_prerelease=False,
+                        changelog_body=body,
+                    )
+
+        good_cases = [
+            ("zh_url_period_benign", "- 详见 https://docs.example.com. 修复启动失败。\n"),
+            ("zh_url_internal_dots_query", "- 详见 https://docs.example.com/v1.2.3/guide.html?a=1&b=2，支持多机同步。\n"),
+            ("zh_url_paren_internal_dots", "- macOS / npm（https://docs.example.com/node.js/guide）修复启动失败。\n"),
+            ("zh_url_cjk_path_cli_ver", "- 详见 https://docs.example.com/指南，升级至 v1.2.3-rc.1 并执行 --write-notes。\n"),
+            ("zh_path_filename_code", "- 查看 scripts/install.py、README.md 与 `paseo sync` 完成配置。\n"),
+        ]
+        for label, body in good_cases:
+            with self.subTest(good_case=label):
+                self.assertEqual(release_tool.validate_changelog_body(body), [])
+
+        bi_good = (
+            "### 中文\n\n"
+            "- 详见 https://docs.example.com/v1.2.3/guide.html，运行 scripts/install.py（--write-notes）与 `paseo sync`。\n\n"
+            "### English\n\n"
+            "- See https://docs.example.com/v1.2.3/guide.html and run scripts/install.py (--write-notes) with `paseo sync`.\n"
+        )
+        self.assertEqual(release_tool.validate_changelog_body(bi_good), [])
+        rendered = release_tool.format_release_notes(
+            base_version="0.2.0",
+            release_version="0.2.0",
+            is_prerelease=False,
+            changelog_body=bi_good,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_p = Path(tmp) / "notes.md"
+            notes_p.write_text(rendered, encoding="utf-8")
+            vs_res = verify_showcase.verify_release_notes_file(notes_p)
+            self.assertTrue(vs_res["ok"], f"Unexpected showcase failure: {vs_res['errors']}")
+
+    def test_unicode_whitespace_sentence_boundaries_in_zh_notes(self) -> None:
+        ws_variants = (
+            ("u3000", "\u3000"),
+            ("u00a0", "\u00a0"),
+            ("u202f", "\u202f"),
+            ("space", " "),
+            ("tab", "\t"),
+            ("lf", "\n"),
+            ("crlf", "\r\n"),
+            ("vt", "\v"),
+            ("ff", "\f"),
+        )
+        bad_cases = []
+        for ws_name, ws in ws_variants:
+            leading_line = f"- Try it.{ws}修复启动失败。"
+            trailing_line = f"- 修复启动失败.{ws}Try it."
+            bad_cases.extend(
+                [
+                    (f"mono_leading_{ws_name}", f"{leading_line}\n"),
+                    (f"mono_trailing_{ws_name}", f"{trailing_line}\n"),
+                    (
+                        f"bi_leading_{ws_name}",
+                        f"### 中文\n\n{leading_line}\n\n### English\n\n- Fixed startup failure.\n",
+                    ),
+                    (
+                        f"bi_trailing_{ws_name}",
+                        f"### 中文\n\n{trailing_line}\n\n### English\n\n- Fixed startup failure.\n",
+                    ),
+                ]
+            )
+            with self.subTest(direct_leading=ws_name):
+                self.assertTrue(release_tool._find_english_leak_in_zh_lines([leading_line]))
+            with self.subTest(direct_trailing=ws_name):
+                self.assertTrue(release_tool._find_english_leak_in_zh_lines([trailing_line]))
+
+        bad_cases.extend(
+            [
+                ("mono_quoted_u3000", '- "Try it."\u3000修复启动失败。\n'),
+                ("mono_excl_u00a0", "- Try it!\u00a0修复启动失败。\n"),
+                ("mono_qmark_u202f", "- Try it?\u202f修复启动失败。\n"),
+                ("mono_middle_u3000", "- 前置说明。Try it.\u3000修复启动失败。\n"),
+                (
+                    "bi_quoted_u3000",
+                    '### 中文\n\n- "Try it."\u3000修复启动失败。\n\n### English\n\n- Fixed startup failure.\n',
+                ),
+            ]
+        )
+
+        for label, body in bad_cases:
+            with self.subTest(bad_case=label):
+                errs = release_tool.validate_changelog_body(body)
+                self.assertTrue(errs, f"Expected validation error for {label}")
+                with self.assertRaises(ValueError):
+                    release_tool.format_release_notes(
+                        base_version="0.2.0",
+                        release_version="0.2.0",
+                        is_prerelease=False,
+                        changelog_body=body,
+                    )
+
+        good_cases = [
+            ("mono_benign_eg_u3000", "- macOS / npm（e.g.\u3000Node.js）修复启动失败。\n"),
+            ("mono_benign_proper_u00a0", "- GitHub Actions / Paseo Fleet.\u00a0修复启动失败。\n"),
+            ("mono_benign_url_u202f", "- 详见 https://docs.example.com.\u202f修复启动失败。\n"),
+            ("mono_benign_code_tab", "- 使用 `Try it.`\t完成验证。\n"),
+            (
+                "bi_benign_unicode_ws",
+                "### 中文\n\n"
+                "- macOS / npm（e.g.\u3000Node.js）修复启动失败。\n"
+                "- GitHub Actions / Paseo Fleet.\u00a0支持多机同步。\n"
+                "- 详见 https://docs.example.com.\u202f升级至 v1.2.3。\n\n"
+                "### English\n\n"
+                "- Fixed startup failure on macOS / npm (e.g. Node.js).\n"
+                "- Added multi-device sync for GitHub Actions / Paseo Fleet.\n"
+                "- See https://docs.example.com. Upgrade to v1.2.3.\n",
+            ),
+        ]
+        for label, body in good_cases:
+            with self.subTest(good_case=label):
+                self.assertEqual(release_tool.validate_changelog_body(body), [])
+
 
 class ShowcaseVerifierTest(unittest.TestCase):
     def test_clean_flagship_showcase_passes(self) -> None:
@@ -2400,6 +2830,293 @@ class ShowcaseVerifierTest(unittest.TestCase):
             self.assertIn("unfinished_placeholder", bad_rules)
             self.assertIn("broken_relative_link", bad_rules)
             self.assertIn("unquoted_mermaid_label", bad_rules)
+
+    def _run_showcase_cli_json(self, argv: list[str]) -> tuple[int, dict[str, object]]:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = verify_showcase.main(argv)
+        return rc, json.loads(buf.getvalue())
+
+    def test_release_notes_cli_blocks_legacy_mixed_shell_and_passes_clean_locales(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # 1. Exact legacy bad format: English What's Changed + Chinese body/install + ### Multi-device Try (3 EN) + English Verification
+            legacy_bad = base / "legacy-mixed-notes.md"
+            legacy_bad.write_text(
+                "## What's Changed in 0.2.0\n\n"
+                "### 新增\n"
+                "- 支持多机自动同步配置。\n\n"
+                "### 安装\n"
+                "```bash\n"
+                "paseo plugin install example/demo\n"
+                "```\n\n"
+                "### Multi-device Try\n"
+                "- Install on desktop A.\n"
+                "- Run sync on laptop B.\n"
+                "- Verify status on server C.\n\n"
+                "## Verification\n\n"
+                "- Verify the downloaded archive against `demo-0.2.0.zip.sha256`.\n"
+                "- Full release history: [CHANGELOG.md](https://github.com/example/demo/blob/v0.2.0/CHANGELOG.md).\n",
+                encoding="utf-8",
+            )
+            rc_bad, res_bad = self._run_showcase_cli_json(["--release-notes", str(legacy_bad), "--json"])
+            self.assertEqual(rc_bad, 1)
+            self.assertFalse(res_bad["ok"])
+            self.assertIn("mixed_language_release_notes", {e["rule"] for e in res_bad["errors"]})
+
+            # 2. Notes-only CLI passes without any README.md or docs/index.html for en, zh, and bilingual
+            samples = [
+                ("en", "## What's Changed in 0.2.0\n\n- Added standalone release notes verification.\n\n## Verification\n\n- Full release history: [CHANGELOG.md](https://github.com/example/demo/blob/v0.2.0/CHANGELOG.md).\n"),
+                ("zh", "> [!WARNING]\n> 本版本为**预发布候选版**（`v0.2.0-rc.1`），用于正式发布前验证。\n\n## 0.2.0-rc.1 更新内容\n\n- 支持 **Paseo Fleet** 与 GitHub Actions，运行 `paseo status` 验证。\n\n```bash\n# Install on desktop A\npython3 scripts/install.py --lang zh-CN\n```\n\n## 校验与历史\n\n- 请使用 `demo-0.2.0-rc.1.zip.sha256` 校验压缩包。\n"),
+                ("bilingual", "## 0.2.0\n\n### 中文\n\n#### 0.2.0 更新内容\n\n- 新增发布页验收门禁。\n\n### English\n\n#### What's Changed in 0.2.0\n\n- Added release-page showcase gate.\n"),
+            ]
+            for expected_locale, text in samples:
+                p = base / f"clean-{expected_locale}.md"
+                p.write_text(text, encoding="utf-8")
+                rc, res = self._run_showcase_cli_json(["--release-notes", str(p), "--json"])
+                self.assertEqual(rc, 0, f"Expected pass for {expected_locale}: {res}")
+                self.assertEqual(res["locale"], expected_locale)
+                self.assertEqual(res["mode"], "release-notes")
+
+            # 3. Reject invalid CLI combinations
+            rc_combo, res_combo = self._run_showcase_cli_json([
+                "--release-notes", str(base / "clean-en.md"), "--require-docs-site", "--json",
+            ])
+            self.assertEqual(rc_combo, 1)
+            self.assertIn("invalid_cli_combination", {e["rule"] for e in res_combo["errors"]})
+
+            rc_orphan, res_orphan = self._run_showcase_cli_json(["--expect-sha256", "a" * 64, "--json"])
+            self.assertEqual(rc_orphan, 1)
+            self.assertIn("invalid_cli_combination", {e["rule"] for e in res_orphan["errors"]})
+
+            # 4. Anti-tamper --expect-sha256 & --match-file checks
+            en_file = base / "clean-en.md"
+            _, en_res = self._run_showcase_cli_json(["--release-notes", str(en_file), "--json"])
+            expected_sha = str(en_res["sha256"])
+            self.assertEqual(len(expected_sha), 64)
+            rc_sha_ok, _ = self._run_showcase_cli_json([
+                "--release-notes", str(en_file), "--expect-sha256", expected_sha, "--json",
+            ])
+            self.assertEqual(rc_sha_ok, 0)
+
+            rc_sha_bad, res_sha_bad = self._run_showcase_cli_json([
+                "--release-notes", str(en_file), "--expect-sha256", "0" * 64, "--json",
+            ])
+            self.assertEqual(rc_sha_bad, 1)
+            self.assertIn("release_notes_sha256_mismatch", {e["rule"] for e in res_sha_bad["errors"]})
+
+            rc_sha_inv, res_sha_inv = self._run_showcase_cli_json([
+                "--release-notes", str(en_file), "--expect-sha256", "not-a-sha", "--json",
+            ])
+            self.assertEqual(rc_sha_inv, 1)
+            self.assertIn("invalid_expected_sha256", {e["rule"] for e in res_sha_inv["errors"]})
+
+            crlf_copy = base / "clean-en-crlf.md"
+            crlf_copy.write_bytes(en_file.read_text(encoding="utf-8").replace("\n", "\r\n").encode("utf-8"))
+            rc_match_ok, _ = self._run_showcase_cli_json([
+                "--release-notes", str(crlf_copy), "--match-file", str(en_file), "--json",
+            ])
+            self.assertEqual(rc_match_ok, 0)
+
+            drifted = base / "drifted.md"
+            drifted.write_text(en_file.read_text(encoding="utf-8") + "- Extra unreviewed line.\n", encoding="utf-8")
+            rc_match_bad, res_match_bad = self._run_showcase_cli_json([
+                "--release-notes", str(drifted), "--match-file", str(en_file), "--json",
+            ])
+            self.assertEqual(rc_match_bad, 1)
+            self.assertIn("release_notes_content_mismatch", {e["rule"] for e in res_match_bad["errors"]})
+
+    def test_release_notes_cli_counterexamples_hygiene_and_bilingual_symmetry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            missing = base / "does-not-exist.md"
+            self.assertEqual(verify_showcase.verify_release_notes_file(missing)["errors"][0]["rule"], "missing_release_notes")
+
+            empty = base / "empty.md"
+            empty.write_text("   \n", encoding="utf-8")
+            self.assertEqual(verify_showcase.verify_release_notes_file(empty)["errors"][0]["rule"], "empty_release_notes")
+
+            bad_utf8 = base / "bad-utf8.md"
+            bad_utf8.write_bytes(b"\xff\xfe\x00")
+            self.assertEqual(verify_showcase.verify_release_notes_file(bad_utf8)["errors"][0]["rule"], "unreadable_release_notes")
+
+            target = base / "real.md"
+            target.write_text("## 0.1.0\n\n- Ok.\n", encoding="utf-8")
+            sym = base / "link.md"
+            sym.symlink_to(target)
+            self.assertEqual(verify_showcase.verify_release_notes_file(sym)["errors"][0]["rule"], "symlink_target")
+
+            bad_cases = [
+                ("relative_link", "## What's Changed in 0.2.0\n\n- See [CHANGELOG.md](CHANGELOG.md).\n", "relative_link_in_release_notes"),
+                ("placeholder", "## What's Changed in 0.2.0\n\n- TBD: fill later.\n", "unfinished_placeholder"),
+                ("privacy", "## What's Changed in 0.2.0\n\n- Built at /" + "home/alice/project on 192.168" + ".1.9.\n", "privacy_home_path"),
+                ("details", "## What's Changed in 0.2.0\n\n- Added feature.\n\n<details><summary>More</summary>\n", "unbalanced_details_tag"),
+                ("no_bullets", "## What's Changed in 0.2.0\n\nJust a paragraph without any bullet.\n", "missing_release_notes_bullets"),
+                ("asymmetric_warn", "## 0.2.0-rc.1\n\n### 中文\n\n> [!WARNING]\n> 本版本为预发布候选版。\n\n- 新增功能。\n\n### English\n\n- Added feature.\n", "bilingual_warning_mismatch"),
+                ("mixed_level", "## 中文\n\n- 新增功能。\n\n### English\n\n- Added feature.\n", "inconsistent_bilingual_heading_level"),
+                ("outer_shell", "## What's Changed in 0.2.0\n\n### 中文\n\n- 新增功能。\n\n### English\n\n- Added feature.\n\n## Verification\n\n- Verify archive.\n", "unpartitioned_release_notes_content"),
+                ("count_mismatch", "## 0.2.0\n\n### 中文\n\n- 一。\n- 二。\n\n### English\n\n- One.\n", "bilingual_item_count_mismatch"),
+                ("cjk_visible_label_in_en", "## 0.2.0\n\n### 中文\n\n- 阅读 [指南](https://docs.example.com/guide)。\n\n### English\n\n- Read [中文指南](https://docs.example.com/guide).\n", "mixed_language_release_notes"),
+            ]
+            for name, content, expected_rule in bad_cases:
+                with self.subTest(case=name):
+                    p = base / f"{name}.md"
+                    p.write_text(content, encoding="utf-8")
+                    res = verify_showcase.verify_release_notes_file(p)
+                    self.assertFalse(res["ok"], f"Expected failure for {name}")
+                    self.assertIn(expected_rule, {e["rule"] for e in res["errors"]})
+
+            # Chained release_tool -> verify_showcase regression: URLs with CJK/ASCII targets never distort locale detection
+            chained_cases = [
+                ("en", "- Read [guide](https://docs.example.com/指南).\n"),
+                ("en", "- See https://docs.example.com/指南 and <https://docs.example.com/安装>.\n"),
+                ("zh", "- 阅读 [指南](https://docs.example.com/getting-started) 与 https://docs.example.com/what-is-changed。\n"),
+                (
+                    "bilingual",
+                    "### 中文\n\n- 阅读 [指南](https://docs.example.com/getting-started)。\n\n"
+                    "### English\n\n- Read [guide](https://docs.example.com/指南).\n",
+                ),
+            ]
+            for idx, (exp_locale, cl_body) in enumerate(chained_cases):
+                with self.subTest(chained=idx, expected_locale=exp_locale):
+                    self.assertEqual(release_tool.validate_changelog_body(cl_body), [])
+                    rendered = release_tool.format_release_notes(
+                        base_version="0.2.0",
+                        release_version="0.2.0",
+                        is_prerelease=False,
+                        changelog_body=cl_body,
+                        archive_prefix="demo",
+                        repo_slug="example/demo",
+                        tag="v0.2.0",
+                    )
+                    out_p = base / f"chained-url-{idx}.md"
+                    out_p.write_text(rendered, encoding="utf-8")
+                    rc_c, res_c = self._run_showcase_cli_json(["--release-notes", str(out_p), "--json"])
+                    self.assertEqual(rc_c, 0, f"Unexpected failure for {exp_locale}: {res_c}")
+                    self.assertEqual(res_c["locale"], exp_locale)
+
+    def test_offline_vendored_scripts_standalone_and_simulated_ci_publish_gate(self) -> None:
+        rt_src = REPO_ROOT / "skills" / "release-engineering" / "scripts" / "release_tool.py"
+        vs_src = REPO_ROOT / "skills" / "oss-showcase" / "scripts" / "verify_showcase.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # 1. Legacy single-script offline repo (ONLY release_tool.py)
+            legacy_rt_repo = base / "legacy-rt-only"
+            (legacy_rt_repo / "scripts").mkdir(parents=True)
+            shutil.copy2(rt_src, legacy_rt_repo / "scripts" / "release_tool.py")
+            (legacy_rt_repo / "VERSION").write_text("0.1.0\n", encoding="utf-8")
+            (legacy_rt_repo / "CHANGELOG.md").write_text("# Changelog\n\n## 0.1.0 - 2026-12-15\n\n- Initial release.\n", encoding="utf-8")
+            notes_only_rt = base / "legacy-rt-notes.md"
+            proc_rt = subprocess.run(
+                [sys.executable, "-B", str(legacy_rt_repo / "scripts" / "release_tool.py"),
+                 "verify", "--repo", str(legacy_rt_repo), "--tag", "v0.1.0", "--write-notes", str(notes_only_rt)],
+                cwd=legacy_rt_repo, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc_rt.returncode, 0, proc_rt.stderr)
+            self.assertTrue(notes_only_rt.is_file())
+
+            # 2. Standalone single-script offline dir (ONLY verify_showcase.py, no README.md)
+            legacy_vs_dir = base / "legacy-vs-only"
+            (legacy_vs_dir / "scripts").mkdir(parents=True)
+            shutil.copy2(vs_src, legacy_vs_dir / "scripts" / "verify_showcase.py")
+            proc_vs = subprocess.run(
+                [sys.executable, "-B", str(legacy_vs_dir / "scripts" / "verify_showcase.py"),
+                 "--release-notes", str(notes_only_rt)],
+                cwd=legacy_vs_dir, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc_vs.returncode, 0, proc_vs.stderr)
+
+            # 3. Mode A dual-script offline repo + simulated CI publish gate (zero writes on fail; new/rerun/prerelease + body read-back)
+            dual_repo = base / "dual-vendor-repo"
+            (dual_repo / "scripts").mkdir(parents=True)
+            shutil.copy2(rt_src, dual_repo / "scripts" / "release_tool.py")
+            shutil.copy2(vs_src, dual_repo / "scripts" / "verify_showcase.py")
+            (dual_repo / "VERSION").write_text("0.2.0\n", encoding="utf-8")
+            (dual_repo / "release.config.json").write_text(
+                json.dumps({
+                    "projectName": "Offline App",
+                    "repoSlug": "example/offline-app",
+                    "archivePrefix": "offline-app",
+                    "changelog": "CHANGELOG.md",
+                    "prereleaseMode": "tag-only",
+                    "versionFiles": [{"path": "VERSION", "type": "raw"}],
+                }),
+                encoding="utf-8",
+            )
+            (dual_repo / "CHANGELOG.md").write_text(
+                "# Changelog\n\n## 0.2.0 - 2026-12-15\n\n"
+                "### 中文\n\n- 支持离线双脚本发布验收。\n\n"
+                "### English\n\n- Added offline dual-script release-page verification.\n",
+                encoding="utf-8",
+            )
+
+            gh_log = base / "gh-calls.log"
+            gh_state = base / "gh-releases.json"
+            gh_state.write_text("{}", encoding="utf-8")
+
+            def run_publish_sim(tag: str, notes_file: Path, *, tamper_notes: str = "") -> tuple[int, list[str]]:
+                gh_log.write_text("", encoding="utf-8")
+                proc_v = subprocess.run(
+                    [sys.executable, "-B", str(dual_repo / "scripts" / "release_tool.py"),
+                     "verify", "--repo", str(dual_repo), "--tag", tag, "--write-notes", str(notes_file)],
+                    cwd=dual_repo, capture_output=True, text=True, check=False,
+                )
+                if proc_v.returncode != 0:
+                    return proc_v.returncode, []
+                if tamper_notes:
+                    notes_file.write_text(tamper_notes, encoding="utf-8")
+                proc_gate = subprocess.run(
+                    [sys.executable, "-B", str(dual_repo / "scripts" / "verify_showcase.py"),
+                     "--release-notes", str(notes_file)],
+                    cwd=dual_repo, capture_output=True, text=True, check=False,
+                )
+                if proc_gate.returncode != 0:
+                    return proc_gate.returncode, [ln for ln in gh_log.read_text(encoding="utf-8").splitlines() if ln]
+
+                state = json.loads(gh_state.read_text(encoding="utf-8"))
+                calls: list[str] = []
+                is_pre = "-rc." in tag
+                if tag in state:
+                    calls.append(f"upload {tag} --clobber")
+                    calls.append(f"edit {tag} --draft=false --notes-file {notes_file} {'--prerelease' if is_pre else '--prerelease=false'}")
+                else:
+                    calls.append(f"create {tag} --verify-tag --notes-file {notes_file} {'--prerelease' if is_pre else '--latest'}")
+                state[tag] = {"body": notes_file.read_text(encoding="utf-8"), "isPrerelease": is_pre}
+                gh_state.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+                gh_log.write_text("\n".join(calls) + "\n", encoding="utf-8")
+
+                readback = base / f"readback-{tag}.md"
+                readback.write_text(state[tag]["body"], encoding="utf-8")
+                proc_rb = subprocess.run(
+                    [sys.executable, "-B", str(dual_repo / "scripts" / "verify_showcase.py"),
+                     "--release-notes", str(readback), "--match-file", str(notes_file)],
+                    cwd=dual_repo, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(proc_rb.returncode, 0, proc_rb.stderr)
+                return 0, calls
+
+            # Failure blocks ALL writes (0 gh calls!)
+            rc_fail, calls_fail = run_publish_sim(
+                "v0.2.0", base / "tampered.md",
+                tamper_notes="## What's Changed in 0.2.0\n\n### 新增\n- 中文。\n\n### Multi-device Try\n- Install on desktop A.\n",
+            )
+            self.assertEqual(rc_fail, 1)
+            self.assertEqual(calls_fail, [])
+
+            # New pre-release, new stable release, and rerun of stable release (without --latest)
+            rc_pre, calls_pre = run_publish_sim("v0.2.0-rc.1", base / "same-pre.md")
+            self.assertEqual(rc_pre, 0)
+            self.assertTrue(calls_pre[0].startswith("create v0.2.0-rc.1") and "--prerelease" in calls_pre[0])
+
+            rc_new, calls_new = run_publish_sim("v0.2.0", base / "same-stable.md")
+            self.assertEqual(rc_new, 0)
+            self.assertTrue(calls_new[0].startswith("create v0.2.0") and "--latest" in calls_new[0])
+
+            rc_rerun, calls_rerun = run_publish_sim("v0.2.0", base / "same-stable.md")
+            self.assertEqual(rc_rerun, 0)
+            self.assertEqual(calls_rerun[0], "upload v0.2.0 --clobber")
+            self.assertIn("--draft=false", calls_rerun[1])
+            self.assertNotIn("--latest", calls_rerun[1])
 
 
 class BranchRulesEngineTest(unittest.TestCase):

@@ -21,8 +21,8 @@ Select the mode matching the user's request before editing any file:
 | Mode | Trigger / Goal | Primary Runbook |
 | :--- | :--- | :--- |
 | **Mode A · Bootstrap / Upgrade Pipeline** | Set up or standardize versioning, CI release pipeline, OIDC publishing, or runtime update checks | §1 → §2 → **§3** (+ load [references/release-workflow.md](references/release-workflow.md); load [references/update-notifier.md](references/update-notifier.md) *only* if eligible) |
-| **Mode B · Cut a Release (`Pre-release` or `Stable`)** | Prepare a release branch, bump versions/lockfiles, validate `CHANGELOG.md`, tag, and verify live assets | §1 → **§4** (consult [references/release-workflow.md](references/release-workflow.md) §3 for channel verification) |
-| **Mode C · Rollback / Yank / Forward Hotfix** | Contain a broken or regressed release safely and ship `vX.Y.(Z+1)` without breaking lockfiles | §1 → **§5** |
+| **Mode B · Cut a Release (`Pre-release` or `Stable`)** | Prepare a release branch, bump versions/lockfiles, validate `CHANGELOG.md`, pass mandatory `oss-showcase` release-page acceptance, tag, and verify live assets & body | §1 → **§4** (handoff to `oss-showcase` §7; consult [references/release-workflow.md](references/release-workflow.md) §3 for channel + body read-back) |
+| **Mode C · Rollback / Yank / Forward Hotfix** | Contain a broken or regressed release safely and ship `vX.Y.(Z+1)` without breaking lockfiles (still gated by `oss-showcase` §7) | §1 → **§5** |
 
 ---
 
@@ -31,7 +31,7 @@ Select the mode matching the user's request before editing any file:
 1. **PR-First & Green-CI Before Tagging**: Never push release commits directly to a protected `main` branch and never push a release tag until every required CI check passes on the PR.
 2. **Strict Pre-Release Channel Isolation**: `-alpha.N`, `-beta.N`, and `-rc.N` tags (`N >= 1`) must **never** masquerade as stable releases—never become GitHub `/releases/latest`, npm dist-tag `latest`, PyPI/Cargo stable versions, Docker `:latest`/`:X.Y`, Homebrew/Scoop stable formulas, desktop `latest.json` updater feeds, or static `version.json` stable feeds.
 3. **Single-Source Version & Lockfile Parity**: Every manifest, workspace/nested lockfile entry (`Cargo.lock`, `uv.lock`, `package-lock.json`), mobile `+build` version, compile-time version constant (`version.{ts,py,go,rs}`), and download badge must update atomically from `release.config.json` and pass CI parity verification.
-4. **Placeholder-Free `CHANGELOG.md` Truth**: Every release requires a `## X.Y.Z - YYYY-MM-DD` (or `## [X.Y.Z] - YYYY-MM-DD` / `## [X.Y.Z](https://...) - YYYY-MM-DD`) section with plain-language user-facing bullet points and zero placeholder text; extract Release Notes directly from `CHANGELOG.md`.
+4. **Placeholder-Free `CHANGELOG.md` Truth & Mandatory Showcase Release-Page Gate**: Every release requires a `## X.Y.Z - YYYY-MM-DD` (or `## [X.Y.Z] - YYYY-MM-DD` / `## [X.Y.Z](https://...) - YYYY-MM-DD`) section with plain-language user-facing bullet points and zero placeholder text. Extract Release Notes directly from `CHANGELOG.md` in legacy monolingual English, pure Chinese, or structured partitioned bilingual (`### 中文` / `### English`, never wrapping Chinese prose in an English shell), and **pass `oss-showcase` §7 (Release Page & Release Notes Acceptance Branch) on the exact final notes artifact before any tag push or publish write**.
 5. **Immutable Published Tags & Zero Long-Lived Secrets**: Never force-move or delete an already-published stable tag (breaks lockfile hashes, `sum.golang.org`, and CDN caches). Prefer OIDC Trusted Publishing and live 40-char SHA-pinned CI Actions over static tokens.
 
 ---
@@ -44,7 +44,8 @@ Select the mode matching the user's request before editing any file:
 - **Project-scoped `xml`** (`pom.xml`, `Directory.Build.props`, `*.csproj` up to depth 3 skipping `<parent>`/`<dependencies>`/`<ItemGroup>`), **`regex`** (supports named `(?P<version>...)` / `(?P<version_1>...)`),
 - **Monorepo `glob` specs** (`{ "glob": "packages/*/package.json", "type": "json", "keys": ["version"], "exclude": [...] }`),
 - **Pure tag-driven repos** (`"versionSource": "git-tag"` for zero-manifest Go modules, with automatic Go Semantic Import Versioning `/v2+` `go.mod` validation), and
-- **Automatic Lockfile Sync & Drift Check** (`Cargo.lock`, `uv.lock` including `dynamic = ["version"]` projects, and `package-lock.json` across root, nested subdirs, and workspace entries).
+- **Automatic Lockfile Sync & Drift Check** (`Cargo.lock`, `uv.lock` including `dynamic = ["version"]` projects, and `package-lock.json` across root, nested subdirs, and workspace entries), and
+- **Locale-Clean Release Notes Extraction & Validation**: Supports legacy monolingual English, pure Chinese (localized title, pre-release warning, checksum, and history links with zero English outer shell), and structured partitioned bilingual (`### 中文` / `### English`); rejects Try-style mixed-language headings/paragraphs, missing/duplicate/empty partitions, and unequal item counts while excluding fenced code, inline code, URLs, CLI flags, and technical terms.
 
 ```json
 {
@@ -87,11 +88,11 @@ Select the mode matching the user's request before editing any file:
 2. **Confirm Ambiguous Decisions Once**:
    Ask concise questions **only** if ambiguous: (a) which registries/channels publish automatically on tag push, (b) `"tag-only"` vs `"manifest"` pre-release strategy, (c) lockstep vs independent monorepo tags, and (d) **only when `updateNotifier.recommended == true` and no native updater exists**, whether to add non-intrusive runtime update notifications (**never** offer or add runtime update checks to libraries, SDKs, or stdio MCP/LSP servers).
 3. **Implement on a Feature Branch (`chore/release-pipeline`)**:
-   - **Vendor `scripts/release_tool.py`**: Copy `<skill-dir>/scripts/release_tool.py` into the repository's `scripts/release_tool.py` (`chmod +x`) so CI jobs run self-contained without external dependencies; add `scripts export-ignore` and `release.config.json export-ignore` to `.gitattributes` when shipping `git archive` packages.
+   - **Vendor Both Standalone Scripts (`scripts/release_tool.py` & `scripts/verify_showcase.py`)**: Copy `<release-engineering-dir>/scripts/release_tool.py` and `<oss-showcase-dir>/scripts/verify_showcase.py` into the repository's `scripts/` directory (`chmod +x`) as **two independent single-file stdlib copies** with zero cross-skill imports so CI runs self-contained offline (legacy repositories carrying only one script remain supported independently). Add `scripts export-ignore` (unless the repo ships runtime scripts such as an installer) and `release.config.json export-ignore` to `.gitattributes` when shipping `git archive` packages.
    - Generate or refine `release.config.json` (`inspect --write-config`) and `CHANGELOG.md`.
-   - Consult [references/release-workflow.md](references/release-workflow.md) to author `.github/workflows/release.yml` (or `.gitlab-ci.yml` on GitLab) with `persist-credentials: false`, live 40-char Action SHAs, `$GITHUB_OUTPUT` job-level pre-release gating, OIDC Trusted Publishing, cross-OS SHA-256 checksums, and SLSA build provenance.
+   - Consult [references/release-workflow.md](references/release-workflow.md) to author `.github/workflows/release.yml` (or `.gitlab-ci.yml` on GitLab) with `persist-credentials: false`, live 40-char Action SHAs, `$GITHUB_OUTPUT` job-level pre-release gating, **final release-notes verification (`verify_showcase.py --release-notes "${RUNNER_TEMP}/release-notes.md"`) strictly before every publish write operation (including `gh release upload --clobber`, `gh release edit`, and `gh release create`)**, post-publish live `body` read-back, OIDC Trusted Publishing, cross-OS SHA-256 checksums, and SLSA build provenance.
    - If runtime update awareness applies and is approved, consult [references/update-notifier.md](references/update-notifier.md) to wire single-source version parity + zero-rate-limit update probes.
-4. **Local Dry-Run Gate**: Verify workflow YAML syntax, zero floating Action tags, `python3 scripts/release_tool.py verify --repo . --tag v<current>`, stack packaging dry-run (`npm pack --dry-run` / `cargo publish --dry-run --locked` / `python3 -m build` / `git archive`), and unit tests before opening the PR.
+4. **Local Dry-Run Gate**: Verify workflow YAML syntax, zero floating Action tags, run `NOTES_DIR="$(mktemp -d)"` with `python3 scripts/release_tool.py verify --repo . --tag v<current> --write-notes "${NOTES_DIR}/release-notes.md"` and `python3 scripts/verify_showcase.py --release-notes "${NOTES_DIR}/release-notes.md"` (or invoke the installed skill-bundled scripts under `~/.paseo/skills/{release-engineering,oss-showcase}/scripts/` when not yet vendored), run applicable stack packaging dry-run (`npm pack --dry-run` / `cargo publish --dry-run --locked` / `python3 -m build` / `git archive`), and pass unit tests before opening the PR.
 
 ---
 
@@ -107,11 +108,15 @@ Select the mode matching the user's request before editing any file:
    python3 scripts/release_tool.py prepare <version> --repo .
    ```
    `prepare` atomically updates manifests, preserves or bumps mobile `+build` (`--bump-build` / `--build-number`), syncs `Cargo.lock` / `uv.lock` / `package-lock.json` root entries, and promotes `[Unreleased]` or inserts a `CHANGELOG.md` section. Refresh ecosystem-specific lockfiles (`pnpm install --lockfile-only`, `go mod tidy`) if applicable, and ensure `CHANGELOG.md` has clear user-facing highlights.
-3. **Verify Locally & Pass PR CI**:
+3. **Verify Locally, Proactively Execute `oss-showcase` §7 Release-Page Acceptance & Pass PR CI**:
    ```bash
-   python3 scripts/release_tool.py verify --repo . --tag vX.Y.Z
+   NOTES_DIR="$(mktemp -d)"
+   python3 scripts/release_tool.py verify --repo . --tag vX.Y.Z --write-notes "${NOTES_DIR}/release-notes.md"
+   python3 scripts/verify_showcase.py --release-notes "${NOTES_DIR}/release-notes.md" --json
    ```
-   Push `release/vX.Y.Z`, open the PR, and wait for every required CI check to pass.
+   *(Applies to both new releases and existing/rerun versions; if `scripts/release_tool.py` or `scripts/verify_showcase.py` is not vendored in the repo, invoke the installed skill-bundled scripts directly from `~/.paseo/skills/` or `~/.{gemini/config,codex,agents}/skills/`.)*
+   - **Mandatory Proactive `oss-showcase` §7 Handoff (Never Optional; No Pass → Publishing Forbidden)**: Even if the user only says "cut a release", proactively load **`oss-showcase` §7 (Release Page & Release Notes Acceptance Branch)** against `"${NOTES_DIR}/release-notes.md"` (rendered first-screen value/hierarchy, per-item semantic parity on install entrypoints/version/pre-release limits/applicable channel verification—never item count alone and never blocking non-archive repos on nonexistent `.zip.sha256`, isolated temp-dir install test, independent review, and preview evidence + `sha256` without adding an extra human confirmation stop). Do not duplicate `oss-showcase`'s checklist here; in multi-agent runs, follow `paseo-engineering`'s scale-tiered handoff reusing `[Worker]`, `[Red-Team]`, and `[Reviewer]`.
+   - Push `release/vX.Y.Z`, open the PR, and wait for every required CI check to pass.
 4. **Tag & Enforce Multi-Channel Pre-Release Isolation**:
 
    | Channel | Mandatory `-alpha.N` / `-beta.N` / `-rc.N` Rule | Stable `vX.Y.Z` Rule |
@@ -124,7 +129,7 @@ Select the mode matching the user's request before editing any file:
 
    - **Optional Pre-Release Smoke Test**: Push annotated `git tag -a vX.Y.Z-rc.1 -m "Release vX.Y.Z-rc.1"` via `git push origin refs/tags/vX.Y.Z-rc.1` (**never** `git push --tags`) and test real installation/upgrade.
    - **Stable Publish**: Merge the green Release PR to `main` (if `manifest` mode stamped `-rc.N`, run `prepare X.Y.Z` and pass CI first). Pull `main`, verify commit ancestry (`git fetch origin main && git merge-base --is-ancestor HEAD origin/main`), create annotated `git tag -a vX.Y.Z -m "Release vX.Y.Z"`, and push `git push origin refs/tags/vX.Y.Z`.
-5. **Post-Publish Verification**: Confirm the release workflow succeeded and verify every active channel (see [references/release-workflow.md](references/release-workflow.md) §3).
+5. **Post-Publish Verification & Live Body Read-Back**: Confirm the release workflow succeeded, verify every active channel, and read back the live GitHub Release `body` against the pre-verified release-notes file + `verify_showcase.py --release-notes` (see [references/release-workflow.md](references/release-workflow.md) §3).
 
 ---
 
@@ -142,4 +147,4 @@ Select the mode matching the user's request before editing any file:
    | **Docker / GHCR** | Re-point `:latest` and `:X.Y` back to `vX.Y.(Z-1)`'s immutable digest (`docker buildx imagetools create`) |
    | **Homebrew / Scoop / Winget** | Revert the formula/manifest bump commit in the tap/bucket repository |
 
-3. **Ship Forward Hotfix (`vX.Y.(Z+1)`)**: Cut `hotfix/vX.Y.(Z+1)`, add a regression test reproducing the defect, and execute **Mode B** for `X.Y.(Z+1)`, noting in `CHANGELOG.md` that it supersedes `X.Y.Z`.
+3. **Ship Forward Hotfix (`vX.Y.(Z+1)`)**: Cut `hotfix/vX.Y.(Z+1)`, add a regression test reproducing the defect, and execute **Mode B** for `X.Y.(Z+1)`, noting in `CHANGELOG.md` that it supersedes `X.Y.Z`. Any containment release-note edit and the forward hotfix release MUST still pass **`oss-showcase` §7 (Release Page & Release Notes Acceptance Branch)** before publishing and post-publish live `body` read-back afterward.

@@ -29,7 +29,12 @@ jobs:
           python-version: "3.12"
 
       - name: Verify release metadata & CHANGELOG.md against tag
-        run: python3 -B skills/release-engineering/scripts/release_tool.py verify --repo . --tag "$GITHUB_REF_NAME"
+        run: >-
+          python3 -B skills/release-engineering/scripts/release_tool.py verify --repo . --tag "$GITHUB_REF_NAME"
+          --write-notes "${RUNNER_TEMP}/release-notes.md"
+
+      - name: Verify generated release notes showcase gate
+        run: python3 -B skills/oss-showcase/scripts/verify_showcase.py --release-notes "${RUNNER_TEMP}/release-notes.md"
 
       - name: Privacy & secret leak scan
         run: python3 -B skills/repo-hardening/scripts/check_privacy.py --repo .
@@ -62,7 +67,12 @@ jobs:
           python-version: "3.12"
 
       - name: Verify release metadata & CHANGELOG.md against tag (Windows)
-        run: python -B skills/release-engineering/scripts/release_tool.py verify --repo . --tag "$env:GITHUB_REF_NAME"
+        run: >-
+          python -B skills/release-engineering/scripts/release_tool.py verify --repo . --tag "$env:GITHUB_REF_NAME"
+          --write-notes "$env:RUNNER_TEMP/release-notes.md"
+
+      - name: Verify generated release notes showcase gate (Windows)
+        run: python -B skills/oss-showcase/scripts/verify_showcase.py --release-notes "$env:RUNNER_TEMP/release-notes.md"
 
       - name: Run unit, E2E & AST hygiene test suite (Windows)
         run: python -B -m unittest discover -s tests -p "test_*.py" -v
@@ -94,6 +104,11 @@ jobs:
           --tag "${GITHUB_REF_NAME}"
           --write-notes "${RUNNER_TEMP}/release-notes.md"
           --github-env "${GITHUB_ENV}"
+
+      - name: Verify final release notes before publish
+        run: >-
+          python3 -B skills/oss-showcase/scripts/verify_showcase.py
+          --release-notes "${RUNNER_TEMP}/release-notes.md"
 
       - name: Build clean release archive & verify purity
         run: |
@@ -207,7 +222,7 @@ jobs:
             gh release create "${create_args[@]}"
           fi
 
-      - name: Verify published release assets
+      - name: Verify published release assets & body
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -223,3 +238,7 @@ jobs:
             echo "::error::Release ${GITHUB_REF_NAME} isPrerelease=${is_prerelease}, expected ${IS_PRERELEASE}."
             exit 1
           fi
+          gh release view "${GITHUB_REF_NAME}" --json body --jq '.body' > "${RUNNER_TEMP}/published-release-notes.md"
+          python3 -B skills/oss-showcase/scripts/verify_showcase.py \
+            --release-notes "${RUNNER_TEMP}/published-release-notes.md" \
+            --match-file "${RUNNER_TEMP}/release-notes.md"

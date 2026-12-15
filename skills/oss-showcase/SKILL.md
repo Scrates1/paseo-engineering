@@ -2,11 +2,13 @@
 name: oss-showcase
 description: >-
   Commercial-grade open-source documentation, plain-language product positioning,
-  bilingual README authoring, 1:1 interactive GitHub Pages studio, and 1080p
-  launch video workflow. Use when creating or upgrading a repository's README,
-  bilingual docs, interactive landing page (docs/index.html), or product demo
-  video/GIF so first-time visitors grasp the product in 3 seconds with zero
-  hallucinated features and zero unintelligible internal jargon.
+  bilingual README authoring, 1:1 interactive GitHub Pages studio, 1080p launch
+  video workflow, and mandatory release-page / release-notes showcase acceptance.
+  Use when creating or upgrading a repository's README, bilingual docs,
+  interactive landing page (docs/index.html), product demo video/GIF, or
+  verifying final rendered release notes before publishing so first-time visitors
+  grasp the product and release changes in 3 seconds with zero hallucinated
+  features, zero mixed-language wrappers, and zero broken links.
 ---
 
 # Open-Source Documentation, Interactive Showcase & Launch Media Workflow
@@ -88,9 +90,41 @@ Never declare showcase work complete until all three gates pass:
 1. **Automated Showcase & Privacy Linter**:
    ```bash
    python3 <skill-dir>/scripts/verify_showcase.py --repo .
+   # Standalone release-notes-only gate (invoked on the exact final notes file):
+   python3 <skill-dir>/scripts/verify_showcase.py --release-notes <path-to-release-notes.md>
    ```
    *(Pass `--require-docs-site` on Tier 2 repositories; also run `repo-hardening`'s `check_privacy.py` if present.)*
 2. **Headless Browser Runtime & Visual Inspection (Tier 2)**:
    - Load `docs/index.html` in headless Chromium both directly and inside `<iframe sandbox="allow-scripts">`; assert **0** `Runtime.exceptionThrown` and **0** `console.error`, verify `EN` ↔ `中文` switching updates both static `[data-i18n]` nodes and interactive playground state, and inspect 2x Retina screenshots of Hero, Playground, and Quick Start to eliminate orphaned single-word lines, unwanted scrollbars, or clipped headers.
 3. **Stranger Red-Team Review**:
    - Spawn an independent read-only subagent instructed to read *only* `README.md` / `README_zh.md` / `docs/index.html` as a newcomer with zero codebase context and answer: *(a) What does this project do? (b) How do I start in 60 seconds? (c) Which phrases felt vague, bloated, or confusing?* Fix every flagged friction point before committing.
+
+## 7. Release Page & Release Notes Acceptance Branch (Invoked by `release-engineering` Mode B / C)
+
+This branch is the **single authoritative showcase standard for release pages**. It is **mandatory and proactively loaded** whenever `release-engineering` cuts a new or rerun pre-release, stable release, or hotfix (`Mode B` / `Mode C`)—even if the user only says "cut a release" without naming `oss-showcase`. **Publishing is forbidden until every applicable gate below passes on the actual final release-notes artifact.**
+
+1. **Locale & Partition Contract (Single Semantic Owner in `release_tool.py`, Visible-Page Boundary Gate in `verify_showcase.py`)**:
+   - Support exactly three clean shapes derived from `CHANGELOG.md`:
+     - **Monolingual English** *(legacy default)*: pure English headings, pre-release warning, highlights, and verification copy.
+     - **Pure Chinese**: 100% Chinese headings, pre-release warning, highlights, and checksum/history copy—**never** wrap Chinese prose inside an English `What's Changed` / `Verification` / English pre-release shell.
+     - **Structured Partitioned Bilingual**: dedicated `### 中文` and `### English` partitions where each partition carries same-language titles, pre-release warnings, bullets, and verification/history copy.
+   - `release_tool.py` owns `CHANGELOG.md` source locale/mixed-paragraph validation and notes generation; `verify_showcase.py --release-notes` independently gates the final visible page's block boundaries, headings/wrappers, links, hygiene, and anti-tamper integrity (`--expect-sha256` / `--match-file`).
+2. **Automated Final-Notes Gate (New & Existing/Rerun Releases, Isolated Temp Dir)**:
+   ```bash
+   NOTES_DIR="$(mktemp -d)"
+   python3 <release-tool-path> verify --repo . --tag vX.Y.Z --write-notes "${NOTES_DIR}/release-notes.md"
+   python3 <verify-showcase-path> --release-notes "${NOTES_DIR}/release-notes.md" --json
+   ```
+   - **Locating scripts**: Prefer repo-vendored `scripts/release_tool.py` and `scripts/verify_showcase.py`; when not vendored (or CLI not installed on `PATH`), invoke the installed skill's bundled copies directly (e.g. `~/.paseo/skills/{release-engineering,oss-showcase}/scripts/` or `~/.{gemini/config,codex,agents}/skills/...`).
+   - Record the JSON output's `sha256` digest so downstream publish and read-back steps can lock the reviewed artifact via `--expect-sha256 <sha256>` or `--match-file "${NOTES_DIR}/release-notes.md"`.
+3. **Rendered Final-Page & Per-Item Semantic Parity Audit (Never Pass on Item Count Alone)**:
+   - Inspect the **final rendered Markdown / release-page preview** (not only raw `CHANGELOG.md`) across three explicit quality lenses:
+     - **First-Screen Product Value & Visual Hierarchy**: Visitors grasp what changed, why it matters, and what action to take in 3 seconds, with clean heading hierarchy and zero noisy jargon or mixed-language shells.
+     - **Install / Upgrade Entrypoint & Applicable Channel Truth**: Exact copy-pasteable install/upgrade commands, exact target version/tag, pre-release boundaries/limitations, and absolute `https://` history/docs links (no relative repo links). Verify `.sha256`/archive instructions **only when the release ships archives** (`archivePrefix` set); for non-archive channels (registries, Go modules, containers), verify the applicable channel install/digest/history details instead of artificially blocking on a nonexistent `.zip.sha256`.
+     - **Bilingual Editorial & Semantic Parity**: When bilingual (`### 中文` / `### English`), audit item by item that both editions convey identical install commands, flags, versions, caveats, and links—bullet count equality is necessary but **never sufficient**.
+4. **Real Install & Applicable Verification in an Isolated Temp Environment**:
+   - Execute the release page's documented install/upgrade command and applicable verification check (`.sha256` + archive purity for archive/binary shapes, or clean registry/dry-run/image check for non-archive shapes) inside a fresh temporary directory (`mktemp -d`) to prove newcomers can follow the page verbatim.
+5. **Independent Review, Preview Evidence (No Extra User Stop) & Post-Publish Read-Back**:
+   - Obtain independent cross-model review (`[Reviewer]` on every release; add read-only `[Red-Team]` stranger falsification on feature/minor/major releases—see `paseo-engineering` for exact role allocation with zero new profiles and zero nested subagent dispatch).
+   - Capture final preview evidence directly in the verification summary/artifact (rendered preview, reviewed `sha256`, and isolated verification log path)—this provides auditable evidence **without adding an extra human confirmation stop** beyond existing release authorization.
+   - **Post-Publish Read-Back**: Immediately after publishing (new or rerun), fetch the live release body (`gh release view <tag> --json body --jq '.body' > "${NOTES_DIR}/published-release-notes.md"`) and run `verify_showcase.py --release-notes "${NOTES_DIR}/published-release-notes.md" --match-file "${NOTES_DIR}/release-notes.md"` (or `--expect-sha256 <reviewed-sha256>`).

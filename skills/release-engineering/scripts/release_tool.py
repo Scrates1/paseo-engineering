@@ -476,6 +476,313 @@ def _resolve_build_metadata_for_prepare(
 # ---------------------------------------------------------------------------
 
 _CHANGELOG_REF_LINK_RE = re.compile(r"^\s*\[[^\]]+\]:\s*\S+.*$")
+_CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+_BILINGUAL_PART_H3_RE = re.compile(r"^###[ \t]+(中文|English)[ \t]*$", re.IGNORECASE)
+_GFM_ALERT_RE = re.compile(r"\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]", re.IGNORECASE)
+_BULLET_LINE_RE = re.compile(r"^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+\S+", re.MULTILINE)
+_MARKDOWN_LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)\r\n]+\)")
+_URL_RE = re.compile(
+    r"(?:https?|mailto):"
+    r"(?:(?![.!?]+[\"'”’」』）】》)\]*_~]*[\"'“‘「『（【《(\[]*[\u3400-\u4dbf\u4e00-\u9fff])"
+    r"[^\s<>()，。！？；、）】」』》])+",
+    re.IGNORECASE,
+)
+_URL_TRAILING_PUNCT_RE = re.compile(r"""[.!?,;:"'”’」』）】》\]*_~]+$""")
+_CLI_FLAG_RE = re.compile(r"(?<!\w)--[A-Za-z0-9][A-Za-z0-9_-]*")
+_REL_PATH_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]*[A-Za-z0-9_/-]")
+_FILENAME_TOKEN_RE = re.compile(
+    r"\b[A-Za-z0-9_.-]+\.(?:md|py|json|ya?ml|toml|xml|zip|tgz|gz|xz|bz2|sha256|sha512|"
+    r"sh|ps1|exe|dmg|deb|rpm|whl|js|ts|tsx|jsx|rs|go|html|css|txt|lock|cfg|ini|env)\b",
+    re.IGNORECASE,
+)
+_SEMVER_TOKEN_RE = re.compile(
+    r"\bv?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\b"
+)
+_PROSE_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9']*(?:-[A-Za-z][A-Za-z0-9']*)*")
+_TECH_CODE_TOKEN_RE = re.compile(r"^[A-Z]{2,}(?:-\d+)?$")
+
+_ENGLISH_HEADING_WORDS = frozenset({
+    "added",
+    "changed",
+    "changelog",
+    "deprecated",
+    "fixed",
+    "highlights",
+    "install",
+    "installation",
+    "removed",
+    "security",
+    "try",
+    "verification",
+})
+
+
+def _strip_inline_code_spans(text: str) -> str:
+    """Remove inline CommonMark backtick spans without disturbing surrounding prose."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == "\\" and i + 1 < n:
+            out.append(text[i : i + 2])
+            i += 2
+            continue
+        if text[i] != "`":
+            out.append(text[i])
+            i += 1
+            continue
+        k = i
+        while k < n and text[k] == "`":
+            k += 1
+        ticks = "`" * (k - i)
+        pos = k
+        closed_end = -1
+        while True:
+            hit = text.find(ticks, pos)
+            if hit == -1:
+                break
+            before_ok = hit == 0 or text[hit - 1] != "`"
+            after_idx = hit + len(ticks)
+            after_ok = after_idx == n or text[after_idx] != "`"
+            if before_ok and after_ok:
+                closed_end = after_idx
+                break
+            while after_idx < n and text[after_idx] == "`":
+                after_idx += 1
+            pos = after_idx
+        if closed_end != -1:
+            out.append(" ")
+            i = closed_end
+        else:
+            out.append(ticks)
+            i = k
+    return "".join(out)
+
+
+def _strip_url_match(match: Any) -> str:
+    tail = _URL_TRAILING_PUNCT_RE.search(match.group(0))
+    return f" {tail.group(0)}" if tail else " "
+
+
+def _clean_prose_line_for_lang(line: str) -> tuple[str, bool]:
+    cur = line.strip()
+    while cur.startswith(">"):
+        cur = cur[1:].lstrip()
+    is_heading = False
+    m_h = re.match(r"^#{1,6}[ \t]+(.*)$", cur)
+    if m_h:
+        is_heading = True
+        cur = m_h.group(1).strip()
+    else:
+        cur = re.sub(r"^(?:[-*+]|\d{1,9}[.)])[ \t]+", "", cur)
+    cur = _GFM_ALERT_RE.sub(" ", cur)
+    cur = re.sub(r"<!--[\s\S]*?-->", " ", cur)
+    cur = _strip_inline_code_spans(cur)
+    while True:
+        replaced = _MARKDOWN_LINK_RE.sub(r" \1 ", cur)
+        if replaced == cur:
+            break
+        cur = replaced
+    cur = re.sub(r"<[^>]+>", " ", cur)
+    cur = _URL_RE.sub(_strip_url_match, cur)
+    cur = _CLI_FLAG_RE.sub(" ", cur)
+    cur = _REL_PATH_TOKEN_RE.sub(" ", cur)
+    cur = _FILENAME_TOKEN_RE.sub(" ", cur)
+    cur = _SEMVER_TOKEN_RE.sub(" ", cur)
+    cur = re.sub(r"[*_~`]+", "", cur)
+    return cur.strip(), is_heading
+
+
+def _extract_english_prose_words(text: str) -> list[str]:
+    return [
+        tok
+        for tok in _PROSE_WORD_RE.findall(text)
+        if len(tok) > 1 and not _TECH_CODE_TOKEN_RE.match(tok)
+    ]
+
+
+def _has_lowercase_english_segment(words: list[str]) -> bool:
+    for tok in words:
+        for seg in tok.split("-"):
+            if len(seg) >= 2 and seg.islower():
+                return True
+    return False
+
+
+def _find_english_leak_in_zh_lines(lines: list[str]) -> list[str]:
+    abbr_re = re.compile(r"(?<![A-Za-z0-9])(?:[A-Za-z]\.){2,}")
+    close_q = r"""["'”’」』）】》)\]]"""
+    open_q = r"""["'“‘「『（【《(\[]"""
+    cjk = r"[\u3400-\u4dbf\u4e00-\u9fff]"
+    en_end = r"(?:(?<!\.)\.(?!\.)|[!?]+)"
+    split_re = re.compile(
+        rf"[。！？；\r\n]+|"
+        rf"{en_end}(?={close_q}*(?:$|\s|{open_q}*{cjk}))|"
+        rf"(?<={cjk}){en_end}|"
+        rf"(?<={cjk}{close_q}){en_end}|"
+        rf"(?<={cjk}{close_q}{{2}}){en_end}"
+    )
+
+    leaks: list[str] = []
+    for raw in lines:
+        if not raw.strip() or re.match(r"^[ \t]*(?:[-*_][ \t]*){3,}$", raw):
+            continue
+        clean, is_heading = _clean_prose_line_for_lang(raw)
+        if not clean:
+            continue
+        if not _CJK_CHAR_RE.search(clean):
+            words = _extract_english_prose_words(clean)
+            if (is_heading and bool({w.lower() for w in words} & _ENGLISH_HEADING_WORDS)) or (
+                len(words) >= 2 and _has_lowercase_english_segment(words)
+            ):
+                leaks.append(raw.strip())
+            continue
+
+        abbr_spans = [m.span() for m in abbr_re.finditer(clean)]
+        cuts = [0]
+        for m in split_re.finditer(clean):
+            if any(a <= m.start() < b for a, b in abbr_spans):
+                continue
+            cuts.append(m.start())
+            cuts.append(m.end())
+        cuts.append(len(clean))
+
+        for idx in range(0, len(cuts), 2):
+            seg_s = clean[cuts[idx] : cuts[idx + 1]].strip()
+            if seg_s and not _CJK_CHAR_RE.search(seg_s):
+                seg_words = _extract_english_prose_words(seg_s)
+                if len(seg_words) >= 2 and _has_lowercase_english_segment(seg_words):
+                    leaks.append(raw.strip())
+                    break
+    return leaks
+
+
+def _find_cjk_leak_in_en_lines(lines: list[str]) -> list[str]:
+    leaks: list[str] = []
+    for raw in lines:
+        if not raw.strip():
+            continue
+        clean, _ = _clean_prose_line_for_lang(raw)
+        if clean and _CJK_CHAR_RE.search(clean):
+            leaks.append(raw.strip())
+    return leaks
+
+
+def _split_non_fenced_lines(body: str) -> list[tuple[str, bool]]:
+    tagged: list[tuple[str, bool]] = []
+    fence_state: tuple[str, int] | None = None
+    for line in body.replace("\r\n", "\n").splitlines():
+        fence_state, is_fenced = _advance_markdown_fence(line, fence_state)
+        tagged.append((line, is_fenced))
+    return tagged
+
+
+def _parse_bilingual_changelog(tagged: list[tuple[str, bool]]) -> dict[str, Any]:
+    order: list[str] = []
+    partitions: dict[str, list[tuple[str, bool]]] = {}
+    duplicates: list[str] = []
+    stray_before: list[str] = []
+    stray_h3: list[str] = []
+    current_key: str | None = None
+    found_any = False
+
+    for line, is_fenced in tagged:
+        if not is_fenced:
+            stripped = line.strip()
+            m_part = _BILINGUAL_PART_H3_RE.match(stripped)
+            if m_part:
+                found_any = True
+                key = "zh" if m_part.group(1) == "中文" else "en"
+                if key in partitions:
+                    duplicates.append(m_part.group(1))
+                    current_key = None
+                else:
+                    order.append(key)
+                    partitions[key] = []
+                    current_key = key
+                continue
+            if found_any and re.match(r"^###[ \t]+\S+", stripped):
+                stray_h3.append(stripped)
+                current_key = None
+                continue
+        if not found_any:
+            if line.strip() and not re.match(r"^[ \t]*(?:[-*_][ \t]*){3,}$", line):
+                stray_before.append(line.strip())
+        elif current_key is not None:
+            partitions[current_key].append((line, is_fenced))
+
+    return {
+        "isBilingual": found_any,
+        "order": order,
+        "partitions": partitions,
+        "duplicates": duplicates,
+        "strayBefore": stray_before,
+        "strayH3": stray_h3,
+    }
+
+
+def _count_non_fenced_bullets(tagged: list[tuple[str, bool]]) -> int:
+    return sum(1 for line, is_fenced in tagged if not is_fenced and _BULLET_LINE_RE.match(line))
+
+
+def _validate_bilingual_partitions(parsed: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    if parsed["duplicates"]:
+        dups = ", ".join(parsed["duplicates"])
+        errors.append(f"CHANGELOG.md bilingual section has duplicate language partition(s): {dups}.")
+    if parsed["strayBefore"]:
+        errors.append(
+            "CHANGELOG.md bilingual section must not include unpartitioned prose before '### 中文' / '### English'."
+        )
+    if parsed.get("strayH3"):
+        errors.append(
+            f"CHANGELOG.md bilingual section has unpartitioned H3 heading '{parsed['strayH3'][0]}' "
+            "(use '####' subheadings inside '### 中文' and '### English')."
+        )
+    missing = [lbl for key, lbl in (("zh", "### 中文"), ("en", "### English")) if key not in parsed["partitions"]]
+    if missing:
+        errors.append(f"CHANGELOG.md bilingual section is missing required partition(s): {', '.join(missing)}.")
+    counts: dict[str, int] = {}
+    for key, lbl in (("zh", "### 中文"), ("en", "### English")):
+        if key not in parsed["partitions"]:
+            continue
+        part_tagged = parsed["partitions"][key]
+        part_text = "\n".join(ln for ln, _ in part_tagged).strip()
+        bullet_count = _count_non_fenced_bullets(part_tagged)
+        counts[key] = bullet_count
+        if not part_text or bullet_count == 0:
+            errors.append(f"CHANGELOG.md bilingual partition '{lbl}' must be non-empty with at least one bullet.")
+            continue
+        part_prose = [ln for ln, is_f in part_tagged if not is_f]
+        leaks = _find_english_leak_in_zh_lines(part_prose) if key == "zh" else _find_cjk_leak_in_en_lines(part_prose)
+        if leaks:
+            kind = "unlocalized English prose/heading" if key == "zh" else "Chinese prose"
+            errors.append(f"CHANGELOG.md '{lbl}' partition contains {kind}: '{leaks[0]}'.")
+    if counts.get("zh", 0) > 0 and counts.get("en", 0) > 0 and counts["zh"] != counts["en"]:
+        errors.append(
+            f"CHANGELOG.md bilingual item count mismatch: '### 中文' has {counts['zh']} bullet(s) "
+            f"vs '### English' with {counts['en']} bullet(s)."
+        )
+    return errors
+
+
+def _analyze_changelog_locale(body: str) -> tuple[str, dict[str, Any], list[str]]:
+    tagged = _split_non_fenced_lines(body)
+    parsed = _parse_bilingual_changelog(tagged)
+    if parsed["isBilingual"]:
+        return "bilingual", parsed, _validate_bilingual_partitions(parsed)
+
+    prose_lines = [ln for ln, is_f in tagged if not is_f]
+    has_cjk = any(_CJK_CHAR_RE.search(_clean_prose_line_for_lang(ln)[0]) for ln in prose_lines)
+    if has_cjk:
+        leaks = _find_english_leak_in_zh_lines(prose_lines)
+        if leaks:
+            return "zh", parsed, [
+                "CHANGELOG.md mixes Chinese and English paragraphs/headings without '### 中文' / '### English' "
+                f"partitions (found: '{leaks[0]}')."
+            ]
+        return "zh", parsed, []
+    return "en", parsed, []
 
 
 def _advance_markdown_fence(
@@ -563,12 +870,14 @@ def validate_changelog_body(body: str) -> list[str]:
     if not trimmed:
         return ["CHANGELOG.md section for this version is empty."]
     non_fenced, clean_for_placeholders = _strip_markdown_code_for_placeholder_scan(trimmed)
-    if not re.search(r"^\s*[-*]\s+\S+", non_fenced, re.MULTILINE):
+    if not _BULLET_LINE_RE.search(non_fenced):
         errors.append("CHANGELOG.md section must contain at least one bullet point describing changes.")
     for pattern in PLACEHOLDER_PATTERNS:
         if pattern.search(clean_for_placeholders):
             errors.append(f"CHANGELOG.md section still contains placeholder text matching {pattern.pattern}.")
             break
+    _, _, locale_errors = _analyze_changelog_locale(trimmed)
+    errors.extend(locale_errors)
     return errors
 
 
@@ -812,6 +1121,68 @@ def _promote_existing_changelog_for_stable(
     return bom + rebuilt
 
 
+def _render_localized_notes_block(
+    *,
+    lang: str,
+    heading_prefix: str,
+    release_version: str,
+    is_prerelease: bool,
+    effective_tag: str,
+    stable_target_tag: str,
+    body_text: str,
+    archive_prefix: str,
+    repo_slug: str,
+    emit_changes_heading: bool = True,
+) -> list[str]:
+    parts: list[str] = []
+    if is_prerelease:
+        if lang == "zh":
+            warn_line = (
+                f"> 本版本为**预发布候选版**（`{effective_tag}`），用于在 `{stable_target_tag}` "
+                "正式发布前进行验证。稳定版自动更新检查会忽略预发布版本。"
+            )
+        else:
+            warn_line = (
+                f"> This is a **pre-release candidate** (`{effective_tag}`) for validation before "
+                f"`{stable_target_tag}`. Stable auto-update checks ignore pre-releases."
+            )
+        parts.extend(["> [!WARNING]", warn_line, ""])
+
+    if emit_changes_heading:
+        changes_title = (
+            f"{heading_prefix} {release_version} 更新内容"
+            if lang == "zh"
+            else f"{heading_prefix} What's Changed in {release_version}"
+        )
+        parts.extend([changes_title, "", body_text.strip(), ""])
+    else:
+        parts.extend([body_text.strip(), ""])
+
+    verify_lines: list[str] = []
+    if archive_prefix:
+        if lang == "zh":
+            verify_lines.append(
+                f"- 请使用 `{archive_prefix}-{release_version}.zip.sha256` 校验下载的压缩包。"
+            )
+        else:
+            verify_lines.append(
+                f"- Verify the downloaded archive against `{archive_prefix}-{release_version}.zip.sha256`."
+            )
+    if repo_slug:
+        if lang == "zh":
+            verify_lines.append(
+                f"- 完整变更历史：[CHANGELOG.md](https://github.com/{repo_slug}/blob/{effective_tag}/CHANGELOG.md)。"
+            )
+        else:
+            verify_lines.append(
+                f"- Full release history: [CHANGELOG.md](https://github.com/{repo_slug}/blob/{effective_tag}/CHANGELOG.md)."
+            )
+    if verify_lines:
+        verify_title = f"{heading_prefix} 校验与历史" if lang == "zh" else f"{heading_prefix} Verification"
+        parts.extend([verify_title, "", *verify_lines, ""])
+    return parts
+
+
 def format_release_notes(
     *,
     base_version: str,
@@ -823,6 +1194,10 @@ def format_release_notes(
     tag: str = "",
     tag_prefix: str = "",
 ) -> str:
+    locale, parsed, locale_errors = _analyze_changelog_locale(changelog_body)
+    if locale_errors:
+        raise ValueError("; ".join(locale_errors))
+
     effective_prefix = tag_prefix
     if not effective_prefix and tag:
         expected_suffix = f"v{release_version}"
@@ -830,25 +1205,44 @@ def format_release_notes(
             effective_prefix = tag[: -len(expected_suffix)]
     effective_tag = tag or f"{effective_prefix}v{release_version}"
     stable_target_tag = f"{effective_prefix}v{base_version}"
-    parts: list[str] = []
-    if is_prerelease:
-        parts.extend([
-            "> [!WARNING]",
-            f"> This is a **pre-release candidate** (`{effective_tag}`) for validation before `{stable_target_tag}`. Stable auto-update checks ignore pre-releases.",
-            "",
-        ])
-    parts.extend([f"## What's Changed in {release_version}", "", changelog_body.strip(), ""])
-    verify_lines: list[str] = []
-    if archive_prefix:
-        verify_lines.append(
-            f"- Verify the downloaded archive against `{archive_prefix}-{release_version}.zip.sha256`."
-        )
-    if repo_slug:
-        verify_lines.append(
-            f"- Full release history: [CHANGELOG.md](https://github.com/{repo_slug}/blob/{effective_tag}/CHANGELOG.md)."
-        )
-    if verify_lines:
-        parts.extend(["## Verification", "", *verify_lines, ""])
+
+    if locale == "bilingual":
+        zh_text = "\n".join(ln for ln, _ in parsed["partitions"]["zh"]).strip()
+        en_text = "\n".join(ln for ln, _ in parsed["partitions"]["en"]).strip()
+        both_h4 = bool(re.match(r"^####[ \t]+", zh_text)) and bool(re.match(r"^####[ \t]+", en_text))
+        parts: list[str] = [f"## {release_version}", ""]
+        for key in parsed["order"]:
+            part_header = "### 中文" if key == "zh" else "### English"
+            part_body = zh_text if key == "zh" else en_text
+            parts.extend([part_header, ""])
+            parts.extend(
+                _render_localized_notes_block(
+                    lang=key,
+                    heading_prefix="####",
+                    release_version=release_version,
+                    is_prerelease=is_prerelease,
+                    effective_tag=effective_tag,
+                    stable_target_tag=stable_target_tag,
+                    body_text=part_body,
+                    archive_prefix=archive_prefix,
+                    repo_slug=repo_slug,
+                    emit_changes_heading=not both_h4,
+                )
+            )
+        return "\n".join(parts)
+
+    parts = _render_localized_notes_block(
+        lang=locale,
+        heading_prefix="##",
+        release_version=release_version,
+        is_prerelease=is_prerelease,
+        effective_tag=effective_tag,
+        stable_target_tag=stable_target_tag,
+        body_text=changelog_body,
+        archive_prefix=archive_prefix,
+        repo_slug=repo_slug,
+        emit_changes_heading=True,
+    )
     return "\n".join(parts)
 
 
