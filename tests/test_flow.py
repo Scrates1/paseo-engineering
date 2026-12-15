@@ -378,6 +378,84 @@ class SnapshotTest(FlowTestBase):
         self.assertNotEqual(flow.compute_repo_snapshot(self.repo)["diff_hash"], clean["diff_hash"])
 
 
+class WorktreePreflightTest(FlowTestBase):
+    def listing(self, code=129, stderr=b"error: unknown switch `z'", stdout=b""):
+        real_git_raw = flow.git_raw
+
+        def git(repo, *args, **kwargs):
+            if args == ("worktree", "list", "--porcelain", "-z"):
+                return subprocess.CompletedProcess(args, code, stdout, stderr)
+            return real_git_raw(repo, *args, **kwargs)
+
+        return mock.patch.object(flow, "git_raw", git)
+
+    def test_unsupported_git_and_retry(self) -> None:
+        with self.listing():
+            _, _, error = self.flow("init", "--repo", str(self.repo), expect=2)
+        self.assertIn("Upgrade Git or switch PATH", error)
+        self.assertFalse((self.run_dir / "state.json").exists())
+        self.assertFalse((self.run_dir / "status.md").exists())
+
+        self.gear1_ready(slices="fix")
+        isolate = ("isolate", "--slice", "fix", "--branch", "fix", "--backend", "git")
+        before = self.ledger_snapshot()
+        with self.listing():
+            _, _, error = self.flow(*isolate, expect=2)
+        self.assertIn("retry the same command", error)
+        self.assertEqual(self.ledger_snapshot(), before)
+        self.assertEqual(self.git(self.repo, "branch", "--list", "fix"), "")
+        self.flow(*isolate)
+        self.assertEqual(self.slice("fix")["state"], "ISOLATED")
+
+    def test_listing_errors(self) -> None:
+        for name, code, stderr, stdout, message in (
+            ("permission", 128, b"fatal: permission denied", b"", "permission denied"),
+            ("non-nul", 0, b"", b"worktree path\n", "NUL-delimited"),
+        ):
+            with self.subTest(name=name):
+                self.run_dir = self.tmp / name
+                with self.listing(code, stderr, stdout):
+                    _, _, error = self.flow("init", "--repo", str(self.repo), expect=2)
+                self.assertIn(message, error)
+                self.assertEqual("Upgrade Git" in error, code == 0)
+                self.assertFalse((self.run_dir / "state.json").exists())
+                self.assertFalse((self.run_dir / "status.md").exists())
+
+    @unittest.skipIf(os.name == "nt", "Windows disallows newlines in paths")
+    def test_nul_listing_preserves_newlines(self) -> None:
+        wt = self.run_dir / "line\nbreak"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "other", str(wt))
+        self.assertEqual(flow.worktree_branches(self.repo, strict=True)[wt.resolve()][0], "other")
+
+
+class ReviewRoundCapTest(FlowTestBase):
+    def reject_twice(self, lenses):
+        self.flow("isolate", "--slice", "fix", "--branch", "fix", "--backend", "git")
+        worker = ("assign-worker", "--slice", "fix", "--model", WORKER)
+        self.flow(*worker)
+        for reason, lens in zip(("empty input crashes", "duplicate input loses data"), lenses):
+            self.commit(self.wt("fix"), "change", reason, reason)
+            for active in sorted(set(lenses)):
+                self.flow("enter-review", "--slice", "fix", "--lens", active,
+                          "--reviewer-model", REVIEWER_B if active == "B" else REVIEWER)
+            self.flow("record-review", "--slice", "fix", "--verdict", "BLOCKING",
+                      "--lens", lens, "--blockers", "1", "--counterexample", reason)
+        self.flow(*worker, expect=2)
+        return self.state()
+
+    def test_different_rejections_share_cap(self) -> None:
+        self.gear1_ready(slices="fix")
+        state = self.reject_twice(("default", "default"))
+        self.assertEqual((state["gear"], state["state"]), (2, "TRIAGED"))
+        sl = state["slices"]["fix"]
+        self.assertEqual((sl["review_rounds"], sl["state"]), (2, "MUST_ESCALATE_GEAR2"))
+
+    def test_different_lenses_share_cap(self) -> None:
+        self.gear2_ready(slices="fix")
+        sl = self.reject_twice(("A", "B"))["slices"]["fix"]
+        self.assertEqual((sl["review_rounds"], sl["state"]), (2, "ROUND_CAP_REACHED"))
+
+
 class GearOneFlowTest(FlowTestBase):
     def test_gear1_happy_path_with_paseo_backend(self) -> None:
         self.gear1_ready()
