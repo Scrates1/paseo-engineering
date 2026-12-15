@@ -2464,6 +2464,87 @@ class ReleaseToolTest(unittest.TestCase):
             vs_res = verify_showcase.verify_release_notes_file(notes_p)
             self.assertTrue(vs_res["ok"], f"Unexpected showcase failure: {vs_res['errors']}")
 
+    def test_unicode_whitespace_sentence_boundaries_in_zh_notes(self) -> None:
+        ws_variants = (
+            ("u3000", "\u3000"),
+            ("u00a0", "\u00a0"),
+            ("u202f", "\u202f"),
+            ("space", " "),
+            ("tab", "\t"),
+            ("lf", "\n"),
+            ("crlf", "\r\n"),
+            ("vt", "\v"),
+            ("ff", "\f"),
+        )
+        bad_cases = []
+        for ws_name, ws in ws_variants:
+            leading_line = f"- Try it.{ws}修复启动失败。"
+            trailing_line = f"- 修复启动失败.{ws}Try it."
+            bad_cases.extend(
+                [
+                    (f"mono_leading_{ws_name}", f"{leading_line}\n"),
+                    (f"mono_trailing_{ws_name}", f"{trailing_line}\n"),
+                    (
+                        f"bi_leading_{ws_name}",
+                        f"### 中文\n\n{leading_line}\n\n### English\n\n- Fixed startup failure.\n",
+                    ),
+                    (
+                        f"bi_trailing_{ws_name}",
+                        f"### 中文\n\n{trailing_line}\n\n### English\n\n- Fixed startup failure.\n",
+                    ),
+                ]
+            )
+            with self.subTest(direct_leading=ws_name):
+                self.assertTrue(release_tool._find_english_leak_in_zh_lines([leading_line]))
+            with self.subTest(direct_trailing=ws_name):
+                self.assertTrue(release_tool._find_english_leak_in_zh_lines([trailing_line]))
+
+        bad_cases.extend(
+            [
+                ("mono_quoted_u3000", '- "Try it."\u3000修复启动失败。\n'),
+                ("mono_excl_u00a0", "- Try it!\u00a0修复启动失败。\n"),
+                ("mono_qmark_u202f", "- Try it?\u202f修复启动失败。\n"),
+                ("mono_middle_u3000", "- 前置说明。Try it.\u3000修复启动失败。\n"),
+                (
+                    "bi_quoted_u3000",
+                    '### 中文\n\n- "Try it."\u3000修复启动失败。\n\n### English\n\n- Fixed startup failure.\n',
+                ),
+            ]
+        )
+
+        for label, body in bad_cases:
+            with self.subTest(bad_case=label):
+                errs = release_tool.validate_changelog_body(body)
+                self.assertTrue(errs, f"Expected validation error for {label}")
+                with self.assertRaises(ValueError):
+                    release_tool.format_release_notes(
+                        base_version="0.2.0",
+                        release_version="0.2.0",
+                        is_prerelease=False,
+                        changelog_body=body,
+                    )
+
+        good_cases = [
+            ("mono_benign_eg_u3000", "- macOS / npm（e.g.\u3000Node.js）修复启动失败。\n"),
+            ("mono_benign_proper_u00a0", "- GitHub Actions / Paseo Fleet.\u00a0修复启动失败。\n"),
+            ("mono_benign_url_u202f", "- 详见 https://docs.example.com.\u202f修复启动失败。\n"),
+            ("mono_benign_code_tab", "- 使用 `Try it.`\t完成验证。\n"),
+            (
+                "bi_benign_unicode_ws",
+                "### 中文\n\n"
+                "- macOS / npm（e.g.\u3000Node.js）修复启动失败。\n"
+                "- GitHub Actions / Paseo Fleet.\u00a0支持多机同步。\n"
+                "- 详见 https://docs.example.com.\u202f升级至 v1.2.3。\n\n"
+                "### English\n\n"
+                "- Fixed startup failure on macOS / npm (e.g. Node.js).\n"
+                "- Added multi-device sync for GitHub Actions / Paseo Fleet.\n"
+                "- See https://docs.example.com. Upgrade to v1.2.3.\n",
+            ),
+        ]
+        for label, body in good_cases:
+            with self.subTest(good_case=label):
+                self.assertEqual(release_tool.validate_changelog_body(body), [])
+
 
 class ShowcaseVerifierTest(unittest.TestCase):
     def test_clean_flagship_showcase_passes(self) -> None:

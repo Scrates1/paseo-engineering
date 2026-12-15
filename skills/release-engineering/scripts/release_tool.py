@@ -617,7 +617,7 @@ def _find_english_leak_in_zh_lines(lines: list[str]) -> list[str]:
     en_end = r"(?:(?<!\.)\.(?!\.)|[!?]+)"
     split_re = re.compile(
         rf"[。！？；\r\n]+|"
-        rf"{en_end}(?={close_q}*(?:$|[ \t\r\n]|{open_q}*{cjk}))|"
+        rf"{en_end}(?={close_q}*(?:$|\s|{open_q}*{cjk}))|"
         rf"(?<={cjk}){en_end}|"
         rf"(?<={cjk}{close_q}){en_end}|"
         rf"(?<={cjk}{close_q}{{2}}){en_end}"
