@@ -90,6 +90,8 @@ NOTES_BILINGUAL_HDR_RE = re.compile(r"^(#{2,3})[ \t]+(中文|English)[ \t]*$", r
 NOTES_HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.*)$")
 NOTES_BULLET_RE = re.compile(r"^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+\S+")
 NOTES_WARN_ALERT_RE = re.compile(r"^[ \t]*>[ \t]*\[!WARNING\][ \t]*$", re.IGNORECASE)
+NOTES_MD_LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)\r\n]+\)")
+NOTES_URL_RE = re.compile(r"(?:https?|mailto):[^\s<>()，。！？；、）】」》]+", re.IGNORECASE)
 NOTES_EN_SHELL_RE = re.compile(
     r"(?:^#{2,6}[ \t]+(?:What's Changed\b|Verification\b)|"
     r"This is a \*\*pre-release candidate\*\*|"
@@ -1205,13 +1207,25 @@ def _is_neutral_release_title_line(line: str) -> bool:
     return bool(re.fullmatch(r"v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", title))
 
 
+def _strip_notes_visible_prose(text: str) -> str:
+    """Strip inline code, HTML comments/tags, link destinations, and bare URLs while keeping visible link labels."""
+    cur = _strip_inline_code_and_html_comments(text, strip_comments=True)
+    while True:
+        replaced = NOTES_MD_LINK_RE.sub(r" \1 ", cur)
+        if replaced == cur:
+            break
+        cur = replaced
+    cur = re.sub(r"<[^>]+>", " ", cur)
+    return NOTES_URL_RE.sub(" ", cur)
+
+
 def _find_zh_page_boundary_violation(lines: list[str]) -> str | None:
     """Detect English release-wrapper shells or pure-ASCII prose headings inside a Chinese page/partition."""
     for raw in lines:
         stripped = raw.strip()
         if not stripped:
             continue
-        no_code = _strip_inline_code_and_html_comments(stripped, strip_comments=True).strip()
+        no_code = _strip_notes_visible_prose(stripped).strip()
         if NOTES_EN_SHELL_RE.search(no_code):
             return stripped
         m_h = NOTES_HEADING_RE.match(no_code)
@@ -1332,8 +1346,7 @@ def _verify_bilingual_notes_structure(
                     "message": f"Partition '{lbl}' contains English wrapper or unlocalized heading: '{bad_zh}'.",
                 })
         else:
-            part_no_code = _strip_inline_code_and_html_comments(part_text, strip_comments=True)
-            if NOTES_CJK_RE.search(part_no_code):
+            if NOTES_CJK_RE.search(_strip_notes_visible_prose(part_text)):
                 errors.append({
                     "rule": "mixed_language_release_notes",
                     "path": rel,
@@ -1505,7 +1518,7 @@ def verify_release_notes_file(
         locale = "bilingual"
         _verify_bilingual_notes_structure(rel, parsed, errors)
     else:
-        has_cjk = bool(NOTES_CJK_RE.search(prose_clean))
+        has_cjk = bool(NOTES_CJK_RE.search(_strip_notes_visible_prose(prose_no_fences)))
         locale = "zh" if has_cjk else "en"
         if has_cjk:
             bad_zh = _find_zh_page_boundary_violation(prose_lines)

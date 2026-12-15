@@ -481,7 +481,7 @@ _BILINGUAL_PART_H3_RE = re.compile(r"^###[ \t]+(中文|English)[ \t]*$", re.IGNO
 _GFM_ALERT_RE = re.compile(r"\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]", re.IGNORECASE)
 _BULLET_LINE_RE = re.compile(r"^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+\S+", re.MULTILINE)
 _MARKDOWN_LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)\r\n]+\)")
-_URL_RE = re.compile(r"(?:https?|mailto):[^\s<>()]+", re.IGNORECASE)
+_URL_RE = re.compile(r"(?:https?|mailto):[^\s<>()，。！？；、）】」》]+", re.IGNORECASE)
 _CLI_FLAG_RE = re.compile(r"(?<!\w)--[A-Za-z0-9][A-Za-z0-9_-]*")
 _REL_PATH_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+")
 _FILENAME_TOKEN_RE = re.compile(
@@ -567,7 +567,11 @@ def _clean_prose_line_for_lang(line: str) -> tuple[str, bool]:
     cur = _GFM_ALERT_RE.sub(" ", cur)
     cur = re.sub(r"<!--[\s\S]*?-->", " ", cur)
     cur = _strip_inline_code_spans(cur)
-    cur = _MARKDOWN_LINK_RE.sub(r" \1 ", cur)
+    while True:
+        replaced = _MARKDOWN_LINK_RE.sub(r" \1 ", cur)
+        if replaced == cur:
+            break
+        cur = replaced
     cur = re.sub(r"<[^>]+>", " ", cur)
     cur = _URL_RE.sub(" ", cur)
     cur = _CLI_FLAG_RE.sub(" ", cur)
@@ -610,11 +614,11 @@ def _find_english_leak_in_zh_lines(lines: list[str]) -> list[str]:
             elif len(words) >= 2 and _has_lowercase_english_segment(words):
                 leaks.append(raw.strip())
             continue
-        for seg in re.split(r"[。！？]", clean):
+        for seg in re.split(r"[。！？；]|(?<=[\u3400-\u4dbf\u4e00-\u9fff])[.!?][ \t]+", clean):
             seg_s = seg.strip()
             if seg_s and not _CJK_CHAR_RE.search(seg_s):
                 seg_words = _extract_english_prose_words(seg_s)
-                if len(seg_words) >= 3 and _has_lowercase_english_segment(seg_words):
+                if len(seg_words) >= 2 and _has_lowercase_english_segment(seg_words):
                     leaks.append(raw.strip())
                     break
     return leaks

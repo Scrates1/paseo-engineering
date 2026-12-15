@@ -2236,6 +2236,10 @@ class ReleaseToolTest(unittest.TestCase):
             ("stray_h3", "### 中文\n\n- 第一项。\n\n### English\n\n- First item.\n\n### Multi-device Try\n- Install on desktop A.\n"),
             ("en_in_zh", "### 中文\n\n- Install on desktop A.\n\n### English\n\n- Install on desktop A.\n"),
             ("zh_in_en", "### 中文\n\n- 支持多机同步。\n\n### English\n\n- 支持多机同步。\n"),
+            ("short_en_in_zh", "- 修复启动失败。Try it.\n"),
+            ("short_en_in_zh_ascii_dot", "- 修复启动失败. Try it.\n"),
+            ("short_en_in_bilingual_zh", "### 中文\n\n- 修复启动失败。Try it.\n\n### English\n\n- Fixed startup failure.\n"),
+            ("short_en_after_url_in_zh", "- 详见 https://docs.example.com/指南。Try it.\n"),
             ("trailing_en_sentence", "- 支持多机同步。Install on desktop A and run sync now.\n"),
         ]
         for label, body in bad_cases:
@@ -2249,6 +2253,10 @@ class ReleaseToolTest(unittest.TestCase):
                         is_prerelease=False,
                         changelog_body=body,
                     )
+
+        # Benign proper-noun / acronym terms after Chinese sentence boundary must NOT false-positive
+        benign_zh = "- 修复启动失败。GitHub Actions / Paseo Fleet / SHA-256 / macOS / Keep a Changelog。\n"
+        self.assertEqual(release_tool.validate_changelog_body(benign_zh), [])
 
         # Fenced code block containing '### 中文' inside an English changelog must NOT trigger false positive
         en_with_fence = (
@@ -2678,6 +2686,7 @@ class ShowcaseVerifierTest(unittest.TestCase):
                 ("mixed_level", "## 中文\n\n- 新增功能。\n\n### English\n\n- Added feature.\n", "inconsistent_bilingual_heading_level"),
                 ("outer_shell", "## What's Changed in 0.2.0\n\n### 中文\n\n- 新增功能。\n\n### English\n\n- Added feature.\n\n## Verification\n\n- Verify archive.\n", "unpartitioned_release_notes_content"),
                 ("count_mismatch", "## 0.2.0\n\n### 中文\n\n- 一。\n- 二。\n\n### English\n\n- One.\n", "bilingual_item_count_mismatch"),
+                ("cjk_visible_label_in_en", "## 0.2.0\n\n### 中文\n\n- 阅读 [指南](https://docs.example.com/guide)。\n\n### English\n\n- Read [中文指南](https://docs.example.com/guide).\n", "mixed_language_release_notes"),
             ]
             for name, content, expected_rule in bad_cases:
                 with self.subTest(case=name):
@@ -2686,6 +2695,35 @@ class ShowcaseVerifierTest(unittest.TestCase):
                     res = verify_showcase.verify_release_notes_file(p)
                     self.assertFalse(res["ok"], f"Expected failure for {name}")
                     self.assertIn(expected_rule, {e["rule"] for e in res["errors"]})
+
+            # Chained release_tool -> verify_showcase regression: URLs with CJK/ASCII targets never distort locale detection
+            chained_cases = [
+                ("en", "- Read [guide](https://docs.example.com/指南).\n"),
+                ("en", "- See https://docs.example.com/指南 and <https://docs.example.com/安装>.\n"),
+                ("zh", "- 阅读 [指南](https://docs.example.com/getting-started) 与 https://docs.example.com/what-is-changed。\n"),
+                (
+                    "bilingual",
+                    "### 中文\n\n- 阅读 [指南](https://docs.example.com/getting-started)。\n\n"
+                    "### English\n\n- Read [guide](https://docs.example.com/指南).\n",
+                ),
+            ]
+            for idx, (exp_locale, cl_body) in enumerate(chained_cases):
+                with self.subTest(chained=idx, expected_locale=exp_locale):
+                    self.assertEqual(release_tool.validate_changelog_body(cl_body), [])
+                    rendered = release_tool.format_release_notes(
+                        base_version="0.2.0",
+                        release_version="0.2.0",
+                        is_prerelease=False,
+                        changelog_body=cl_body,
+                        archive_prefix="demo",
+                        repo_slug="example/demo",
+                        tag="v0.2.0",
+                    )
+                    out_p = base / f"chained-url-{idx}.md"
+                    out_p.write_text(rendered, encoding="utf-8")
+                    rc_c, res_c = self._run_showcase_cli_json(["--release-notes", str(out_p), "--json"])
+                    self.assertEqual(rc_c, 0, f"Unexpected failure for {exp_locale}: {res_c}")
+                    self.assertEqual(res_c["locale"], exp_locale)
 
     def test_offline_vendored_scripts_standalone_and_simulated_ci_publish_gate(self) -> None:
         rt_src = REPO_ROOT / "skills" / "release-engineering" / "scripts" / "release_tool.py"
