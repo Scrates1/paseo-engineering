@@ -191,10 +191,14 @@ Never declare a release complete without verifying the live published artifacts 
 - **GitHub Release, Pre-Release Flag & Live Body Read-Back**:
   ```bash
   gh release view "${RELEASE_TAG}" --json tagName,isDraft,isPrerelease,assets
-  gh release view "${RELEASE_TAG}" --json body --jq '.body' > "${RUNNER_TEMP:-/tmp}/published-release-notes.md"
-  python3 scripts/verify_showcase.py --release-notes "${RUNNER_TEMP:-/tmp}/published-release-notes.md"
+  NOTES_DIR="${RUNNER_TEMP:-$(mktemp -d)}"
+  gh release view "${RELEASE_TAG}" --json body --jq '.body' > "${NOTES_DIR}/published-release-notes.md"
+  python3 scripts/verify_showcase.py \
+    --release-notes "${NOTES_DIR}/published-release-notes.md" \
+    --match-file "${NOTES_DIR}/release-notes.md"
   ```
-  Confirm `isDraft` is `false`, `isPrerelease` matches `IS_PRERELEASE`, `.sha256` / archives are non-empty, the live read-back `body` matches the pre-verified `release-notes.md` (no silent truncation, broken links, or stale draft body), and (for stable releases) `/releases/latest` resolves to `${RELEASE_TAG}`.
+  *(If `scripts/verify_showcase.py` is not vendored in the repo, invoke the installed skill's bundled copy—e.g. `~/.paseo/skills/oss-showcase/scripts/verify_showcase.py`—or pass `--expect-sha256 <reviewed-sha256>` when checking against an audited hash.)*
+  Confirm `isDraft` is `false`, `isPrerelease` matches `IS_PRERELEASE`, applicable channel artifacts (`.sha256`/archives only when shipping archives; otherwise registry package/image digest/tag) are intact, the live read-back `body` matches the pre-verified `release-notes.md` (no silent truncation, broken links, or stale draft body), and (for stable releases) `/releases/latest` resolves to `${RELEASE_TAG}`.
 - **SLSA Provenance**: `gh attestation verify <downloaded-artifact> --repo <owner/repo>`
 - **npm**: `npm view <pkg> dist-tags --json` (confirm `latest` was **not** overwritten by an alpha/beta/RC, and `version` matches on stable).
 - **PyPI / crates.io**: Verify package metadata version and clean install in an isolated temporary environment.

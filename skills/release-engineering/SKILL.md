@@ -92,7 +92,7 @@ Select the mode matching the user's request before editing any file:
    - Generate or refine `release.config.json` (`inspect --write-config`) and `CHANGELOG.md`.
    - Consult [references/release-workflow.md](references/release-workflow.md) to author `.github/workflows/release.yml` (or `.gitlab-ci.yml` on GitLab) with `persist-credentials: false`, live 40-char Action SHAs, `$GITHUB_OUTPUT` job-level pre-release gating, **final release-notes verification (`verify_showcase.py --release-notes "${RUNNER_TEMP}/release-notes.md"`) strictly before every publish write operation (including `gh release upload --clobber`, `gh release edit`, and `gh release create`)**, post-publish live `body` read-back, OIDC Trusted Publishing, cross-OS SHA-256 checksums, and SLSA build provenance.
    - If runtime update awareness applies and is approved, consult [references/update-notifier.md](references/update-notifier.md) to wire single-source version parity + zero-rate-limit update probes.
-4. **Local Dry-Run Gate**: Verify workflow YAML syntax, zero floating Action tags, `python3 scripts/release_tool.py verify --repo . --tag v<current> --write-notes /tmp/release-notes.md`, `python3 scripts/verify_showcase.py --release-notes /tmp/release-notes.md`, stack packaging dry-run (`npm pack --dry-run` / `cargo publish --dry-run --locked` / `python3 -m build` / `git archive`), and unit tests before opening the PR.
+4. **Local Dry-Run Gate**: Verify workflow YAML syntax, zero floating Action tags, run `NOTES_DIR="$(mktemp -d)"` with `python3 scripts/release_tool.py verify --repo . --tag v<current> --write-notes "${NOTES_DIR}/release-notes.md"` and `python3 scripts/verify_showcase.py --release-notes "${NOTES_DIR}/release-notes.md"` (or invoke the installed skill-bundled scripts under `~/.paseo/skills/{release-engineering,oss-showcase}/scripts/` when not yet vendored), run applicable stack packaging dry-run (`npm pack --dry-run` / `cargo publish --dry-run --locked` / `python3 -m build` / `git archive`), and pass unit tests before opening the PR.
 
 ---
 
@@ -108,12 +108,14 @@ Select the mode matching the user's request before editing any file:
    python3 scripts/release_tool.py prepare <version> --repo .
    ```
    `prepare` atomically updates manifests, preserves or bumps mobile `+build` (`--bump-build` / `--build-number`), syncs `Cargo.lock` / `uv.lock` / `package-lock.json` root entries, and promotes `[Unreleased]` or inserts a `CHANGELOG.md` section. Refresh ecosystem-specific lockfiles (`pnpm install --lockfile-only`, `go mod tidy`) if applicable, and ensure `CHANGELOG.md` has clear user-facing highlights.
-3. **Verify Locally, Hand Off to `oss-showcase` Release-Page Acceptance & Pass PR CI**:
+3. **Verify Locally, Proactively Execute `oss-showcase` §7 Release-Page Acceptance & Pass PR CI**:
    ```bash
-   python3 scripts/release_tool.py verify --repo . --tag vX.Y.Z --write-notes /tmp/release-notes.md
-   python3 scripts/verify_showcase.py --release-notes /tmp/release-notes.md
+   NOTES_DIR="$(mktemp -d)"
+   python3 scripts/release_tool.py verify --repo . --tag vX.Y.Z --write-notes "${NOTES_DIR}/release-notes.md"
+   python3 scripts/verify_showcase.py --release-notes "${NOTES_DIR}/release-notes.md" --json
    ```
-   - **Mandatory `oss-showcase` Handoff (No Pass → Publishing Forbidden)**: Before opening/merging the Release PR or pushing any tag, execute **`oss-showcase` §7 (Release Page & Release Notes Acceptance Branch)** against the exact generated `/tmp/release-notes.md` (automated notes gate, rendered final-page & per-item semantic parity review on install commands/version/pre-release limits/checksum & history links—never item count alone, real install + `.sha256` verification, independent review, and human preview when applicable). Do not duplicate `oss-showcase`'s checklist here; when running multi-agent orchestration, follow `paseo-engineering`'s scale-tiered handoff reusing `[Worker]`, `[Red-Team]`, and `[Reviewer]`.
+   *(Applies to both new releases and existing/rerun versions; if `scripts/release_tool.py` or `scripts/verify_showcase.py` is not vendored in the repo, invoke the installed skill-bundled scripts directly from `~/.paseo/skills/` or `~/.{gemini/config,codex,agents}/skills/`.)*
+   - **Mandatory Proactive `oss-showcase` §7 Handoff (Never Optional; No Pass → Publishing Forbidden)**: Even if the user only says "cut a release", proactively load **`oss-showcase` §7 (Release Page & Release Notes Acceptance Branch)** against `"${NOTES_DIR}/release-notes.md"` (rendered first-screen value/hierarchy, per-item semantic parity on install entrypoints/version/pre-release limits/applicable channel verification—never item count alone and never blocking non-archive repos on nonexistent `.zip.sha256`, isolated temp-dir install test, independent review, and preview evidence + `sha256` without adding an extra human confirmation stop). Do not duplicate `oss-showcase`'s checklist here; in multi-agent runs, follow `paseo-engineering`'s scale-tiered handoff reusing `[Worker]`, `[Red-Team]`, and `[Reviewer]`.
    - Push `release/vX.Y.Z`, open the PR, and wait for every required CI check to pass.
 4. **Tag & Enforce Multi-Channel Pre-Release Isolation**:
 

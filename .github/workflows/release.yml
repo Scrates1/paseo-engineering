@@ -239,14 +239,6 @@ jobs:
             exit 1
           fi
           gh release view "${GITHUB_REF_NAME}" --json body --jq '.body' > "${RUNNER_TEMP}/published-release-notes.md"
-          python3 -B - "${RUNNER_TEMP}/release-notes.md" "${RUNNER_TEMP}/published-release-notes.md" <<'PY'
-          import pathlib, sys
-          expected = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").replace("\r\n", "\n").strip()
-          actual = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8").replace("\r\n", "\n").strip()
-          if not actual:
-              raise SystemExit("Published GitHub Release body is empty.")
-          if actual != expected:
-              raise SystemExit("Published GitHub Release body does not match verified release-notes.md.")
-          print(f"Published release body matches verified notes ({len(actual)} chars).")
-          PY
-          python3 -B skills/oss-showcase/scripts/verify_showcase.py --release-notes "${RUNNER_TEMP}/published-release-notes.md"
+          python3 -B skills/oss-showcase/scripts/verify_showcase.py \
+            --release-notes "${RUNNER_TEMP}/published-release-notes.md" \
+            --match-file "${RUNNER_TEMP}/release-notes.md"

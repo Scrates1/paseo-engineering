@@ -497,86 +497,17 @@ _TECH_CODE_TOKEN_RE = re.compile(r"^[A-Z]{2,}(?:-\d+)?$")
 
 _ENGLISH_HEADING_WORDS = frozenset({
     "added",
-    "breaking",
     "changed",
-    "changes",
     "changelog",
-    "checksums",
     "deprecated",
-    "download",
-    "downloads",
     "fixed",
     "highlights",
-    "history",
     "install",
     "installation",
-    "migration",
-    "notes",
-    "overview",
-    "prerelease",
-    "prerequisites",
-    "quickstart",
     "removed",
-    "requirements",
     "security",
-    "summary",
     "try",
-    "upgrade",
-    "usage",
     "verification",
-})
-
-_TECH_TERM_ALLOWLIST = frozenset({
-    "alpine",
-    "android",
-    "antigravity",
-    "bash",
-    "cargo",
-    "claude",
-    "codex",
-    "crates",
-    "dart",
-    "debian",
-    "docker",
-    "dotnet",
-    "electron",
-    "flutter",
-    "gemini",
-    "ghcr",
-    "git",
-    "gitea",
-    "github",
-    "gitlab",
-    "golang",
-    "gradle",
-    "helm",
-    "homebrew",
-    "ios",
-    "javascript",
-    "linux",
-    "macos",
-    "markdown",
-    "maven",
-    "mermaid",
-    "node",
-    "nodejs",
-    "npm",
-    "openai",
-    "paseo",
-    "pnpm",
-    "powershell",
-    "pypi",
-    "python",
-    "rust",
-    "scoop",
-    "semver",
-    "tauri",
-    "typescript",
-    "ubuntu",
-    "windows",
-    "winget",
-    "yarn",
-    "zsh",
 })
 
 
@@ -648,14 +579,19 @@ def _clean_prose_line_for_lang(line: str) -> tuple[str, bool]:
 
 
 def _extract_english_prose_words(text: str) -> list[str]:
-    words: list[str] = []
-    for tok in _PROSE_WORD_RE.findall(text):
-        if len(tok) <= 1 or _TECH_CODE_TOKEN_RE.match(tok):
-            continue
-        if tok.lower() in _TECH_TERM_ALLOWLIST:
-            continue
-        words.append(tok)
-    return words
+    return [
+        tok
+        for tok in _PROSE_WORD_RE.findall(text)
+        if len(tok) > 1 and not _TECH_CODE_TOKEN_RE.match(tok)
+    ]
+
+
+def _has_lowercase_english_segment(words: list[str]) -> bool:
+    for tok in words:
+        for seg in tok.split("-"):
+            if len(seg) >= 2 and seg.islower():
+                return True
+    return False
 
 
 def _find_english_leak_in_zh_lines(lines: list[str]) -> list[str]:
@@ -669,13 +605,16 @@ def _find_english_leak_in_zh_lines(lines: list[str]) -> list[str]:
         if not _CJK_CHAR_RE.search(clean):
             words = _extract_english_prose_words(clean)
             lowered = {w.lower() for w in words}
-            if len(words) >= 2 or (is_heading and bool(lowered & _ENGLISH_HEADING_WORDS)):
+            if is_heading and bool(lowered & _ENGLISH_HEADING_WORDS):
+                leaks.append(raw.strip())
+            elif len(words) >= 2 and _has_lowercase_english_segment(words):
                 leaks.append(raw.strip())
             continue
         for seg in re.split(r"[。！？]", clean):
             seg_s = seg.strip()
             if seg_s and not _CJK_CHAR_RE.search(seg_s):
-                if len(_extract_english_prose_words(seg_s)) >= 3:
+                seg_words = _extract_english_prose_words(seg_s)
+                if len(seg_words) >= 3 and _has_lowercase_english_segment(seg_words):
                     leaks.append(raw.strip())
                     break
     return leaks

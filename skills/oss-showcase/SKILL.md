@@ -101,29 +101,30 @@ Never declare showcase work complete until all three gates pass:
 
 ## 7. Release Page & Release Notes Acceptance Branch (Invoked by `release-engineering` Mode B / C)
 
-This branch is the **single authoritative showcase standard for release pages**. It is mandatory whenever `release-engineering` cuts a pre-release, stable release, or hotfix (`Mode B` / `Mode C`), and may also be invoked directly to audit a release page. **Publishing is forbidden until every applicable gate below passes on the actual final release-notes artifact.**
+This branch is the **single authoritative showcase standard for release pages**. It is **mandatory and proactively loaded** whenever `release-engineering` cuts a new or rerun pre-release, stable release, or hotfix (`Mode B` / `Mode C`)—even if the user only says "cut a release" without naming `oss-showcase`. **Publishing is forbidden until every applicable gate below passes on the actual final release-notes artifact.**
 
-1. **Locale & Partition Contract (Zero Mixed-Language Wrappers)**:
+1. **Locale & Partition Contract (Single Semantic Owner in `release_tool.py`, Visible-Page Boundary Gate in `verify_showcase.py`)**:
    - Support exactly three clean shapes derived from `CHANGELOG.md`:
      - **Monolingual English** *(legacy default)*: pure English headings, pre-release warning, highlights, and verification copy.
      - **Pure Chinese**: 100% Chinese headings, pre-release warning, highlights, and checksum/history copy—**never** wrap Chinese prose inside an English `What's Changed` / `Verification` / English pre-release shell.
      - **Structured Partitioned Bilingual**: dedicated `### 中文` and `### English` partitions where each partition carries same-language titles, pre-release warnings, bullets, and verification/history copy.
-   - Reject Try-style mixed-language headings or paragraphs (e.g. `### Multi-device Try` with English bullets inside Chinese prose), missing/duplicate/empty bilingual partitions, unpartitioned sibling headings, asymmetric pre-release warnings, and unequal item counts. Fenced code blocks, inline code, URLs, product names, CLI flags, and technical acronyms (`CLI`, `OIDC`, `SLSA`, `SHA-256`) are excluded from mixed-language errors.
-2. **Automated Final-Notes Gate (Exact Same File Delivered to Publish)**:
+   - `release_tool.py` owns `CHANGELOG.md` source locale/mixed-paragraph validation and notes generation; `verify_showcase.py --release-notes` independently gates the final visible page's block boundaries, headings/wrappers, links, hygiene, and anti-tamper integrity (`--expect-sha256` / `--match-file`).
+2. **Automated Final-Notes Gate (New & Existing/Rerun Releases, Isolated Temp Dir)**:
    ```bash
-   python3 <skill-dir>/scripts/verify_showcase.py --release-notes <final-release-notes.md>
+   NOTES_DIR="$(mktemp -d)"
+   python3 <release-tool-path> verify --repo . --tag vX.Y.Z --write-notes "${NOTES_DIR}/release-notes.md"
+   python3 <verify-showcase-path> --release-notes "${NOTES_DIR}/release-notes.md" --json
    ```
-   *(In repos vendoring standalone scripts via `release-engineering` Mode A, run `python3 scripts/verify_showcase.py --release-notes "${RUNNER_TEMP}/release-notes.md"` strictly **before** any publish write—including `gh release upload --clobber`, `gh release edit`, `gh release create`, attestations, or registry uploads.)*
+   - **Locating scripts**: Prefer repo-vendored `scripts/release_tool.py` and `scripts/verify_showcase.py`; when not vendored (or CLI not installed on `PATH`), invoke the installed skill's bundled copies directly (e.g. `~/.paseo/skills/{release-engineering,oss-showcase}/scripts/` or `~/.{gemini/config,codex,agents}/skills/...`).
+   - Record the JSON output's `sha256` digest so downstream publish and read-back steps can lock the reviewed artifact via `--expect-sha256 <sha256>` or `--match-file "${NOTES_DIR}/release-notes.md"`.
 3. **Rendered Final-Page & Per-Item Semantic Parity Audit (Never Pass on Item Count Alone)**:
-   - Inspect the **final rendered Markdown / release-page preview** (not only raw `CHANGELOG.md`).
-   - Independently audit every item for factual accuracy and cross-language semantic parity—bullet count equality is necessary but **never sufficient**:
-     - Exact install / upgrade commands and flags (must match real scripts/packages/CLI),
-     - Exact target version, tag, and pre-release channel boundaries / limitations,
-     - Exact `.sha256` / artifact names and absolute `https://` history/documentation links (relative repo links break on GitHub Release pages),
-     - For bilingual releases: confirm `### 中文` and `### English` convey identical install steps, caveats, and verification links without silent omissions.
-4. **Real Install & Checksum Verification**:
-   - Run the release page's documented install/upgrade command and checksum verification (`.sha256` against the built archive/artifact) in an isolated temporary directory to confirm a newcomer can execute the page verbatim.
-5. **Independent Review, Human Preview & Post-Publish Read-Back**:
-   - Obtain independent review (cross-model `[Reviewer]`, plus independent `[Red-Team]` newcomer falsification on feature/minor/major releases; when orchestrated via `paseo-engineering`, follow its scale-tiered handoff reusing existing roles with zero nested subagent dispatching).
-   - Present the final rendered release notes for human preview when cutting external releases.
-   - **Post-Publish Read-Back**: Immediately after publishing, fetch the live release body (`gh release view <tag> --json body --jq '.body'`), verify byte-level/normalized match against the pre-verified notes file, and re-run `verify_showcase.py --release-notes` on the live body.
+   - Inspect the **final rendered Markdown / release-page preview** (not only raw `CHANGELOG.md`) across three explicit quality lenses:
+     - **First-Screen Product Value & Visual Hierarchy**: Visitors grasp what changed, why it matters, and what action to take in 3 seconds, with clean heading hierarchy and zero noisy jargon or mixed-language shells.
+     - **Install / Upgrade Entrypoint & Applicable Channel Truth**: Exact copy-pasteable install/upgrade commands, exact target version/tag, pre-release boundaries/limitations, and absolute `https://` history/docs links (no relative repo links). Verify `.sha256`/archive instructions **only when the release ships archives** (`archivePrefix` set); for non-archive channels (registries, Go modules, containers), verify the applicable channel install/digest/history details instead of artificially blocking on a nonexistent `.zip.sha256`.
+     - **Bilingual Editorial & Semantic Parity**: When bilingual (`### 中文` / `### English`), audit item by item that both editions convey identical install commands, flags, versions, caveats, and links—bullet count equality is necessary but **never sufficient**.
+4. **Real Install & Applicable Verification in an Isolated Temp Environment**:
+   - Execute the release page's documented install/upgrade command and applicable verification check (`.sha256` + archive purity for archive/binary shapes, or clean registry/dry-run/image check for non-archive shapes) inside a fresh temporary directory (`mktemp -d`) to prove newcomers can follow the page verbatim.
+5. **Independent Review, Preview Evidence (No Extra User Stop) & Post-Publish Read-Back**:
+   - Obtain independent cross-model review (`[Reviewer]` on every release; add read-only `[Red-Team]` stranger falsification on feature/minor/major releases—see `paseo-engineering` for exact role allocation with zero new profiles and zero nested subagent dispatch).
+   - Capture final preview evidence directly in the verification summary/artifact (rendered preview, reviewed `sha256`, and isolated verification log path)—this provides auditable evidence **without adding an extra human confirmation stop** beyond existing release authorization.
+   - **Post-Publish Read-Back**: Immediately after publishing (new or rerun), fetch the live release body (`gh release view <tag> --json body --jq '.body' > "${NOTES_DIR}/published-release-notes.md"`) and run `verify_showcase.py --release-notes "${NOTES_DIR}/published-release-notes.md" --match-file "${NOTES_DIR}/release-notes.md"` (or `--expect-sha256 <reviewed-sha256>`).

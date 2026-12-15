@@ -664,6 +664,7 @@ class RepoValidationTest(unittest.TestCase):
         self.assertLess(pos_gate, pos_create)
         self.assertLess(pos_create, pos_readback)
         self.assertLess(pos_readback, pos_readback_verify)
+        self.assertIn('--match-file "${RUNNER_TEMP}/release-notes.md"', publish_section[pos_readback_verify:])
         self.assertEqual(publish_section.count('--notes-file "${RUNNER_TEMP}/release-notes.md"'), 2)
 
         # Verify Linux & Windows pre-publish jobs and ci.yml also run notes showcase verification
@@ -685,17 +686,26 @@ class RepoValidationTest(unittest.TestCase):
         self.assertLess(pos_tpl_gate, tpl_shape5_yaml.index("gh release edit"))
         self.assertLess(pos_tpl_gate, tpl_shape5_yaml.index("gh release create"))
         self.assertIn("--json body --jq '.body'", wf_tpl)
+        self.assertIn("--match-file", wf_tpl)
 
-        # Verify three-skill handoff across SKILL.md files (single-owner rules, existing roles only, scale-tiered)
+        # Verify verify_showcase.py does not duplicate release_tool.py's prose analyzer / term allowlist
+        vs_src = (REPO_ROOT / "skills" / "oss-showcase" / "scripts" / "verify_showcase.py").read_text(encoding="utf-8")
+        self.assertNotIn("NOTES_TECH_ALLOWLIST", vs_src)
+        self.assertNotIn("_find_notes_english_leaks_in_zh", vs_src)
+
+        # Verify three-skill handoff across SKILL.md files (proactive loading, role allocation, no extra user stop)
         rel_skill = (REPO_ROOT / "skills" / "release-engineering" / "SKILL.md").read_text(encoding="utf-8")
         oss_skill = (REPO_ROOT / "skills" / "oss-showcase" / "SKILL.md").read_text(encoding="utf-8")
         eng_skill = (REPO_ROOT / "skills" / "paseo-engineering" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("oss-showcase", rel_skill)
         self.assertIn("scripts/verify_showcase.py", rel_skill)
+        self.assertIn("proactively load", rel_skill)
         self.assertIn("Release Page & Release Notes Acceptance Branch", oss_skill)
-        self.assertIn("--release-notes", oss_skill)
+        self.assertIn("--expect-sha256", oss_skill)
         self.assertIn("never sufficient", oss_skill)
+        self.assertIn("without adding an extra human confirmation stop", oss_skill)
         self.assertIn("Release & Showcase Three-Skill Handoff", eng_skill)
+        self.assertIn("Perspective Allocation Across Existing Roles", eng_skill)
         self.assertIn("no new profile", eng_skill)
         self.assertIn("zero nested subagent dispatching", eng_skill)
 

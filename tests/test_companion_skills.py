@@ -2600,12 +2600,53 @@ class ShowcaseVerifierTest(unittest.TestCase):
                 self.assertEqual(res["locale"], expected_locale)
                 self.assertEqual(res["mode"], "release-notes")
 
-            # 3. Reject invalid CLI combination --release-notes + --require-docs-site
+            # 3. Reject invalid CLI combinations
             rc_combo, res_combo = self._run_showcase_cli_json([
                 "--release-notes", str(base / "clean-en.md"), "--require-docs-site", "--json",
             ])
             self.assertEqual(rc_combo, 1)
             self.assertIn("invalid_cli_combination", {e["rule"] for e in res_combo["errors"]})
+
+            rc_orphan, res_orphan = self._run_showcase_cli_json(["--expect-sha256", "a" * 64, "--json"])
+            self.assertEqual(rc_orphan, 1)
+            self.assertIn("invalid_cli_combination", {e["rule"] for e in res_orphan["errors"]})
+
+            # 4. Anti-tamper --expect-sha256 & --match-file checks
+            en_file = base / "clean-en.md"
+            _, en_res = self._run_showcase_cli_json(["--release-notes", str(en_file), "--json"])
+            expected_sha = str(en_res["sha256"])
+            self.assertEqual(len(expected_sha), 64)
+            rc_sha_ok, _ = self._run_showcase_cli_json([
+                "--release-notes", str(en_file), "--expect-sha256", expected_sha, "--json",
+            ])
+            self.assertEqual(rc_sha_ok, 0)
+
+            rc_sha_bad, res_sha_bad = self._run_showcase_cli_json([
+                "--release-notes", str(en_file), "--expect-sha256", "0" * 64, "--json",
+            ])
+            self.assertEqual(rc_sha_bad, 1)
+            self.assertIn("release_notes_sha256_mismatch", {e["rule"] for e in res_sha_bad["errors"]})
+
+            rc_sha_inv, res_sha_inv = self._run_showcase_cli_json([
+                "--release-notes", str(en_file), "--expect-sha256", "not-a-sha", "--json",
+            ])
+            self.assertEqual(rc_sha_inv, 1)
+            self.assertIn("invalid_expected_sha256", {e["rule"] for e in res_sha_inv["errors"]})
+
+            crlf_copy = base / "clean-en-crlf.md"
+            crlf_copy.write_bytes(en_file.read_text(encoding="utf-8").replace("\n", "\r\n").encode("utf-8"))
+            rc_match_ok, _ = self._run_showcase_cli_json([
+                "--release-notes", str(crlf_copy), "--match-file", str(en_file), "--json",
+            ])
+            self.assertEqual(rc_match_ok, 0)
+
+            drifted = base / "drifted.md"
+            drifted.write_text(en_file.read_text(encoding="utf-8") + "- Extra unreviewed line.\n", encoding="utf-8")
+            rc_match_bad, res_match_bad = self._run_showcase_cli_json([
+                "--release-notes", str(drifted), "--match-file", str(en_file), "--json",
+            ])
+            self.assertEqual(rc_match_bad, 1)
+            self.assertIn("release_notes_content_mismatch", {e["rule"] for e in res_match_bad["errors"]})
 
     def test_release_notes_cli_counterexamples_hygiene_and_bilingual_symmetry(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2738,10 +2779,9 @@ class ShowcaseVerifierTest(unittest.TestCase):
 
                 readback = base / f"readback-{tag}.md"
                 readback.write_text(state[tag]["body"], encoding="utf-8")
-                self.assertEqual(readback.read_text(encoding="utf-8").strip(), notes_file.read_text(encoding="utf-8").strip())
                 proc_rb = subprocess.run(
                     [sys.executable, "-B", str(dual_repo / "scripts" / "verify_showcase.py"),
-                     "--release-notes", str(readback)],
+                     "--release-notes", str(readback), "--match-file", str(notes_file)],
                     cwd=dual_repo, capture_output=True, text=True, check=False,
                 )
                 self.assertEqual(proc_rb.returncode, 0, proc_rb.stderr)
