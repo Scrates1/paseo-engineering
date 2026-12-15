@@ -155,13 +155,17 @@ def _git_env() -> Dict[str, str]:
     return env
 
 
-def git_raw(repo: Any, *args: str, input_bytes: Optional[bytes] = None) -> subprocess.CompletedProcess:
+def git_raw(repo: Any, *args: str, input_bytes: Optional[bytes] = None,
+            c_locale: bool = False) -> subprocess.CompletedProcess:
+    env = _git_env()
+    if c_locale:
+        env["LC_ALL"] = "C"
     return subprocess.run(
         ["git", "-C", str(repo)] + list(args),
         input=input_bytes,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        env=_git_env(),
+        env=env,
     )
 
 
@@ -799,8 +803,9 @@ def cmd_init(ctx: Ctx, args: argparse.Namespace) -> Dict[str, Any]:
     state_path = ctx.run_dir / "state.json"
     _assert_not_symlink(state_path, "ledger file")
     if state_path.exists():
-        raise FlowError(f"ledger already exists at {ctx.run_dir}; refusing to reset gates (use a new --task-id)")
+        raise FlowError(f"ledger already exists at {ctx.run_dir}; refusing to reset gates (resume with status)")
     repo_root = resolve_init_repo(ctx.run_dir, args.repo)
+    worktree_branches(repo_root, strict=True)
     snap = compute_repo_snapshot(repo_root)
     st: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -1046,11 +1051,17 @@ def worktree_branches(repo: Path, strict: bool = False) -> Dict[Path, Tuple[Opti
     Parses ``git worktree list --porcelain -z`` so paths containing newlines are handled; with
     ``strict=True`` a failing listing aborts instead of silently yielding an empty (unprotected) map.
     """
-    res = git_raw(repo, "worktree", "list", "--porcelain", "-z")
+    res = git_raw(repo, "worktree", "list", "--porcelain", "-z", c_locale=True)
     mapping: Dict[Path, Tuple[Optional[str], Optional[str]]] = {}
-    if res.returncode != 0:
+    if res.returncode != 0 or not res.stdout.endswith(b"\0"):
         if strict:
-            raise FlowError(f"git worktree list --porcelain -z failed in {repo}: {decode(res.stderr).strip()}")
+            detail = decode(res.stderr).strip()
+            if not res.returncode or "unknown switch `z'" in detail or "unknown option `z'" in detail:
+                detail = (
+                    "NUL-delimited worktree listing required. Upgrade Git or switch PATH and retry "
+                    "the same command. Do not bypass the Gatekeeper. " + detail
+                )
+            raise FlowError(f"git worktree list --porcelain -z failed in {repo}: {detail}")
         return mapping
     current: Optional[Path] = None
     branch: Optional[str] = None
