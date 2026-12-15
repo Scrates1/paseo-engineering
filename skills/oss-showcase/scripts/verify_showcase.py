@@ -75,6 +75,120 @@ PRIVATE_KEY_HEADER_RE = re.compile(
 EXTERNAL_SCHEMES = ("http://", "https://", "//", "mailto:", "data:", "javascript:", "tel:", "#")
 LARGE_MEDIA_BYTES = 256 * 1024
 
+NOTES_PLACEHOLDER_RE = re.compile(
+    r"(?:\b(?:TODO|FIXME|TBD)\s*[:—–-]|"
+    r"(?:^|\n)[ \t]*(?:[-*][ \t]*)?(?:TODO|FIXME|TBD)[.!?]*[ \t]*(?:\n|$)|"
+    r"\[\s*(?:TODO|TBD)\s*\]|"
+    r"<[^>]*\b(?:TODO|TBD)\b[^>]*>|"
+    r"Fill in release notes|"
+    r"Lorem ipsum)",
+    re.IGNORECASE,
+)
+NOTES_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
+NOTES_BILINGUAL_HDR_RE = re.compile(r"^(#{2,3})[ \t]+(中文|English)[ \t]*$", re.IGNORECASE)
+NOTES_HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.*)$")
+NOTES_BULLET_RE = re.compile(r"^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+\S+")
+NOTES_GFM_ALERT_RE = re.compile(r"\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]", re.IGNORECASE)
+NOTES_WARN_ALERT_RE = re.compile(r"^[ \t]*>[ \t]*\[!WARNING\][ \t]*$", re.IGNORECASE)
+NOTES_MD_LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)\r\n]+\)")
+NOTES_URL_RE = re.compile(r"(?:https?|mailto):[^\s<>()]+", re.IGNORECASE)
+NOTES_CLI_FLAG_RE = re.compile(r"(?<!\w)--[A-Za-z0-9][A-Za-z0-9_-]*")
+NOTES_REL_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+")
+NOTES_FILENAME_RE = re.compile(
+    r"\b[A-Za-z0-9_.-]+\.(?:md|py|json|ya?ml|toml|xml|zip|tgz|gz|xz|bz2|sha256|sha512|"
+    r"sh|ps1|exe|dmg|deb|rpm|whl|js|ts|tsx|jsx|rs|go|html|css|txt|lock|cfg|ini|env)\b",
+    re.IGNORECASE,
+)
+NOTES_SEMVER_RE = re.compile(
+    r"\bv?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\b"
+)
+NOTES_PROSE_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9']*(?:-[A-Za-z][A-Za-z0-9']*)*")
+NOTES_TECH_CODE_RE = re.compile(r"^[A-Z]{2,}(?:-\d+)?$")
+
+NOTES_EN_HEADING_WORDS = frozenset({
+    "added",
+    "breaking",
+    "changed",
+    "changes",
+    "changelog",
+    "checksums",
+    "deprecated",
+    "download",
+    "downloads",
+    "fixed",
+    "highlights",
+    "history",
+    "install",
+    "installation",
+    "migration",
+    "notes",
+    "overview",
+    "prerelease",
+    "prerequisites",
+    "quickstart",
+    "removed",
+    "requirements",
+    "security",
+    "summary",
+    "try",
+    "upgrade",
+    "usage",
+    "verification",
+})
+
+NOTES_TECH_ALLOWLIST = frozenset({
+    "alpine",
+    "android",
+    "antigravity",
+    "bash",
+    "cargo",
+    "claude",
+    "codex",
+    "crates",
+    "dart",
+    "debian",
+    "docker",
+    "dotnet",
+    "electron",
+    "flutter",
+    "gemini",
+    "ghcr",
+    "git",
+    "gitea",
+    "github",
+    "gitlab",
+    "golang",
+    "gradle",
+    "helm",
+    "homebrew",
+    "ios",
+    "javascript",
+    "linux",
+    "macos",
+    "markdown",
+    "maven",
+    "mermaid",
+    "node",
+    "nodejs",
+    "npm",
+    "openai",
+    "paseo",
+    "pnpm",
+    "powershell",
+    "pypi",
+    "python",
+    "rust",
+    "scoop",
+    "semver",
+    "tauri",
+    "typescript",
+    "ubuntu",
+    "windows",
+    "winget",
+    "yarn",
+    "zsh",
+})
+
 
 def _read_text_safe(path: Path) -> str:
     return path.read_text(encoding="utf-8-sig", errors="replace")
@@ -1170,9 +1284,328 @@ def verify_repository_showcase(repo_root: Path, *, require_docs_site: bool = Fal
     }
 
 
+def _clean_notes_line_for_lang(line: str) -> tuple[str, bool]:
+    cur = line.strip()
+    while cur.startswith(">"):
+        cur = cur[1:].lstrip()
+    is_heading = False
+    m_h = NOTES_HEADING_RE.match(cur)
+    if m_h:
+        is_heading = True
+        cur = m_h.group(2).strip()
+    else:
+        cur = re.sub(r"^(?:[-*+]|\d{1,9}[.)])[ \t]+", "", cur)
+    cur = NOTES_GFM_ALERT_RE.sub(" ", cur)
+    cur = _strip_inline_code_and_html_comments(cur, strip_comments=True)
+    cur = NOTES_MD_LINK_RE.sub(r" \1 ", cur)
+    cur = re.sub(r"<[^>]+>", " ", cur)
+    cur = NOTES_URL_RE.sub(" ", cur)
+    cur = NOTES_CLI_FLAG_RE.sub(" ", cur)
+    cur = NOTES_REL_PATH_RE.sub(" ", cur)
+    cur = NOTES_FILENAME_RE.sub(" ", cur)
+    cur = NOTES_SEMVER_RE.sub(" ", cur)
+    cur = re.sub(r"[*_~`]+", "", cur)
+    return cur.strip(), is_heading
+
+
+def _notes_english_prose_words(text: str) -> list[str]:
+    words: list[str] = []
+    for tok in NOTES_PROSE_WORD_RE.findall(text):
+        if len(tok) <= 1 or NOTES_TECH_CODE_RE.match(tok):
+            continue
+        if tok.lower() in NOTES_TECH_ALLOWLIST:
+            continue
+        words.append(tok)
+    return words
+
+
+def _find_notes_english_leaks_in_zh(lines: list[str]) -> list[str]:
+    leaks: list[str] = []
+    for raw in lines:
+        if not raw.strip() or re.match(r"^[ \t]*(?:[-*_][ \t]*){3,}$", raw):
+            continue
+        clean, is_heading = _clean_notes_line_for_lang(raw)
+        if not clean:
+            continue
+        if not NOTES_CJK_RE.search(clean):
+            words = _notes_english_prose_words(clean)
+            lowered = {w.lower() for w in words}
+            if len(words) >= 2 or (is_heading and bool(lowered & NOTES_EN_HEADING_WORDS)):
+                leaks.append(raw.strip())
+            continue
+        for seg in re.split(r"[。！？]", clean):
+            seg_s = seg.strip()
+            if seg_s and not NOTES_CJK_RE.search(seg_s):
+                if len(_notes_english_prose_words(seg_s)) >= 3:
+                    leaks.append(raw.strip())
+                    break
+    return leaks
+
+
+def _find_notes_cjk_leaks_in_en(lines: list[str]) -> list[str]:
+    leaks: list[str] = []
+    for raw in lines:
+        if not raw.strip():
+            continue
+        clean, _ = _clean_notes_line_for_lang(raw)
+        if clean and NOTES_CJK_RE.search(clean):
+            leaks.append(raw.strip())
+    return leaks
+
+
+def _is_neutral_release_title_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped or re.match(r"^[ \t]*(?:[-*_][ \t]*){3,}$", stripped):
+        return True
+    m_h = NOTES_HEADING_RE.match(stripped)
+    if not m_h or len(m_h.group(1)) > 2:
+        return False
+    clean, _ = _clean_notes_line_for_lang(stripped)
+    if not clean:
+        return True
+    if NOTES_CJK_RE.search(clean):
+        return False
+    return len(_notes_english_prose_words(clean)) == 0
+
+
+def _parse_notes_bilingual_partitions(prose_lines: list[str]) -> dict[str, Any]:
+    order: list[str] = []
+    partitions: dict[str, list[str]] = {}
+    duplicates: list[str] = []
+    stray_before: list[str] = []
+    stray_after: list[str] = []
+    levels: set[int] = set()
+    part_level = 0
+    current_key: str | None = None
+    found_any = False
+
+    for line in prose_lines:
+        stripped = line.strip()
+        m_part = NOTES_BILINGUAL_HDR_RE.match(stripped)
+        if m_part:
+            found_any = True
+            lvl = len(m_part.group(1))
+            levels.add(lvl)
+            if part_level == 0:
+                part_level = lvl
+            key = "zh" if m_part.group(2) == "中文" else "en"
+            if key in partitions:
+                duplicates.append(m_part.group(2))
+                current_key = None
+            else:
+                order.append(key)
+                partitions[key] = []
+                current_key = key
+            continue
+        if not found_any:
+            if not _is_neutral_release_title_line(line):
+                stray_before.append(stripped)
+            continue
+        m_hdr = NOTES_HEADING_RE.match(stripped)
+        if m_hdr and len(m_hdr.group(1)) <= part_level:
+            stray_after.append(stripped)
+            current_key = None
+            continue
+        if current_key is not None:
+            partitions[current_key].append(line)
+
+    return {
+        "isBilingual": found_any,
+        "order": order,
+        "partitions": partitions,
+        "duplicates": duplicates,
+        "strayBefore": stray_before,
+        "strayAfter": stray_after,
+        "levels": levels,
+    }
+
+
+def _verify_bilingual_notes_structure(
+    rel: str,
+    parsed: dict[str, Any],
+    errors: list[dict[str, str]],
+) -> None:
+    if len(parsed["levels"]) > 1:
+        errors.append({
+            "rule": "inconsistent_bilingual_heading_level",
+            "path": rel,
+            "message": "Bilingual partitions '中文' and 'English' must use the same heading level (e.g. '### 中文' and '### English').",
+        })
+    if parsed["duplicates"]:
+        errors.append({
+            "rule": "duplicate_bilingual_partition",
+            "path": rel,
+            "message": f"Duplicate bilingual partition(s): {', '.join(parsed['duplicates'])}.",
+        })
+    if parsed["strayBefore"] or parsed["strayAfter"]:
+        sample = (parsed["strayBefore"] or parsed["strayAfter"])[0]
+        errors.append({
+            "rule": "unpartitioned_release_notes_content",
+            "path": rel,
+            "message": f"Unpartitioned heading or prose outside '### 中文' / '### English' partitions: '{sample}'.",
+        })
+    missing = [lbl for key, lbl in (("zh", "### 中文"), ("en", "### English")) if key not in parsed["partitions"]]
+    if missing:
+        errors.append({
+            "rule": "missing_bilingual_partition",
+            "path": rel,
+            "message": f"Bilingual release notes missing required partition(s): {', '.join(missing)}.",
+        })
+
+    counts: dict[str, int] = {}
+    warnings: dict[str, bool] = {}
+    for key, lbl in (("zh", "### 中文"), ("en", "### English")):
+        if key not in parsed["partitions"]:
+            continue
+        part_lines = parsed["partitions"][key]
+        part_text = "\n".join(part_lines).strip()
+        bullet_count = sum(1 for ln in part_lines if NOTES_BULLET_RE.match(ln))
+        counts[key] = bullet_count
+        warnings[key] = any(NOTES_WARN_ALERT_RE.match(ln) for ln in part_lines)
+        if not part_text or bullet_count == 0:
+            errors.append({
+                "rule": "empty_bilingual_partition",
+                "path": rel,
+                "message": f"Bilingual partition '{lbl}' must be non-empty and include at least one bullet item.",
+            })
+            continue
+        leaks = _find_notes_english_leaks_in_zh(part_lines) if key == "zh" else _find_notes_cjk_leaks_in_en(part_lines)
+        if leaks:
+            kind = "unlocalized English prose/heading" if key == "zh" else "Chinese prose"
+            errors.append({
+                "rule": "mixed_language_release_notes",
+                "path": rel,
+                "message": f"Partition '{lbl}' contains {kind}: '{leaks[0]}'.",
+            })
+
+    if counts.get("zh", 0) > 0 and counts.get("en", 0) > 0 and counts["zh"] != counts["en"]:
+        errors.append({
+            "rule": "bilingual_item_count_mismatch",
+            "path": rel,
+            "message": f"Bilingual item count mismatch: '### 中文' has {counts['zh']} bullet(s) vs '### English' with {counts['en']} bullet(s).",
+        })
+    if "zh" in warnings and "en" in warnings and warnings["zh"] != warnings["en"]:
+        errors.append({
+            "rule": "bilingual_warning_mismatch",
+            "path": rel,
+            "message": "Pre-release [!WARNING] callout must appear symmetrically in both '### 中文' and '### English' partitions.",
+        })
+
+
+def _verify_release_notes_links(rel: str, prose_clean: str, errors: list[dict[str, str]]) -> None:
+    targets = _extract_markdown_link_targets(prose_clean)
+    targets.extend(_extract_html_open_tag_attrs(HTML_ATTR_PATH_RE, prose_clean))
+    targets.extend(_extract_html_open_tag_attrs(HTML_HREF_RE, prose_clean))
+    for raw_target in targets:
+        if not _is_external_or_anchor(raw_target):
+            errors.append({
+                "rule": "relative_link_in_release_notes",
+                "path": rel,
+                "message": f"Relative link '{raw_target}' breaks on standalone release pages; use an absolute https:// URL.",
+            })
+
+
+def verify_release_notes_file(notes_path: Path) -> dict[str, Any]:
+    rel = str(notes_path).replace("\\", "/")
+    errors: list[dict[str, str]] = []
+    if notes_path.is_symlink():
+        errors.append({
+            "rule": "symlink_target",
+            "path": rel,
+            "message": "Release notes target must be a regular file, not a symlink.",
+        })
+        return {"ok": False, "mode": "release-notes", "locale": "invalid", "checkedFiles": [], "errors": errors}
+    if not notes_path.is_file():
+        errors.append({
+            "rule": "missing_release_notes",
+            "path": rel,
+            "message": f"Release notes file not found: {rel}.",
+        })
+        return {"ok": False, "mode": "release-notes", "locale": "invalid", "checkedFiles": [], "errors": errors}
+
+    try:
+        text = notes_path.read_bytes().decode("utf-8")
+        if text.startswith("\ufeff"):
+            text = text[1:]
+    except (OSError, UnicodeDecodeError) as exc:
+        errors.append({
+            "rule": "unreadable_release_notes",
+            "path": rel,
+            "message": f"Failed to read UTF-8 release notes: {exc}.",
+        })
+        return {"ok": False, "mode": "release-notes", "locale": "invalid", "checkedFiles": [rel], "errors": errors}
+
+    if not text.strip():
+        errors.append({
+            "rule": "empty_release_notes",
+            "path": rel,
+            "message": f"Release notes file {rel} is empty.",
+        })
+        return {"ok": False, "mode": "release-notes", "locale": "invalid", "checkedFiles": [rel], "errors": errors}
+
+    _check_privacy_text(rel, text, errors)
+    prose_no_fences, fenced_blocks = _parse_markdown_fences(text)
+    _verify_mermaid_blocks(rel, fenced_blocks, errors)
+
+    prose_with_comments = _strip_inline_code_and_html_comments(prose_no_fences, strip_comments=False)
+    prose_clean = _strip_inline_code_and_html_comments(prose_no_fences, strip_comments=True)
+    if PLACEHOLDER_RE.search(prose_with_comments) or NOTES_PLACEHOLDER_RE.search(prose_with_comments):
+        errors.append({
+            "rule": "unfinished_placeholder",
+            "path": rel,
+            "message": f"{rel} contains unfinished TODO/FIXME/TBD/Lorem ipsum placeholder text.",
+        })
+
+    open_details = len(re.findall(r"<details\b", prose_clean, re.IGNORECASE))
+    close_details = len(re.findall(r"</details\s*>", prose_clean, re.IGNORECASE))
+    if open_details != close_details:
+        errors.append({
+            "rule": "unbalanced_details_tag",
+            "path": rel,
+            "message": f"{rel} has {open_details} <details> tag(s) vs {close_details} </details> tag(s).",
+        })
+
+    _verify_release_notes_links(rel, prose_clean, errors)
+
+    prose_lines = prose_no_fences.replace("\r\n", "\n").splitlines()
+    if not any(NOTES_BULLET_RE.match(ln) for ln in prose_lines):
+        errors.append({
+            "rule": "missing_release_notes_bullets",
+            "path": rel,
+            "message": f"{rel} must contain at least one bullet point describing changes.",
+        })
+
+    parsed = _parse_notes_bilingual_partitions(prose_lines)
+    if parsed["isBilingual"]:
+        locale = "bilingual"
+        _verify_bilingual_notes_structure(rel, parsed, errors)
+    else:
+        has_cjk = any(NOTES_CJK_RE.search(_clean_notes_line_for_lang(ln)[0]) for ln in prose_lines)
+        locale = "zh" if has_cjk else "en"
+        if has_cjk:
+            leaks = _find_notes_english_leaks_in_zh(prose_lines)
+            if leaks:
+                errors.append({
+                    "rule": "mixed_language_release_notes",
+                    "path": rel,
+                    "message": (
+                        "Release notes mix English shell/paragraphs with Chinese content without "
+                        f"'### 中文' / '### English' partitions (found: '{leaks[0]}')."
+                    ),
+                })
+
+    return {
+        "ok": len(errors) == 0,
+        "mode": "release-notes",
+        "locale": locale,
+        "checkedFiles": [rel],
+        "errors": errors,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Verify bilingual README integrity, interactive docs/index.html safeguards, CJK typography rules, and showcase hygiene."
+        description="Verify bilingual README integrity, interactive docs/index.html safeguards, CJK typography rules, showcase hygiene, or standalone final release notes."
     )
     parser.add_argument("--repo", type=Path, default=Path("."), help="Repository root directory (default: .)")
     parser.add_argument(
@@ -1180,8 +1613,44 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Require docs/index.html to exist (Tier 2 Flagship repositories)",
     )
+    parser.add_argument(
+        "--release-notes",
+        type=Path,
+        default=None,
+        help="Verify only the specified final release notes Markdown file (standalone notes-only gate)",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON output")
     args = parser.parse_args(argv)
+
+    if args.release_notes is not None:
+        if args.require_docs_site:
+            err = {
+                "ok": False,
+                "mode": "release-notes",
+                "locale": "invalid",
+                "checkedFiles": [],
+                "errors": [{
+                    "rule": "invalid_cli_combination",
+                    "path": str(args.release_notes).replace("\\", "/"),
+                    "message": "--release-notes cannot be combined with --require-docs-site.",
+                }],
+            }
+            if args.json:
+                print(json.dumps(err, ensure_ascii=False, indent=2))
+            else:
+                print("--release-notes cannot be combined with --require-docs-site.", file=sys.stderr)
+            return 1
+        result = verify_release_notes_file(args.release_notes)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        elif result["ok"]:
+            joined = ", ".join(result["checkedFiles"]) or "none"
+            print(f"Release notes showcase checks passed ({joined}, locale={result['locale']}).")
+        else:
+            print("Release notes showcase verification failed:", file=sys.stderr)
+            for item in result["errors"]:
+                print(f"  - [{item['rule']}] {item['path']}: {item['message']}", file=sys.stderr)
+        return 0 if result["ok"] else 1
 
     result = verify_repository_showcase(args.repo, require_docs_site=args.require_docs_site)
     if args.json:

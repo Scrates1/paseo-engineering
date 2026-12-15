@@ -2,11 +2,13 @@
 name: oss-showcase
 description: >-
   Commercial-grade open-source documentation, plain-language product positioning,
-  bilingual README authoring, 1:1 interactive GitHub Pages studio, and 1080p
-  launch video workflow. Use when creating or upgrading a repository's README,
-  bilingual docs, interactive landing page (docs/index.html), or product demo
-  video/GIF so first-time visitors grasp the product in 3 seconds with zero
-  hallucinated features and zero unintelligible internal jargon.
+  bilingual README authoring, 1:1 interactive GitHub Pages studio, 1080p launch
+  video workflow, and mandatory release-page / release-notes showcase acceptance.
+  Use when creating or upgrading a repository's README, bilingual docs,
+  interactive landing page (docs/index.html), product demo video/GIF, or
+  verifying final rendered release notes before publishing so first-time visitors
+  grasp the product and release changes in 3 seconds with zero hallucinated
+  features, zero mixed-language wrappers, and zero broken links.
 ---
 
 # Open-Source Documentation, Interactive Showcase & Launch Media Workflow
@@ -88,9 +90,40 @@ Never declare showcase work complete until all three gates pass:
 1. **Automated Showcase & Privacy Linter**:
    ```bash
    python3 <skill-dir>/scripts/verify_showcase.py --repo .
+   # Standalone release-notes-only gate (invoked on the exact final notes file):
+   python3 <skill-dir>/scripts/verify_showcase.py --release-notes <path-to-release-notes.md>
    ```
    *(Pass `--require-docs-site` on Tier 2 repositories; also run `repo-hardening`'s `check_privacy.py` if present.)*
 2. **Headless Browser Runtime & Visual Inspection (Tier 2)**:
    - Load `docs/index.html` in headless Chromium both directly and inside `<iframe sandbox="allow-scripts">`; assert **0** `Runtime.exceptionThrown` and **0** `console.error`, verify `EN` ↔ `中文` switching updates both static `[data-i18n]` nodes and interactive playground state, and inspect 2x Retina screenshots of Hero, Playground, and Quick Start to eliminate orphaned single-word lines, unwanted scrollbars, or clipped headers.
 3. **Stranger Red-Team Review**:
    - Spawn an independent read-only subagent instructed to read *only* `README.md` / `README_zh.md` / `docs/index.html` as a newcomer with zero codebase context and answer: *(a) What does this project do? (b) How do I start in 60 seconds? (c) Which phrases felt vague, bloated, or confusing?* Fix every flagged friction point before committing.
+
+## 7. Release Page & Release Notes Acceptance Branch (Invoked by `release-engineering` Mode B / C)
+
+This branch is the **single authoritative showcase standard for release pages**. It is mandatory whenever `release-engineering` cuts a pre-release, stable release, or hotfix (`Mode B` / `Mode C`), and may also be invoked directly to audit a release page. **Publishing is forbidden until every applicable gate below passes on the actual final release-notes artifact.**
+
+1. **Locale & Partition Contract (Zero Mixed-Language Wrappers)**:
+   - Support exactly three clean shapes derived from `CHANGELOG.md`:
+     - **Monolingual English** *(legacy default)*: pure English headings, pre-release warning, highlights, and verification copy.
+     - **Pure Chinese**: 100% Chinese headings, pre-release warning, highlights, and checksum/history copy—**never** wrap Chinese prose inside an English `What's Changed` / `Verification` / English pre-release shell.
+     - **Structured Partitioned Bilingual**: dedicated `### 中文` and `### English` partitions where each partition carries same-language titles, pre-release warnings, bullets, and verification/history copy.
+   - Reject Try-style mixed-language headings or paragraphs (e.g. `### Multi-device Try` with English bullets inside Chinese prose), missing/duplicate/empty bilingual partitions, unpartitioned sibling headings, asymmetric pre-release warnings, and unequal item counts. Fenced code blocks, inline code, URLs, product names, CLI flags, and technical acronyms (`CLI`, `OIDC`, `SLSA`, `SHA-256`) are excluded from mixed-language errors.
+2. **Automated Final-Notes Gate (Exact Same File Delivered to Publish)**:
+   ```bash
+   python3 <skill-dir>/scripts/verify_showcase.py --release-notes <final-release-notes.md>
+   ```
+   *(In repos vendoring standalone scripts via `release-engineering` Mode A, run `python3 scripts/verify_showcase.py --release-notes "${RUNNER_TEMP}/release-notes.md"` strictly **before** any publish write—including `gh release upload --clobber`, `gh release edit`, `gh release create`, attestations, or registry uploads.)*
+3. **Rendered Final-Page & Per-Item Semantic Parity Audit (Never Pass on Item Count Alone)**:
+   - Inspect the **final rendered Markdown / release-page preview** (not only raw `CHANGELOG.md`).
+   - Independently audit every item for factual accuracy and cross-language semantic parity—bullet count equality is necessary but **never sufficient**:
+     - Exact install / upgrade commands and flags (must match real scripts/packages/CLI),
+     - Exact target version, tag, and pre-release channel boundaries / limitations,
+     - Exact `.sha256` / artifact names and absolute `https://` history/documentation links (relative repo links break on GitHub Release pages),
+     - For bilingual releases: confirm `### 中文` and `### English` convey identical install steps, caveats, and verification links without silent omissions.
+4. **Real Install & Checksum Verification**:
+   - Run the release page's documented install/upgrade command and checksum verification (`.sha256` against the built archive/artifact) in an isolated temporary directory to confirm a newcomer can execute the page verbatim.
+5. **Independent Review, Human Preview & Post-Publish Read-Back**:
+   - Obtain independent review (cross-model `[Reviewer]`, plus independent `[Red-Team]` newcomer falsification on feature/minor/major releases; when orchestrated via `paseo-engineering`, follow its scale-tiered handoff reusing existing roles with zero nested subagent dispatching).
+   - Present the final rendered release notes for human preview when cutting external releases.
+   - **Post-Publish Read-Back**: Immediately after publishing, fetch the live release body (`gh release view <tag> --json body --jq '.body'`), verify byte-level/normalized match against the pre-verified notes file, and re-run `verify_showcase.py --release-notes` on the live body.
