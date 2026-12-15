@@ -481,9 +481,15 @@ _BILINGUAL_PART_H3_RE = re.compile(r"^###[ \t]+(中文|English)[ \t]*$", re.IGNO
 _GFM_ALERT_RE = re.compile(r"\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]", re.IGNORECASE)
 _BULLET_LINE_RE = re.compile(r"^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+\S+", re.MULTILINE)
 _MARKDOWN_LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)\r\n]+\)")
-_URL_RE = re.compile(r"(?:https?|mailto):[^\s<>()，。！？；、）】」》]+", re.IGNORECASE)
+_URL_RE = re.compile(
+    r"(?:https?|mailto):"
+    r"(?:(?![.!?]+[\"'”’」』）】》)\]*_~]*[\"'“‘「『（【《(\[]*[\u3400-\u4dbf\u4e00-\u9fff])"
+    r"[^\s<>()，。！？；、）】」』》])+",
+    re.IGNORECASE,
+)
+_URL_TRAILING_PUNCT_RE = re.compile(r"""[.!?,;:"'”’」』）】》\]*_~]+$""")
 _CLI_FLAG_RE = re.compile(r"(?<!\w)--[A-Za-z0-9][A-Za-z0-9_-]*")
-_REL_PATH_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+")
+_REL_PATH_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]*[A-Za-z0-9_/-]")
 _FILENAME_TOKEN_RE = re.compile(
     r"\b[A-Za-z0-9_.-]+\.(?:md|py|json|ya?ml|toml|xml|zip|tgz|gz|xz|bz2|sha256|sha512|"
     r"sh|ps1|exe|dmg|deb|rpm|whl|js|ts|tsx|jsx|rs|go|html|css|txt|lock|cfg|ini|env)\b",
@@ -553,6 +559,11 @@ def _strip_inline_code_spans(text: str) -> str:
     return "".join(out)
 
 
+def _strip_url_match(match: Any) -> str:
+    tail = _URL_TRAILING_PUNCT_RE.search(match.group(0))
+    return f" {tail.group(0)}" if tail else " "
+
+
 def _clean_prose_line_for_lang(line: str) -> tuple[str, bool]:
     cur = line.strip()
     while cur.startswith(">"):
@@ -573,7 +584,7 @@ def _clean_prose_line_for_lang(line: str) -> tuple[str, bool]:
             break
         cur = replaced
     cur = re.sub(r"<[^>]+>", " ", cur)
-    cur = _URL_RE.sub(" ", cur)
+    cur = _URL_RE.sub(_strip_url_match, cur)
     cur = _CLI_FLAG_RE.sub(" ", cur)
     cur = _REL_PATH_TOKEN_RE.sub(" ", cur)
     cur = _FILENAME_TOKEN_RE.sub(" ", cur)

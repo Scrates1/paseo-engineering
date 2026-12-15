@@ -2381,6 +2381,89 @@ class ReleaseToolTest(unittest.TestCase):
             vs_res = verify_showcase.verify_release_notes_file(notes_p)
             self.assertTrue(vs_res["ok"], f"Unexpected showcase failure: {vs_res['errors']}")
 
+    def test_cleaned_token_trailing_sentence_boundaries_and_url_dots(self) -> None:
+        bad_cases = [
+            ("zh_url_read_guide", "- Read the guide at https://docs.example.com. 修复启动失败。\n"),
+            ("zh_url_try_it", "- Try it at https://docs.example.com. 修复启动失败。\n"),
+            ("zh_url_excl", "- Try it at https://docs.example.com! 修复启动失败。\n"),
+            ("zh_url_qmark", "- Try it at https://docs.example.com? 修复启动失败。\n"),
+            ("zh_url_no_space_cjk", "- Try it at https://docs.example.com.修复启动失败。\n"),
+            ("zh_url_quoted_inside", '- Read the guide at "https://docs.example.com." 修复启动失败。\n'),
+            ("zh_url_quoted_outside", '- Read the guide at "https://docs.example.com". 修复启动失败。\n'),
+            ("zh_url_quoted_no_space", '- Try it at "https://docs.example.com."修复启动失败。\n'),
+            ("zh_url_bold", "- **Read the guide at https://docs.example.com.** 修复启动失败。\n"),
+            ("zh_url_trailing_en", "- 详见 https://docs.example.com. Try it.\n"),
+            ("zh_mailto_leading_en", "- Contact us at mailto:ops@example.com. 修复启动失败。\n"),
+            ("zh_rel_path_dot", "- Check the scripts/install.py. 修复启动失败。\n"),
+            ("zh_rel_path_no_space", "- Check the docs/guide.修复启动失败。\n"),
+            ("zh_rel_path_trailing_en", "- 详见 docs/guide. Try it.\n"),
+            ("zh_filename_dot", "- Check the README.md. 修复启动失败。\n"),
+            ("zh_semver_dot", "- Upgrade to v1.2.3-rc.1. 修复启动失败。\n"),
+            ("zh_cli_flag_dot", "- Run with --write-notes. 修复启动失败。\n"),
+            ("zh_inline_code_dot", "- Run the command `paseo sync`. 修复启动失败。\n"),
+            (
+                "bi_url_read_guide",
+                "### 中文\n\n- Read the guide at https://docs.example.com. 修复启动失败。\n\n"
+                "### English\n\n- Read the guide at https://docs.example.com. Fixed startup failure.\n",
+            ),
+            (
+                "bi_url_try_it",
+                "### 中文\n\n- Try it at https://docs.example.com. 修复启动失败。\n\n"
+                "### English\n\n- Try it at https://docs.example.com. Fixed startup failure.\n",
+            ),
+            (
+                "bi_rel_path_dot",
+                "### 中文\n\n- Check the scripts/install.py. 修复启动失败。\n\n"
+                "### English\n\n- Check the scripts/install.py. Fixed startup failure.\n",
+            ),
+            (
+                "bi_url_trailing_en",
+                "### 中文\n\n- 详见 https://docs.example.com. Try it.\n\n"
+                "### English\n\n- See https://docs.example.com. Try it.\n",
+            ),
+        ]
+        for label, body in bad_cases:
+            with self.subTest(bad_case=label):
+                errs = release_tool.validate_changelog_body(body)
+                self.assertTrue(errs, f"Expected validation error for {label}")
+                with self.assertRaises(ValueError):
+                    release_tool.format_release_notes(
+                        base_version="0.2.0",
+                        release_version="0.2.0",
+                        is_prerelease=False,
+                        changelog_body=body,
+                    )
+
+        good_cases = [
+            ("zh_url_period_benign", "- 详见 https://docs.example.com. 修复启动失败。\n"),
+            ("zh_url_internal_dots_query", "- 详见 https://docs.example.com/v1.2.3/guide.html?a=1&b=2，支持多机同步。\n"),
+            ("zh_url_paren_internal_dots", "- macOS / npm（https://docs.example.com/node.js/guide）修复启动失败。\n"),
+            ("zh_url_cjk_path_cli_ver", "- 详见 https://docs.example.com/指南，升级至 v1.2.3-rc.1 并执行 --write-notes。\n"),
+            ("zh_path_filename_code", "- 查看 scripts/install.py、README.md 与 `paseo sync` 完成配置。\n"),
+        ]
+        for label, body in good_cases:
+            with self.subTest(good_case=label):
+                self.assertEqual(release_tool.validate_changelog_body(body), [])
+
+        bi_good = (
+            "### 中文\n\n"
+            "- 详见 https://docs.example.com/v1.2.3/guide.html，运行 scripts/install.py（--write-notes）与 `paseo sync`。\n\n"
+            "### English\n\n"
+            "- See https://docs.example.com/v1.2.3/guide.html and run scripts/install.py (--write-notes) with `paseo sync`.\n"
+        )
+        self.assertEqual(release_tool.validate_changelog_body(bi_good), [])
+        rendered = release_tool.format_release_notes(
+            base_version="0.2.0",
+            release_version="0.2.0",
+            is_prerelease=False,
+            changelog_body=bi_good,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_p = Path(tmp) / "notes.md"
+            notes_p.write_text(rendered, encoding="utf-8")
+            vs_res = verify_showcase.verify_release_notes_file(notes_p)
+            self.assertTrue(vs_res["ok"], f"Unexpected showcase failure: {vs_res['errors']}")
+
 
 class ShowcaseVerifierTest(unittest.TestCase):
     def test_clean_flagship_showcase_passes(self) -> None:
