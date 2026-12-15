@@ -2275,6 +2275,112 @@ class ReleaseToolTest(unittest.TestCase):
         )
         self.assertIn("## What's Changed in 0.2.0", rendered)
 
+    def test_bidirectional_zh_en_sentence_boundaries_and_internal_dots(self) -> None:
+        bad_cases = [
+            ("leading_try_it", "- Try it. 修复启动失败。\n"),
+            ("leading_install_desktop", "- Install on desktop A. 新增多机同步。\n"),
+            ("leading_try_it_no_space", "- Try it.修复启动失败。\n"),
+            ("leading_install_no_space", "- Install on desktop A.新增多机同步。\n"),
+            ("trailing_try_it_no_space", "- 修复启动失败.Try it.\n"),
+            ("trailing_install_no_space", "- 新增多机同步.Install on desktop A.\n"),
+            ("leading_excl_no_space", "- Try it!修复启动失败。\n"),
+            ("leading_qmark_no_space", "- Try it?修复启动失败。\n"),
+            ("trailing_excl_no_space", "- 修复启动失败!Try it!\n"),
+            ("trailing_qmark_no_space", "- 修复启动失败?Try it?\n"),
+            ("middle_try_it", "- 前置说明。Try it. 修复启动失败。\n"),
+            ("middle_try_it_no_space", "- 前置说明.Try it.修复启动失败。\n"),
+            ("middle_install", "- 前置说明。Install on desktop A. 后续说明。\n"),
+            ("quoted_ascii_leading", '- "Try it." 修复启动失败。\n'),
+            ("quoted_ascii_leading_no_space", '- "Try it."修复启动失败。\n'),
+            ("quoted_curly_leading_no_space", "- “Try it.”修复启动失败。\n"),
+            ("quoted_single_leading", "- 'Try it.' 修复启动失败。\n"),
+            ("quoted_cjk_leading_no_space", "- 「Try it.」修复启动失败。\n"),
+            ("paren_leading", "- (Try it.) 修复启动失败。\n"),
+            ("quoted_trailing_no_space", '- 修复启动失败."Try it."\n'),
+            ("quoted_curly_trailing", "- 修复启动失败。“Try it.”\n"),
+            ("quoted_both_no_space", "- “修复启动失败.”“Try it.”\n"),
+            ("quoted_cjk_before_dot_no_space", "- 「修复启动失败」.Try it.\n"),
+            ("quoted_middle_no_space", '- 前置说明."Try it."后续说明。\n'),
+            ("quoted_excl_after_quote", '- "Try it"! 修复启动失败。\n'),
+            ("multiline_leading_try_it", "- Try it.\n  修复启动失败。\n"),
+            ("multiline_leading_install", "- Install on desktop A.\n  新增多机同步。\n"),
+            ("multiline_trailing_try_it", "- 修复启动失败。\n  Try it.\n"),
+            (
+                "bilingual_leading_try_it",
+                "### 中文\n\n- Try it. 修复启动失败。\n\n### English\n\n- Try it. Fixed startup failure.\n",
+            ),
+            (
+                "bilingual_leading_install",
+                "### 中文\n\n- Install on desktop A. 新增多机同步。\n\n### English\n\n- Install on desktop A. Added multi-device sync.\n",
+            ),
+            (
+                "bilingual_middle_try_it",
+                "### 中文\n\n- 前置说明。Try it. 修复启动失败。\n\n### English\n\n- Prefix. Fixed startup failure.\n",
+            ),
+            (
+                "bilingual_quoted_no_space",
+                '### 中文\n\n- "Try it."修复启动失败。\n\n### English\n\n- Fixed startup failure.\n',
+            ),
+        ]
+        for label, body in bad_cases:
+            with self.subTest(bad_case=label):
+                errs = release_tool.validate_changelog_body(body)
+                self.assertTrue(errs, f"Expected validation error for {label}")
+                with self.assertRaises(ValueError):
+                    release_tool.format_release_notes(
+                        base_version="0.2.0",
+                        release_version="0.2.0",
+                        is_prerelease=False,
+                        changelog_body=body,
+                    )
+
+        for nl_case in (
+            "Try it.\n修复启动失败。",
+            "修复启动失败。\r\nTry it.",
+            "Try it\n修复启动失败。",
+        ):
+            with self.subTest(newline_direct=nl_case):
+                self.assertTrue(release_tool._find_english_leak_in_zh_lines([nl_case]))
+
+        good_cases = [
+            ("internal_eg_nodejs", "- macOS / npm（e.g. Node.js）支持多机同步。\n"),
+            ("internal_eg_paren", "- macOS / npm (e.g. Linux) 修复启动失败。\n"),
+            ("internal_eg_ie", "- 修复启动失败，e.g. macOS / npm 与 i.e. Node.js 20。\n"),
+            ("internal_dotted_tech", "- 支持 Node.js、ASP.NET、Socket.IO 与 Python 3.12（v1.2）运行。\n"),
+            ("internal_dotfile_ellipsis", "- macOS / npm .env 配置与 ... 省略提示修复。\n"),
+            ("leading_proper_nouns", "- GitHub Actions / Paseo Fleet. 修复启动失败。\n"),
+            ("leading_acronyms", "- SHA-256 / OIDC / SLSA. 修复启动失败。\n"),
+            ("leading_keep_a_changelog", "- Keep a Changelog. 修复启动失败。\n"),
+            ("trailing_proper_nouns_ascii_dot", "- 修复启动失败. GitHub Actions / Paseo Fleet.\n"),
+            (
+                "version_cli_url",
+                "- 升级至 v1.2.3-rc.1 并执行 --write-notes 与 release_tool.py，详见 [指南](https://docs.example.com/try-it)。\n",
+            ),
+            ("inline_code_en_sentences", "- 使用 `Try it.` 与 `Install on desktop A.` 示例命令完成验证。\n"),
+        ]
+        for label, body in good_cases:
+            with self.subTest(good_case=label):
+                self.assertEqual(release_tool.validate_changelog_body(body), [])
+
+        bi_benign = (
+            "### 中文\n\n"
+            "- 支持 macOS / npm（e.g. Node.js）并通过 --write-notes 校验 v1.2.3，详见 [指南](https://docs.example.com/guide)。\n\n"
+            "### English\n\n"
+            "- Support macOS / npm (e.g. Node.js) and verify v1.2.3 via --write-notes; see [guide](https://docs.example.com/guide).\n"
+        )
+        self.assertEqual(release_tool.validate_changelog_body(bi_benign), [])
+        rendered = release_tool.format_release_notes(
+            base_version="0.2.0",
+            release_version="0.2.0",
+            is_prerelease=False,
+            changelog_body=bi_benign,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_p = Path(tmp) / "notes.md"
+            notes_p.write_text(rendered, encoding="utf-8")
+            vs_res = verify_showcase.verify_release_notes_file(notes_p)
+            self.assertTrue(vs_res["ok"], f"Unexpected showcase failure: {vs_res['errors']}")
+
 
 class ShowcaseVerifierTest(unittest.TestCase):
     def test_clean_flagship_showcase_passes(self) -> None:

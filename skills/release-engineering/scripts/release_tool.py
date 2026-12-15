@@ -599,6 +599,19 @@ def _has_lowercase_english_segment(words: list[str]) -> bool:
 
 
 def _find_english_leak_in_zh_lines(lines: list[str]) -> list[str]:
+    abbr_re = re.compile(r"(?<![A-Za-z0-9])(?:[A-Za-z]\.){2,}")
+    close_q = r"""["'”’」』）】》)\]]"""
+    open_q = r"""["'“‘「『（【《(\[]"""
+    cjk = r"[\u3400-\u4dbf\u4e00-\u9fff]"
+    en_end = r"(?:(?<!\.)\.(?!\.)|[!?]+)"
+    split_re = re.compile(
+        rf"[。！？；\r\n]+|"
+        rf"{en_end}(?={close_q}*(?:$|[ \t\r\n]|{open_q}*{cjk}))|"
+        rf"(?<={cjk}){en_end}|"
+        rf"(?<={cjk}{close_q}){en_end}|"
+        rf"(?<={cjk}{close_q}{{2}}){en_end}"
+    )
+
     leaks: list[str] = []
     for raw in lines:
         if not raw.strip() or re.match(r"^[ \t]*(?:[-*_][ \t]*){3,}$", raw):
@@ -608,14 +621,23 @@ def _find_english_leak_in_zh_lines(lines: list[str]) -> list[str]:
             continue
         if not _CJK_CHAR_RE.search(clean):
             words = _extract_english_prose_words(clean)
-            lowered = {w.lower() for w in words}
-            if is_heading and bool(lowered & _ENGLISH_HEADING_WORDS):
-                leaks.append(raw.strip())
-            elif len(words) >= 2 and _has_lowercase_english_segment(words):
+            if (is_heading and bool({w.lower() for w in words} & _ENGLISH_HEADING_WORDS)) or (
+                len(words) >= 2 and _has_lowercase_english_segment(words)
+            ):
                 leaks.append(raw.strip())
             continue
-        for seg in re.split(r"[。！？；]|(?<=[\u3400-\u4dbf\u4e00-\u9fff])[.!?][ \t]+", clean):
-            seg_s = seg.strip()
+
+        abbr_spans = [m.span() for m in abbr_re.finditer(clean)]
+        cuts = [0]
+        for m in split_re.finditer(clean):
+            if any(a <= m.start() < b for a, b in abbr_spans):
+                continue
+            cuts.append(m.start())
+            cuts.append(m.end())
+        cuts.append(len(clean))
+
+        for idx in range(0, len(cuts), 2):
+            seg_s = clean[cuts[idx] : cuts[idx + 1]].strip()
             if seg_s and not _CJK_CHAR_RE.search(seg_s):
                 seg_words = _extract_english_prose_words(seg_s)
                 if len(seg_words) >= 2 and _has_lowercase_english_segment(seg_words):
