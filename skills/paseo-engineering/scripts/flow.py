@@ -832,8 +832,33 @@ def cmd_finish_agent(ctx, st, a):
     evidence = non_empty(a.evidence, "--evidence")
     if record.get("evidence", evidence) != evidence:
         raise FlowError("evidence already recorded; use retry-cleanup")
-    record["evidence"] = evidence
+    pending = st.get("pending_cleanup")
+    if pending:
+        # Older ledgers could enter cleanup without first retiring every scout.
+        dispatches = {get_slice(st, sid)["dispatch_id"] for sid in pending["slices"]}
+        if scout_finished(record) or not (task_release(st, pending) or record.get("dispatch") in dispatches):
+            raise FlowError("cleanup pending; run retry-cleanup")
+        record.update(evidence=evidence, no_reuse=True)
+        return "evidence recorded; run retry-cleanup"
+    record.update(evidence=evidence, no_reuse=True)
     return drain_agents(ctx, st, only=a.agent_id)
+
+
+def scout_finished(record):
+    return bool((record.get("evidence") or "").strip()) and record.get("no_reuse") is True
+
+
+def task_release(st, pending):
+    return pending.get("command") == "verify-integration" or (
+        pending.get("command") == "decide-spike" and st["state"] == "DISCARDED")
+
+
+def require_scout_evidence(st, dispatch=None):
+    missing = [aid for aid, record in st.get("agents", {}).items()
+               if record["role"] in agent_archive.EARLY and not scout_finished(record)
+               and (dispatch is None or record.get("dispatch") == dispatch)]
+    if missing:
+        raise FlowError("run finish-agent --evidence <result> --no-reuse for: " + ", ".join(missing))
 
 
 def cmd_retry_cleanup(ctx, st, a):
@@ -848,7 +873,13 @@ def guarded_cleanup(st, workspace_id):
 
 def request_cleanup(ctx, st, sl):
     if guarded_cleanup(st, sl.get("workspace_id")):
-        # Commit the gate decision before any irreversible child or workspace operation.
+        require_scout_evidence(st, sl["dispatch_id"])
+        # Pin the authorization with the terminal decision, before any child can delay cleanup.
+        if sl["state"] == "INTEGRATED":
+            sl["cleanup_head"] = sl.get("approved_head_sha")
+        else:
+            sl["cleanup_head"] = git_out(st["repo_root"], "rev-parse", "--verify", "refs/heads/" + sl["branch"])
+        check_slice_cleanup(st, sl, authorize=True)
         ctx.cleanup_slices.append(sl["id"])
     else:
         cleanup_slice(ctx, st, sl)
@@ -859,16 +890,28 @@ def drain_agents(ctx, st, only=None, confirm=None, *, retry=False):
     slices = [get_slice(st, sid) for sid in pending.get("slices", [])]
     closing = {sl["dispatch_id"] for sl in slices}
     verified = pending.get("command") == "verify-integration"
-    killed = pending.get("command") == "decide-spike" and st["state"] == "DISCARDED"
+    release_all = task_release(st, pending)
     if verified:
         _verify_integration_integrity(st, st.get("integration_target") or st["repo_root"], "before cleanup")
+    if release_all:
+        require_scout_evidence(st)
+    for sl in slices:
+        if not release_all:
+            require_scout_evidence(st, sl["dispatch_id"])
+        if not sl.get("cleaned_at"):
+            try:
+                check_slice_cleanup(st, sl)
+            except FlowError as exc:
+                pending["hold"] = str(exc)
+                raise FlowError(f"cleanup pending for {sl['id']}: {exc}; retry-cleanup", save=True)
+    pending.pop("hold", None)
     held = []
     archived = []
     for aid, record in st.get("agents", {}).items():
-        early = record["role"] in agent_archive.EARLY and record.get("evidence")
+        early = record["role"] in agent_archive.EARLY and scout_finished(record)
         if only and aid != only:
             continue
-        if not (verified or killed or record.get("dispatch") in closing or (early and not pending)):
+        if not (release_all or record.get("dispatch") in closing or (early and not pending)):
             continue
         if record.get("archived_at") and not pending:
             continue
@@ -902,21 +945,64 @@ def drain_agents(ctx, st, only=None, confirm=None, *, retry=False):
     return f"confirmed {len(archived)} child archives; task {st['state']}"
 
 
+def check_cleanup_checkout(repo, wt, branch, head):
+    if wt.is_symlink() or wt.resolve() != wt:
+        raise FlowError("checkout path changed")
+    if not branch or not head or not SHA_RE.fullmatch(head):
+        raise FlowError("missing cleanup authorization")
+    _verify_new_worktree(Path(repo), wt, branch, head)
+    if git_out(wt, "symbolic-ref", "HEAD") != "refs/heads/" + branch:
+        raise FlowError("checkout branch changed")
+    if git_out(repo, "rev-parse", "--verify", "refs/heads/" + branch) != head:
+        raise FlowError("cleanup branch head changed")
+    if git_bytes(wt, "status", "--porcelain=v1", "-z", "-uall", "--ignore-submodules=none"):
+        raise FlowError("cleanup refused: staged, unstaged or untracked work in slice")
+
+
+def ignored_fingerprints(wt):
+    # Git can delete ignored outputs even without --force. Keep one digest per
+    # entry so moving a changed file out of the checkout is sufficient to resume.
+    paths = git_bytes(wt, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
+    result = set()
+    for rel in paths.split(b"\0"):
+        if not rel:
+            continue
+        try:
+            info = (wt / os.fsdecode(rel)).lstat()
+        except OSError:
+            raise FlowError("cannot verify ignored entry during cleanup") from None
+        metadata = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        result.add(sha256_bytes(rel + b"\0" + repr(metadata).encode("ascii")))
+    return result
+
+
+def check_slice_cleanup(st, sl, *, authorize=False, removing=False):
+    wt = Path(sl["worktree"])
+    head = sl.get("cleanup_head")
+    if not head or (sl["state"] == "INTEGRATED" and head != sl.get("approved_head_sha")):
+        raise FlowError("missing or mismatched cleanup authorization")
+    if not removing and sl.get("removal_started") and not wt.exists() and not wt.is_symlink():
+        return  # removal may have completed before the receipt was saved
+    check_cleanup_checkout(st["repo_root"], wt, sl["branch"], head)
+    current = ignored_fingerprints(wt)
+    if authorize:
+        sl["cleanup_ignored"] = sorted(current)
+    elif "cleanup_ignored" not in sl or not current.issubset(sl["cleanup_ignored"]):
+        raise FlowError("ignored work changed or unverified; preserve new or changed files outside the checkout")
+
+
 def guarded_remove(ctx, st, sl, wt):
     client = agent_client(ctx, st)
     workspace = sl.get("workspace_id")
     client.guard_workspace(workspace, wt)
-    repo, branch = st["repo_root"], sl["branch"]
-    if wt.is_symlink() or wt.resolve() != wt:
-        raise FlowError("checkout path changed")
-    recovering = "cleanup_head" in sl
+    check_slice_cleanup(st, sl)
+    recovering = sl.get("removal_started", False)
     if not recovering:
-        sl["cleanup_head"] = git_out(repo, "rev-parse", "--verify", f"refs/heads/{branch}")
+        sl["removal_started"] = True
         save_state(ctx.run_dir, st)
-    if wt.exists():
-        _verify_new_worktree(Path(repo), wt, branch, sl["cleanup_head"])
     if workspace and not sl.get("archived"):
-        client.archive_workspace(workspace, wt, recovering=recovering)
+        client.archive_workspace(workspace, wt, recovering=recovering,
+                                 before_remove=lambda: check_slice_cleanup(st, sl, removing=True))
         sl["archived"] = True
         save_state(ctx.run_dir, st)
 
@@ -939,7 +1025,11 @@ def cleanup_slice(ctx: Ctx, st: Dict[str, Any], sl: Dict[str, Any]) -> List[str]
             if guarded:
                 raise FlowError("Paseo checkout remains or was recreated")
             notes.append("worktree directory still present after paseo archive; forcing git worktree remove")
-        git_raw(repo, "worktree", "remove", "--force", str(wt))
+        if guarded:
+            check_slice_cleanup(st, sl, removing=True)
+            git_bytes(repo, "worktree", "remove", str(wt))
+        else:
+            git_raw(repo, "worktree", "remove", "--force", str(wt))
     if wt is not None and wt.exists():
         raise FlowError(f"cleanup failed: worktree directory {wt} still exists")
     git_raw(repo, "worktree", "prune")
@@ -1329,19 +1419,27 @@ def _rollback_isolation(
     if not (owned_branch and owned_oid and SHA_RE.match(owned_oid)
             and owned_branch not in before_branches and owned_branch != main_branch):
         owned_branch = None
-    if guarded_cleanup(st, ws_id):
+    guarded = guarded_cleanup(st, ws_id)
+    if guarded:
+        def check_rollback():
+            check_cleanup_checkout(repo, owned_wt, owned_branch, st["expected_main_head_sha"])
+
         try:
             client = agent_client(ctx, st)
             client.guard_workspace(ws_id, owned_wt)
+            check_rollback()
             if ws_id:
-                client.archive_workspace(ws_id, owned_wt)
-        except agent_archive.Hold as exc:
+                client.archive_workspace(ws_id, owned_wt, before_remove=check_rollback)
+        except (agent_archive.Hold, FlowError) as exc:
             return f"rollback retained {owned_wt}: {exc}"
     elif ws_id:
         with contextlib.suppress(FlowError):
             run_paseo(ctx, ["workspace", "archive", ws_id])
     if owned_wt.exists():
-        git_raw(repo, "worktree", "remove", "--force", str(owned_wt))
+        if guarded:
+            git_raw(repo, "worktree", "remove", str(owned_wt))
+        else:
+            git_raw(repo, "worktree", "remove", "--force", str(owned_wt))
     git_raw(repo, "worktree", "prune")
     try:
         after: Optional[Dict[Path, Tuple[Optional[str], Optional[str]]]] = worktree_branches(repo, strict=True)
@@ -2192,6 +2290,7 @@ def _verify_integration_integrity(st: Dict[str, Any], target: str, phase: str) -
 def cmd_verify_integration(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
     if st["state"] != "MERGED_PENDING_VERIFY":
         raise FlowError(f"verify-integration requires MERGED_PENDING_VERIFY (current {st['state']})")
+    require_scout_evidence(st)
     cmd = non_empty(a.cmd, "--cmd")
     target = st.get("integration_target") or st["repo_root"]
     _verify_integration_integrity(st, target, "before --cmd")
@@ -2271,6 +2370,8 @@ def cmd_decide_spike(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str
         if sl["id"] in new_slices:
             raise FlowError(f"slice {sl['id']!r} is already SPIKE_CLOSED; choose a distinct production slice id")
         _reject_closed_slice_ids(st, new_slices)
+    if a.decision == "kill":
+        require_scout_evidence(st)
     request_cleanup(ctx, st, sl)
     sl["spike_decision"] = {"decision": a.decision, "summary": summary, "at": now_iso()}
     set_slice_state(sl, "SPIKE_CLOSED", a.decision)
@@ -2379,7 +2480,7 @@ def status_payload(st: Dict[str, Any]) -> Dict[str, Any]:
         "slices": {
             sid: {k: sl.get(k) for k in ("kind", "state", "branch", "worktree", "backend", "dispatch_id", "workspace_id", "review_rounds",
                                          "verify_fail_rounds", "autoresearch_cycles", "harness_lock",
-                                         "approved_head_sha", "cap_reason", "extended")}
+                                         "approved_head_sha", "cleanup_head", "cap_reason", "extended")}
             for sid, sl in st.get("slices", {}).items()
         },
         "next": next_commands(st),
@@ -2661,7 +2762,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 verify_main(st)
                 if st.get("agents"):
                     agent_archive.check_coordinator(ctx, st)
-                if st.get("pending_cleanup") and args.command != "retry-cleanup":
+                if st.get("pending_cleanup") and args.command not in ("retry-cleanup", "finish-agent"):
                     raise FlowError("cleanup pending; run retry-cleanup")
                 msg = HANDLERS[args.command](ctx, st, args)
                 if ctx.cleanup_slices or (st.get("agents") and args.command == "verify-integration"):

@@ -86,17 +86,17 @@ class ArchiveTests(test_flow.FlowTestBase):
         return self.command("finish-agent", "--agent-id", row["id"], "--no-reuse", "--evidence",
                             "report.md: failed attempt", expected=expected)
 
-    def managed(self, sid="fix"):
-        self.command("isolate", "--slice", sid, "--branch", sid, "--backend", "paseo")
-        self.checkout = self.home / sid
+    def managed(self, sid="fix", backend="paseo"):
+        self.command("isolate", "--slice", sid, "--branch", sid, "--backend", backend)
+        self.checkout = self.wt(sid)
         worker = self.child("Worker", sid)
         self.register(worker, sid)
         self.command("assign-worker", "--slice", sid, "--model", "openai/gpt", "--agent-id", worker["id"])
         return worker
 
-    def reviewed(self):
+    def reviewed(self, backend="paseo"):
         self.ready()
-        w = self.managed()
+        w = self.managed(backend=backend)
         self.commit(self.checkout, "change", "reviewed")
         r = self.child("Reviewer", "fix", external=True)
         self.register(r, "fix")
@@ -346,9 +346,16 @@ class ArchiveTests(test_flow.FlowTestBase):
         self.command("enter-review", "--slice", "fix", "--reviewer-model", "anthropic/claude", "--lens", "audit")
         self.command("record-review", "--slice", "fix", "--verdict", "PASS", "--blockers", "0", "--lens", "audit")
         self.assertEqual(self.calls("archive"), [])
-        self.command("decide-spike", "--slice", "fix", "--decision", "kill", "--summary", "failed")
+        kill = ("decide-spike", "--slice", "fix", "--decision", "kill", "--summary", "failed")
+        explorer = self.child("Explorer")
+        self.register(explorer)
+        self.assertIn("finish-agent", self.command(*kill, expected=2))
+        self.assertFalse(self.calls("archive"))
+        self.assertNotIn("pending_cleanup", self.ledger())
+        self.finish(explorer)
+        self.command(*kill)
         self.assertEqual(self.ledger()["state"], "DISCARDED")
-        self.assertCountEqual([c[1] for c in self.calls("archive")], [worker["id"], scout["id"]])
+        self.assertCountEqual([c[1] for c in self.calls("archive")], [worker["id"], scout["id"], explorer["id"]])
 
     def test_task_and_epoch_isolation(self):
         self.ready()
@@ -520,3 +527,173 @@ class ArchiveTests(test_flow.FlowTestBase):
         self.command("retry-cleanup")
         self.assertEqual(self.calls("archive"), [["archive", child["id"], "--json"]])
         self.assertFalse(self.wt("fix").exists())
+
+    def assert_drift_retained(self, worker, terminal):
+        wt = self.checkout
+        head = self.git(wt, "rev-parse", "HEAD")
+        flow.write_private(self.repo / ".git" / "info" / "exclude", "/build/\n/later\n")
+        (wt / "build").mkdir()
+        flow.write_private(wt / "build" / "existing", "prior output")
+        flow.write_private(wt / "later", "old")
+        participants = self.rows()
+        self.assertIn(worker, participants)
+        self.write(rows=[dict(row, status="running") for row in participants])
+        self.command(*terminal, expected=2)
+        self.assertEqual(self.slice("fix")["cleanup_head"], head)
+        self.assertIn("running", self.ledger()["agents"][worker["id"]]["hold"])
+        self.write(rows=participants)
+
+        def retained():
+            self.command("retry-cleanup", expected=2)
+            self.assertEqual(self.slice("fix")["cleanup_head"], head)
+            self.assertTrue(wt.is_dir())
+            self.assertFalse(self.calls("archive"))
+            self.assertFalse([c for c in self.calls("workspace") if c[1] == "archive"])
+
+        flow.write_private(wt / "later", "preserve")
+        retained()
+        status = json.loads(self.command("status", "--json"))
+        self.assertEqual(status["slices"]["fix"]["cleanup_head"], head)
+        self.assertIn("ignored", status["pending_cleanup"]["hold"])
+        self.assertEqual((wt / "later").read_text(), "preserve")
+        (wt / "later").rename(self.tmp / "keep-later")
+        for rel in ("new", "build/extra"):
+            with self.subTest(rel=rel):
+                flow.write_private(wt / rel, "keep")
+                retained()
+                self.assertEqual((wt / rel).read_text(), "keep")
+                (wt / rel).rename(self.tmp / ("saved-" + Path(rel).name))
+        flow.write_private(wt / "app.py", "changed")
+        retained()
+        self.git(wt, "add", "app.py")
+        retained()
+        self.assertEqual(self.git(wt, "show", ":app.py"), "changed")
+        self.git(wt, "commit", "-qm", "later")
+        later = self.git(wt, "rev-parse", "HEAD")
+        retained()
+        self.assertEqual(self.git(self.repo, "rev-parse", "fix"), later)
+        self.git(wt, "branch", "-m", "preserved")
+        self.git(wt, "branch", "fix", head)
+        retained()
+        self.git(wt, "checkout", "-q", "fix")
+        with patch.object(flow, "git_raw", wraps=flow.git_raw) as calls:
+            self.command("retry-cleanup")
+        for call in calls.call_args_list:
+            if call.args[1:3] == ("worktree", "remove"):
+                self.assertNotIn("--force", call.args)
+        self.assertFalse(wt.exists())
+        self.assertEqual((self.tmp / "keep-later").read_text(), "preserve")
+        self.assertEqual(self.git(self.repo, "rev-parse", "preserved"), later)
+        self.assertFalse(flow.branch_exists(self.repo, "fix"))
+        self.assertCountEqual(self.calls("archive"), [["archive", row["id"], "--json"] for row in participants])
+
+    def test_verified_git_cleanup_rejects_drift_while_worker_busy(self):
+        worker, _ = self.reviewed("git")
+        self.assert_drift_retained(worker, ("verify-integration", "--cmd", self.success))
+        self.assertEqual(self.ledger()["state"], "COMPLETED")
+
+    def test_discard_paseo_cleanup_rejects_drift_while_worker_busy(self):
+        self.ready()
+        worker = self.managed()
+        self.assert_drift_retained(worker, ("discard-slice", "--slice", "fix", "--reason", "end"))
+
+    def test_integrated_slice_requires_approved_head_before_release(self):
+        self.reviewed()
+        self.commit(self.checkout, "extra", "post-review")
+        self.command("verify-integration", "--cmd", self.success, expected=2)
+        self.assertFalse(self.calls("archive"))
+        self.assertNotIn("pending_cleanup", self.ledger())
+        self.assertTrue(self.checkout.exists())
+
+    def test_scout_evidence_scoped_to_each_dispatch(self):
+        self.ready()
+        unrelated = self.child("Explorer")
+        self.register(unrelated)
+        for role in ("Explorer", "Red-Team"):
+            self.command(*self.isolate)
+            scout = self.child(role, "fix")
+            self.register(scout, "fix")
+            discard = ("discard-slice", "--slice", "fix", "--reason", "end")
+            before = self.ledger_snapshot(), self.calls()
+            self.assertIn("finish-agent", self.command(*discard, expected=2))
+            self.command("finish-agent", "--agent-id", scout["id"], "--evidence", "result", expected=2)
+            self.assertEqual(before, (self.ledger_snapshot(), self.calls()))
+            self.finish(scout)
+            self.command(*discard)
+            self.assertFalse(self.wt("fix").exists())
+            self.assertNotIn("archived_at", self.ledger()["agents"][unrelated["id"]])
+        self.assertEqual(len(self.calls("archive")), 2)
+
+    def test_final_release_requires_all_scout_evidence_before_command(self):
+        worker, reviewer = self.reviewed()
+        scouts = [self.child(role) for role in ("Explorer", "Red-Team")]
+        for row in scouts:
+            self.register(row)
+        marker = self.tmp / "verification-ran"
+        verify = ("verify-integration", "--cmd", self.py_cmd(
+            "from pathlib import Path\nPath(%r).touch()" % str(marker)))
+        for scout in scouts:
+            before = self.ledger_snapshot(), self.calls()
+            self.assertIn(scout["id"], self.command(*verify, expected=2))
+            self.assertEqual(before, (self.ledger_snapshot(), self.calls()))
+            self.assertFalse(marker.exists())
+            self.finish(scout)
+        self.command(*verify)
+        self.assertTrue(marker.exists())
+        self.assertCountEqual([c[1] for c in self.calls("archive")],
+                              [row["id"] for row in [worker, reviewer, *scouts]])
+
+    def test_dispute_discard_requires_evidence_even_for_an_external_scout(self):
+        self.gear2_ready("fix")
+        self.command(*self.isolate)
+        self.command("assign-worker", "--slice", "fix", "--model", "claude/opus")
+        scout = self.child("Red-Team", "fix", external=True)
+        self.register(scout, "fix")
+        for _ in range(2):
+            self.command("record-verify-fail", "--slice", "fix", "--summary", "failed")
+        discard = ("resolve-dispute", "--slice", "fix", "--action", "discard", "--reason", "end")
+        self.assertIn("finish-agent", self.command(*discard, expected=2))
+        self.assertNotIn("pending_cleanup", self.ledger())
+        self.assertFalse(self.calls("archive"))
+        self.finish(scout)
+        self.command(*discard)
+        self.assertFalse(self.wt("fix").exists())
+
+    def test_prior_pending_request_cannot_bypass_no_reuse_confirmation(self):
+        self.ready()
+        self.command(*self.isolate)
+        scout = self.child("Explorer", "fix")
+        self.register(scout, "fix")
+        self.write(rows=[dict(scout, status="running")])
+        self.finish(scout, expected=2)
+        self.command("discard-slice", "--slice", "fix", "--reason", "end", expected=2)
+        state = self.ledger()
+        del state["agents"][scout["id"]]["no_reuse"]
+        flow.write_private(self.state_file, json.dumps(state))
+        self.write(rows=[scout])
+        self.assertIn("finish-agent", self.command("retry-cleanup", expected=2))
+        self.assertFalse(self.calls("archive"))
+        self.finish(scout)
+        self.assertFalse(self.calls("archive"))
+        self.command("retry-cleanup")
+        self.assertEqual(self.calls("archive"), [["archive", scout["id"], "--json"]])
+
+    def test_paseo_rechecks_after_last_workspace_observation(self):
+        self.ready()
+        worker = self.managed()
+        real = flow.agent_archive.LocalAgents.guard_workspace
+        late = self.checkout / "late"
+
+        def insert_file(client, *args):
+            real(client, *args)
+            if self.calls("workspace")[-1][1] == "ls":
+                flow.write_private(late, "new work")
+
+        with patch.object(flow.agent_archive.LocalAgents, "guard_workspace", insert_file):
+            self.command("discard-slice", "--slice", "fix", "--reason", "end", expected=2)
+        self.assertEqual(late.read_text(), "new work")
+        self.assertFalse([c for c in self.calls("workspace") if c[1] == "archive"])
+        late.rename(self.tmp / "preserved")
+        self.command("retry-cleanup")
+        self.assertFalse(self.checkout.exists())
+        self.assertEqual(self.calls("archive"), [["archive", worker["id"], "--json"]])

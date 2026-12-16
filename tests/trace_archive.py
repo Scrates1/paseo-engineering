@@ -29,6 +29,9 @@ def drive(t, stream):
                    verified="Accept", bound="Match", idle="Drain", leaf="Detach",
                    vacant="Leave", sent="Archive", ack="Confirm", workspace="Cleanup")
     last = {}
+    late = t.checkout / "late"
+    saved = t.tmp / "preserved"
+    flow.write_private(t.repo / ".git" / "info" / "exclude", "/late\n")
 
     def observe():
         st = t.ledger()
@@ -36,7 +39,8 @@ def drive(t, stream):
         rows = {r["id"]: r for r in t.rows()}
         live = rows[worker["id"]]
         state = dict(
-            evidence=bool(e.get("evidence")),
+            checkout=1 if late.exists() else (2 if saved.exists() else 0),
+            evidence=bool(e.get("evidence") and e.get("no_reuse") is True),
             earlySent=bool(rows[scout["id"]]["archivedAt"]), earlyAck=bool(e.get("archived_at")),
             verified=bool(st.get("verifications") and st["verifications"][-1]["exit_code"] == 0),
             bound=live["labels"]["paseo.parent-agent-id"] == PARENT,
@@ -48,7 +52,10 @@ def drive(t, stream):
         event = {"state": state}
         if last:
             key, = (k for k in state if state[k] != last[k])
-            event["action"] = actions[key]
+            if key == "checkout":
+                event["action"] = {1: "Drift", 2: "Restore"}[state[key]]
+            else:
+                event["action"] = actions[key]
         print(json.dumps(event), file=stream)
         last.update(state)
 
@@ -62,6 +69,8 @@ def drive(t, stream):
     observe()
     with patch.object(flow, "save_state", monitor(flow.save_state)), patch.object(
             flow, "run_paseo", monitor(flow.run_paseo)):
+        t.command("verify-integration", "--cmd", t.success, expected=2)
+        t.assertNotIn("pending_cleanup", t.ledger())
         t.finish(scout)
         t.command("verify-integration", "--cmd", t.success, expected=2)
         rows = t.rows()
@@ -78,6 +87,12 @@ def drive(t, stream):
         observe()
         t.command("retry-cleanup", expected=2)
         t.write(rows=t.rows()[:2])
+        observe()
+        flow.write_private(late, "work after approval")
+        observe()
+        t.command("retry-cleanup", expected=2)
+        t.assertTrue(late.exists())
+        late.rename(saved)
         observe()
         t.command("retry-cleanup")
         t.assertEqual(t.ledger()["state"], "COMPLETED")

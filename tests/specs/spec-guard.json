@@ -71,6 +71,22 @@
       "expectedExitCode": 12,
       "expectedStatus": "invariant",
       "expectedProperty": "NoBypass"
+    },
+    {
+      "label": "ArchiveBrokenRelease",
+      "spec": "tests/specs/Archive.tla",
+      "config": "tests/specs/ArchiveBrokenRelease.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "ReleaseWithEvidence"
+    },
+    {
+      "label": "ArchiveBrokenDrift",
+      "spec": "tests/specs/Archive.tla",
+      "config": "tests/specs/ArchiveBrokenDrift.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "CheckoutProtected"
     }
   ],
   "traces": [
@@ -90,6 +106,8 @@
         "Leave",
         "Archive",
         "Confirm",
+        "Drift",
+        "Restore",
         "Cleanup"
       ]
     }

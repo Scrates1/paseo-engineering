@@ -298,7 +298,7 @@ class LocalAgents:
                 require(record.get("archived_at") and row["archivedAt"] == record["archived_at"],
                         "workspace child not confirmed archived")
 
-    def archive_workspace(self, workspace_id, worktree, *, recovering=False):
+    def archive_workspace(self, workspace_id, worktree, *, before_remove, recovering=False):
         """Check the actual workspace binding, including background workspaces."""
         require(isinstance(workspace_id, str) and re.fullmatch(r"wks_[A-Za-z0-9_-]+", workspace_id),
                 "unrecognized workspace ID")
@@ -314,6 +314,7 @@ class LocalAgents:
         require(not any(r is not matches[0] and checkout_path(r.get("cwd")) == worktree for r in entries),
                 "another workspace shares the checkout")
         self.guard_workspace(workspace_id, worktree)
+        before_remove()
         result = self.read("workspace", "archive", workspace_id)
         require(isinstance(result, dict) and result.get("workspaceId") == workspace_id
                 and result.get("status") == "archived" and timestamp(result.get("archivedAt")),
