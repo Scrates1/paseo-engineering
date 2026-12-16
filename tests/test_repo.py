@@ -53,7 +53,7 @@ EXPECTED_SKILL_MD_FILES = {
 }
 
 EXPECTED_SKILL_SCRIPTS = {
-    "paseo-engineering": {"flow.py"},
+    "paseo-engineering": {"flow.py", "agent_archive.py"},
     "autoresearch-loop": {"autoresearch_tool.py"},
     "formal-spec-guard": {"spec_guard.py"},
     "repo-hardening": {"check_privacy.py", "check_code_health.py", "sync_branch_rules.py"},
