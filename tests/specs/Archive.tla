@@ -3,7 +3,8 @@
 \* After the last interference, identity and quiescence stabilize. Sends and durable
 \* observations are distinct so a crash between them can delay confirmation.
 \* Evidence includes explicit no-reuse. Checkout states model one bounded
-\* interference after authorization: 0 unchanged, 1 drifted, 2 restored.
+\* interference after authorization: 0 unchanged, 1 unsafe, 2 restored.
+\* Unsafe includes ignored output and index flags that hide working changes.
 CONSTANTS BrokenRelease, BrokenDrift, BrokenEarly, BrokenGate, BrokenBinding, BrokenBusy, BrokenCascade, BrokenReadback, BrokenWorkspace
 VARIABLES checkout, evidence, earlySent, earlyAck, verified, bound, idle, leaf, vacant, sent, ack, workspace
 vars == <<checkout, evidence, earlySent, earlyAck, verified, bound, idle, leaf, vacant, sent, ack, workspace>>

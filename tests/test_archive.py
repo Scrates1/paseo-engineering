@@ -659,6 +659,15 @@ class ArchiveTests(test_flow.FlowTestBase):
         self.command(*discard)
         self.assertFalse(self.wt("fix").exists())
 
+    def simulate_prior_pending(self):
+        state = self.ledger()
+        self.assertIn("pending_cleanup", state)
+        for key in ("cleanup_head", "cleanup_ignored", "removal_started"):
+            state["slices"]["fix"].pop(key, None)
+        for record in state["agents"].values():
+            record.pop("no_reuse", None)
+        flow.write_private(self.state_file, json.dumps(state))
+
     def test_prior_pending_request_cannot_bypass_no_reuse_confirmation(self):
         self.ready()
         self.command(*self.isolate)
@@ -667,15 +676,23 @@ class ArchiveTests(test_flow.FlowTestBase):
         self.write(rows=[dict(scout, status="running")])
         self.finish(scout, expected=2)
         self.command("discard-slice", "--slice", "fix", "--reason", "end", expected=2)
-        state = self.ledger()
-        del state["agents"][scout["id"]]["no_reuse"]
-        flow.write_private(self.state_file, json.dumps(state))
+        self.simulate_prior_pending()
         self.write(rows=[scout])
         self.assertIn("finish-agent", self.command("retry-cleanup", expected=2))
         self.assertFalse(self.calls("archive"))
         self.finish(scout)
         self.assertFalse(self.calls("archive"))
-        self.command("retry-cleanup")
+        later = self.commit(self.wt("fix"), "later", "keep me")
+        self.assertIn("--legacy-backup", self.command("retry-cleanup", expected=2))
+        recover = ("retry-cleanup", "--legacy-backup", "fix")
+        for invalid in ("fix", "main", "missing"):
+            self.command(*recover, invalid, expected=2)
+        self.assertNotIn("cleanup_head", self.slice("fix"))
+        self.assertFalse(self.calls("archive"))
+        self.git(self.repo, "branch", "preserved", later)
+        self.command(*recover, "preserved")
+        self.assertEqual(self.git(self.repo, "rev-parse", "preserved"), later)
+        self.assertFalse(self.wt("fix").exists())
         self.assertEqual(self.calls("archive"), [["archive", scout["id"], "--json"]])
 
     def test_paseo_rechecks_after_last_workspace_observation(self):
@@ -697,3 +714,94 @@ class ArchiveTests(test_flow.FlowTestBase):
         self.command("retry-cleanup")
         self.assertFalse(self.checkout.exists())
         self.assertEqual(self.calls("archive"), [["archive", worker["id"], "--json"]])
+
+    def paused_git_verification(self):
+        self.reviewed("git")
+        rows = self.rows()
+        self.write(rows=[dict(r, status="running") for r in rows])
+        self.command("verify-integration", "--cmd", self.success, expected=2)
+        self.write(rows=rows)
+
+    def test_hidden_index_entries_block_release_without_index_edits(self):
+        self.paused_git_verification()
+        wt = self.checkout
+        index = Path(self.git(wt, "rev-parse", "--absolute-git-dir")) / "index"
+        for flag in ("assume-unchanged", "skip-worktree"):
+            with self.subTest(flag=flag):
+                self.git(wt, "update-index", "--" + flag, "app.py")
+                flow.write_private(wt / "app.py", "preserve")
+                before = index.read_bytes()
+                self.assertIn("index", self.command("retry-cleanup", expected=2))
+                self.assertEqual(index.read_bytes(), before)
+                self.assertEqual((wt / "app.py").read_text(), "preserve")
+                self.assertFalse(self.calls("archive"))
+                self.git(wt, "update-index", "--no-" + flag, "app.py")
+                (wt / "app.py").rename(self.tmp / flag)
+                self.git(wt, "checkout", "--", "app.py")
+        self.command("retry-cleanup")
+        self.assertEqual(self.ledger()["state"], "COMPLETED")
+
+    def test_prior_verified_cleanup_uses_approval_and_empty_ignored_allowance(self):
+        self.paused_git_verification()
+        self.simulate_prior_pending()
+        wt = self.checkout
+        approved = self.slice("fix")["approved_head_sha"]
+        self.command("retry-cleanup", "--legacy-backup", "fix", "main", expected=2)
+        later = self.commit(wt, "extra", "keep")
+        self.command("retry-cleanup", expected=2)
+        self.assertEqual(self.git(wt, "rev-parse", "HEAD"), later)
+        self.git(wt, "branch", "-m", "preserved")
+        self.git(wt, "checkout", "-qb", "fix", approved)
+        flow.write_private(self.repo / ".git" / "info" / "exclude", "/late\n")
+        flow.write_private(wt / "late", "preserve")
+        self.assertIn("ignored", self.command("retry-cleanup", expected=2))
+        self.assertEqual(self.slice("fix")["cleanup_head"], approved)
+        (wt / "late").rename(self.tmp / "saved")
+        self.assertFalse(self.calls("archive"))
+        self.command("retry-cleanup")
+        self.assertEqual(self.ledger()["state"], "COMPLETED")
+        self.assertFalse(wt.exists())
+
+    def assert_rollback_protection(self, backend, hidden=False):
+        self.ready()
+        scout = self.child("Triage")
+        self.register(scout)
+        flow.write_private(self.repo / ".git" / "info" / "exclude", "/local-output\n")
+        wt = self.home / "fix" if backend == "paseo" else self.run_dir / "worktrees" / "fix"
+        verify = flow._verify_new_worktree
+        guard = flow.agent_archive.LocalAgents.guard_workspace
+        path = wt / ("app.py" if hidden else "local-output")
+
+        initial = True
+
+        def fail_initial(*args):
+            nonlocal initial
+            if initial:
+                initial = False
+                raise flow.FlowError("failed initial checkout verification")
+            return verify(*args)
+
+        def insert_work(client, *args):
+            guard(client, *args)
+            if backend == "git" or self.calls("workspace")[-1][1] == "ls":
+                if hidden:
+                    self.git(wt, "update-index", "--assume-unchanged", "app.py")
+                flow.write_private(path, "keep")
+
+        with patch.object(flow, "_verify_new_worktree", fail_initial), patch.object(
+                flow.agent_archive.LocalAgents, "guard_workspace", insert_work):
+            result = self.command("isolate", "--slice", "fix", "--branch", "fix", "--backend", backend, expected=2)
+        self.assertIn("rollback retained", result)
+        self.assertIn("index" if hidden else "ignored", result)
+        self.assertEqual(path.read_text(), "keep")
+        self.assertTrue(flow.branch_exists(self.repo, "fix"))
+        self.assertFalse([c for c in self.calls("workspace") if c[1] == "archive"])
+
+    def test_paseo_rollback_preserves_late_ignored_work(self):
+        self.assert_rollback_protection("paseo")
+
+    def test_git_rollback_preserves_late_ignored_work(self):
+        self.assert_rollback_protection("git")
+
+    def test_rollback_preserves_hidden_index_changes(self):
+        self.assert_rollback_protection("paseo", hidden=True)

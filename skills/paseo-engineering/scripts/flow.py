@@ -861,7 +861,28 @@ def require_scout_evidence(st, dispatch=None):
         raise FlowError("run finish-agent --evidence <result> --no-reuse for: " + ", ".join(missing))
 
 
+def preserved_head(st, branch):
+    repo = st["repo_root"]
+    managed = {sl["branch"] for sl in st["slices"].values() if not sl.get("cleaned_at")}
+    ref = "refs/heads/" + branch
+    if (branch in managed or branch not in list_branches(repo)
+            or git_raw(repo, "symbolic-ref", "-q", ref).returncode != 1):
+        raise FlowError("preserve the commit on an independent local branch outside the managed slices")
+    return git_out(repo, "show-ref", "--verify", "--hash", ref)
+
+
 def cmd_retry_cleanup(ctx, st, a):
+    if a.legacy_backup:
+        sid, branch = a.legacy_backup
+        pending = st.get("pending_cleanup", {})
+        sl = get_slice(st, sid)
+        if (pending.get("command") not in ("discard-slice", "resolve-dispute", "decide-spike")
+                or pending.get("slices") != [sid] or sl["state"] not in ("DISCARDED", "SPIKE_CLOSED")
+                or sl.get("cleaned_at") or any(k in sl for k in ("cleanup_head", "cleanup_ignored", "removal_started"))):
+            raise FlowError("--legacy-backup requires an unpinned pre-upgrade termination")
+        # Never derive a missing authorization from the disposable ref itself.
+        sl.update(cleanup_backup=branch, cleanup_head=preserved_head(st, branch))
+        check_slice_cleanup(st, sl)
     return drain_agents(ctx, st, confirm=a.confirm_update, retry=True)
 
 
@@ -955,7 +976,13 @@ def check_cleanup_checkout(repo, wt, branch, head):
         raise FlowError("checkout branch changed")
     if git_out(repo, "rev-parse", "--verify", "refs/heads/" + branch) != head:
         raise FlowError("cleanup branch head changed")
-    if git_bytes(wt, "status", "--porcelain=v1", "-z", "-uall", "--ignore-submodules=none"):
+    # Lowercase tags mark assume-unchanged entries, S marks skip-worktree.
+    # Accept only ordinary cached entries, without clearing any index flags.
+    entries = git_bytes(wt, "ls-files", "-v", "-z")
+    if any(not entry.startswith(b"H ") for entry in entries.split(b"\0") if entry):
+        raise FlowError("cleanup refused: hidden or ambiguous index entries (inspect git ls-files -v)")
+    if git_bytes(wt, "-c", "core.fsmonitor=false", "status", "--porcelain=v1",
+                 "-z", "-uall", "--ignore-submodules=none"):
         raise FlowError("cleanup refused: staged, unstaged or untracked work in slice")
 
 
@@ -978,7 +1005,13 @@ def ignored_fingerprints(wt):
 
 def check_slice_cleanup(st, sl, *, authorize=False, removing=False):
     wt = Path(sl["worktree"])
+    if "cleanup_head" not in sl and "cleanup_ignored" not in sl and "removal_started" not in sl:
+        if sl["state"] != "INTEGRATED" or st.get("pending_cleanup", {}).get("command") != "verify-integration":
+            raise FlowError(f"missing cleanup authorization; preserve work and retry-cleanup --legacy-backup {sl['id']} <branch>")
+        sl["cleanup_head"] = sl.get("approved_head_sha")
     head = sl.get("cleanup_head")
+    if sl.get("cleanup_backup") and preserved_head(st, sl["cleanup_backup"]) != head:
+        raise FlowError("preserved branch changed during cleanup")
     if not head or (sl["state"] == "INTEGRATED" and head != sl.get("approved_head_sha")):
         raise FlowError("missing or mismatched cleanup authorization")
     if not removing and sl.get("removal_started") and not wt.exists() and not wt.is_symlink():
@@ -987,7 +1020,7 @@ def check_slice_cleanup(st, sl, *, authorize=False, removing=False):
     current = ignored_fingerprints(wt)
     if authorize:
         sl["cleanup_ignored"] = sorted(current)
-    elif "cleanup_ignored" not in sl or not current.issubset(sl["cleanup_ignored"]):
+    elif not current.issubset(sl.get("cleanup_ignored", [])):  # no older baseline authorizes ignored files
         raise FlowError("ignored work changed or unverified; preserve new or changed files outside the checkout")
 
 
@@ -1423,6 +1456,8 @@ def _rollback_isolation(
     if guarded:
         def check_rollback():
             check_cleanup_checkout(repo, owned_wt, owned_branch, st["expected_main_head_sha"])
+            if ignored_fingerprints(owned_wt):
+                raise FlowError("failed creation cannot authorize removal of ignored work")
 
         try:
             client = agent_client(ctx, st)
@@ -1430,16 +1465,15 @@ def _rollback_isolation(
             check_rollback()
             if ws_id:
                 client.archive_workspace(ws_id, owned_wt, before_remove=check_rollback)
+            else:
+                git_bytes(repo, "worktree", "remove", str(owned_wt))
         except (agent_archive.Hold, FlowError) as exc:
             return f"rollback retained {owned_wt}: {exc}"
     elif ws_id:
         with contextlib.suppress(FlowError):
             run_paseo(ctx, ["workspace", "archive", ws_id])
-    if owned_wt.exists():
-        if guarded:
-            git_raw(repo, "worktree", "remove", str(owned_wt))
-        else:
-            git_raw(repo, "worktree", "remove", "--force", str(owned_wt))
+    if not guarded and owned_wt.exists():
+        git_raw(repo, "worktree", "remove", "--force", str(owned_wt))
     git_raw(repo, "worktree", "prune")
     try:
         after: Optional[Dict[Path, Tuple[Optional[str], Optional[str]]]] = worktree_branches(repo, strict=True)
@@ -2589,6 +2623,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("retry-cleanup")
     s.add_argument("--confirm-update", nargs=2, metavar=("UUID", "UPDATED_AT"))
+    s.add_argument("--legacy-backup", nargs=2, metavar=("SLICE", "BRANCH"))
 
     s = sub.add_parser("triage")
     s.add_argument("--symptom", required=True)

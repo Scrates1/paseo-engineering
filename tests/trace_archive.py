@@ -38,8 +38,9 @@ def drive(t, stream):
         e, w = (st["agents"][row["id"]] for row in (scout, worker))
         rows = {r["id"]: r for r in t.rows()}
         live = rows[worker["id"]]
+        hidden = t.checkout.exists() and t.git(t.checkout, "ls-files", "-v", "app.py").startswith("S ")
         state = dict(
-            checkout=1 if late.exists() else (2 if saved.exists() else 0),
+            checkout=1 if late.exists() or hidden else (2 if saved.exists() else 0),
             evidence=bool(e.get("evidence") and e.get("no_reuse") is True),
             earlySent=bool(rows[scout["id"]]["archivedAt"]), earlyAck=bool(e.get("archived_at")),
             verified=bool(st.get("verifications") and st["verifications"][-1]["exit_code"] == 0),
@@ -92,7 +93,11 @@ def drive(t, stream):
         observe()
         t.command("retry-cleanup", expected=2)
         t.assertTrue(late.exists())
+        t.git(t.checkout, "update-index", "--skip-worktree", "app.py")
         late.rename(saved)
+        observe()
+        t.command("retry-cleanup", expected=2)
+        t.git(t.checkout, "update-index", "--no-skip-worktree", "app.py")
         observe()
         t.command("retry-cleanup")
         t.assertEqual(t.ledger()["state"], "COMPLETED")
