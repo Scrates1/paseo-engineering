@@ -292,8 +292,15 @@ class FlowTestBase(unittest.TestCase):
             content = (wt / rel).read_text(encoding="utf-8").replace("41", "42") if (wt / rel).exists() else "x\n"
         return self.commit(wt, rel, content, f"fix {sid}")
 
-    def gear2_ready(self, slices="a,b"):
+    def use_legacy_ledger(self):
+        old = self.state()
+        del old["review_policy"], old["rejected_heads"]
+        flow.write_private(self.run_dir / "state.json", json.dumps(old))
+
+    def gear2_ready(self, slices="a,b", *, legacy=False):
         self.flow("init", "--repo", str(self.repo))
+        if legacy:
+            self.use_legacy_ledger()
         self.flow("triage", "--symptom", "slow endpoint", "--root", "n+1 query loop", "--gear", "2",
                   "--lenses", "performance")
         self.flow("record-explore", "--author-models", REVIEWER_B, "--summary", "two candidate roots")
@@ -429,6 +436,10 @@ class WorktreePreflightTest(FlowTestBase):
 
 
 class ReviewRoundCapTest(FlowTestBase):
+    def setUp(self):
+        super().setUp()
+        self.ok_cmd = self.py_cmd("raise SystemExit(0)")
+
     def reject_twice(self, lenses):
         self.flow("isolate", "--slice", "fix", "--branch", "fix", "--backend", "git")
         worker = ("assign-worker", "--slice", "fix", "--model", WORKER)
@@ -439,7 +450,8 @@ class ReviewRoundCapTest(FlowTestBase):
                 self.flow("enter-review", "--slice", "fix", "--lens", active,
                           "--reviewer-model", REVIEWER_B if active == "B" else REVIEWER)
             self.flow("record-review", "--slice", "fix", "--verdict", "BLOCKING",
-                      "--lens", lens, "--blockers", "1", "--counterexample", reason)
+                      "--lens", lens, "--blockers", "1", "--counterexample", reason,
+                      "--summary", f"{lens} blocked: {reason}, see review evidence")
         self.flow(*worker, expect=2)
         return self.state()
 
@@ -454,6 +466,267 @@ class ReviewRoundCapTest(FlowTestBase):
         self.gear2_ready(slices="fix")
         sl = self.reject_twice(("A", "B"))["slices"]["fix"]
         self.assertEqual((sl["review_rounds"], sl["state"]), (2, "ROUND_CAP_REACHED"))
+
+    def command(self, *args, expected=0):
+        _, out, err = self.flow(*args, expect=expected)
+        return out + err
+
+    def align(self, *plan, slices="fix"):
+        self.command("record-explore", "--author-models", "openai/gpt", "--summary", "options")
+        self.command("record-redteam", "--model", "anthropic/claude", "--summary", "risks")
+        self.command("align", "--slices", slices, "--auto-authorized", *plan)
+        self.command("record-prereview", "--reviewer-a-model", "anthropic/claude",
+                     "--reviewer-b-model", "google/gemini", "--planned-worker-models", "openai/gpt",
+                     "--blockers", "0")
+
+    def start(self, sid="fix"):
+        self.command("isolate", "--slice", sid, "--branch", sid, "--backend", "git")
+        self.command("assign-worker", "--slice", sid, "--model", "openai/gpt", "--agent-id", "w")
+        self.sid = sid
+        self.active_wt = self.run_dir / "worktrees" / sid
+
+    def deep(self, *plan):
+        self.command("init", "--repo", str(self.repo))
+        self.command("triage", "--gear", "2", "--symptom", "X", "--root", "Y")
+        self.align(*plan)
+        self.start()
+
+    def change(self, text, path="change", repo=None):
+        return self.commit(repo or self.active_wt, path, text)
+
+    def enter(self, lens="A", expected=0):
+        return self.command("enter-review", "--slice", self.sid, "--lens", lens, "--reviewer-model",
+                            "anthropic/claude" if lens == "A" else "google/gemini", expected=expected)
+
+    def block(self, *extra, expected=0):
+        self.command("record-review", "--slice", self.sid, "--verdict", "BLOCKING", "--lens", "A",
+                     "--blockers", "1", "--counterexample", "case", *extra, expected=expected)
+
+    def reject_head(self, text, *extra):
+        head = self.change(text)
+        self.enter()
+        self.enter("B")
+        self.block("--summary", f"A: {text}, B: pass", *extra)
+        return head
+
+    def approve(self):
+        for lens in ("A", "B"):
+            self.enter(lens)
+            self.command("record-review", "--slice", self.sid, "--lens", lens,
+                         "--verdict", "PASS", "--blockers", "0")
+
+    def report(self, head, model="anthropic/claude", reviewer="r"):
+        path = self.run_dir / (head + ".md")
+        flow.write_private(path, f"Reviewed {head}\nAll historical cases replayed. Coverage intact.")
+        return ("--head", head, "--reviewer-model", model, "--reviewer-agent-id", reviewer,
+                "--report", str(path), "--acceptance-intact")
+
+    dispute = ("resolve-dispute", "--slice", "fix", "--reason", "decision", "--action")
+    ruling = ("reset-rounds", "--slice", "fix", "--reason", "explicit user ruling")
+
+    def extension(self, *args):
+        return (*self.dispute, "extend", *self.report(*args), "--replay", "empty input now safe",
+                "--no-recurrence", "--scope-unchanged", "--no-major-regression", "--risk-reduced",
+                "--budget-ok", "--next-step", "handle duplicates")
+
+    def test_extension_is_pinned_and_does_not_approve(self):
+        self.deep("--verify-cmd", self.ok_cmd)
+        first = self.reject_head("empty")
+        second = self.reject_head("duplicate")
+        extend = self.extension(second)
+        before = (self.run_dir / "state.json").read_bytes()
+        for bad in (self.extension(first), self.extension(second, "openai/gpt-5"),
+                    self.extension(second, "google/gemini", "w"), extend[:-2],
+                    tuple(x for x in extend if x != "--risk-reduced")):
+            self.command(*bad, expected=2)
+        self.command(*self.dispute, "user-escalate", expected=2)
+        self.command(*self.ruling, expected=2)
+        report = self.run_dir / (second + ".md")
+        original = report.read_bytes()
+        report.unlink()
+        self.command(*extend, expected=2)
+        for bad in ("", first, second[:12], second + "0"):
+            flow.write_private(report, bad)
+            self.command(*extend, expected=2)
+        flow.write_private(report, original.decode("utf-8"))
+        flow.write_private(self.active_wt / "dirty", "")
+        self.command(*extend, expected=2)
+        (self.active_wt / "dirty").unlink()
+        flow.git_bytes(self.active_wt, "reset", "--hard", first)
+        self.command(*extend, expected=2)
+        self.assertEqual(before, (self.run_dir / "state.json").read_bytes())
+        flow.git_bytes(self.active_wt, "reset", "--hard", second)
+        self.command(*extend)
+        sl = self.state()["slices"]["fix"]
+        self.assertEqual((sl["state"], sl["review_rounds"], sl["extended"]), ("CHANGES_REQUESTED", 2, True))
+        self.assertEqual(sl["disputes"][0]["head"], second)
+        self.assertEqual(sl["disputes"][0]["report_sha256"], flow.sha256_bytes(original))
+        self.assertEqual(sl["disputes"][0]["report"], str(report.resolve()))
+        self.assertNotIn("user_rulings", sl)
+        self.command("integrate", "--slice", "fix", expected=2)
+        for head in (first, second):
+            flow.git_bytes(self.active_wt, "reset", "--hard", head)
+            self.enter(expected=2)
+        self.change("fix")
+        self.approve()
+        self.command("integrate", "--slice", "fix")
+        self.command("verify-integration", "--cmd", self.ok_cmd)
+
+    def test_fourth_stop_and_shared_budget_after_split(self):
+        self.deep("--verify-cmd", self.ok_cmd, "--summary", "all cases required")
+        self.reject_head("one")
+        self.command(*self.extension(self.reject_head("two")))
+        self.reject_head("three")
+        self.command("assign-worker", "--slice", "fix", "--model", "openai/gpt-5")
+        for _ in range(2):
+            self.command("record-verify-fail", "--slice", "fix", "--summary", "bad build")
+        self.assertEqual(self.state()["slices"]["fix"]["cap_reason"], "verify")
+        self.command(*self.extension(flow.git_out(self.active_wt, "rev-parse", "HEAD")), expected=2)
+        self.command(*self.dispute, "user-escalate")
+        self.command(*self.ruling)
+        fourth = self.reject_head("four")
+        sl = self.state()["slices"]["fix"]
+        self.assertEqual((sl["review_rounds"], sl["verify_fail_rounds"], sl["cap_reason"]), (4, 1, "review"))
+        self.command(*self.extension(fourth), expected=2)
+        self.command(*self.dispute, "user-escalate", expected=2)
+        self.command(*self.ruling, expected=2)
+        self.command(*self.dispute, "re-triage")
+        self.align("--summary", "revised scope", slices="new,split")
+        self.assertEqual(self.state()["initial_card"], "all cases required")
+        self.assertEqual(self.state()["review_budget"], 4)
+        self.start("new")
+        self.change("different approach")
+        self.assertIn("budget", self.enter(expected=2))
+
+    def test_double_lens_and_recurrence(self):
+        self.deep()
+        self.change("first")
+        self.enter()
+        self.block("--summary", "only A", expected=2)
+        self.enter("B")
+        self.block(expected=2)
+        self.block("--summary", "A and B both blocked, see logs")
+        self.block("--summary", "duplicate", expected=2)
+        head = self.reject_head("recurs", "--recurrence")
+        self.command(*self.extension(head), expected=2)
+        self.assertEqual(len(self.state()["rejected_heads"]), 2)
+        self.assertEqual(self.state()["slices"]["fix"]["cap_reason"], "recurrence")
+
+    def test_legacy_reset_and_unbound_verification(self):
+        self.command("init", "--repo", str(self.repo))
+        self.use_legacy_ledger()
+        self.command("triage", "--gear", "2", "--symptom", "X", "--root", "Y")
+        self.align()
+        self.start()
+        for text in ("first", "second"):
+            self.change(text)
+            self.enter()
+            self.block()
+        self.command(*self.dispute, "user-escalate")
+        self.command(*self.ruling)
+        self.assertEqual(self.state()["slices"]["fix"]["review_rounds"], 1)
+        self.change("third")
+        self.approve()
+        self.command("integrate", "--slice", "fix")
+        self.command("verify-integration", "--cmd", self.ok_cmd)
+
+    def test_binding_and_command_drift(self):
+        fail_cmd = self.py_cmd("raise SystemExit(1)")
+        self.deep()
+        self.assertIn("UNBOUND", self.command("status"))
+        head = self.change("fix")
+        self.approve()
+        self.command("integrate", "--slice", "fix", expected=2)
+        self.command("align", "--verify-cmd", fail_cmd, "--verify-entry", "change", expected=2)
+        self.command("align", "--verify-cmd", fail_cmd)
+        self.command("align", "--verify-cmd", self.ok_cmd, expected=2)
+        self.command("integrate", "--slice", "fix")
+        self.command("verify-integration", "--cmd", fail_cmd, expected=4)
+        self.command("verify-integration", "--cmd", self.ok_cmd + " -k smoke", expected=2)
+        self.command("verify-integration", "--cmd", self.ok_cmd, *self.report(head), expected=2)
+        self.command("verify-integration", "--cmd", self.ok_cmd, *self.report("stale"),
+                     "--equivalent", "correct environment", expected=2)
+        corrected = self.py_cmd('from pathlib import Path; raise SystemExit(not Path("change").is_file())')
+        self.command("verify-integration", "--cmd", corrected, *self.report(head),
+                     "--equivalent", "corrected invocation for file check")
+        self.assertEqual([v["exit_code"] for v in self.state()["verifications"]], [1, 0])
+
+    def test_same_command_modified_script(self):
+        original = ('from pathlib import Path\np = Path("change")\n'
+                    'raise SystemExit(not (p.is_file() and p.stat().st_size))')
+        self.change(original, "check.py", self.repo)
+        cmd = self.py_cmd('import runpy; runpy.run_path("check.py")')
+        self.deep("--verify-cmd", cmd, "--verify-entry", "check.py")
+        self.change("fixed")
+        head = self.change('from pathlib import Path\nraise SystemExit(not Path("change").stat().st_size)', "check.py")
+        self.approve()
+        self.command("integrate", "--slice", "fix")
+        verify = ("verify-integration", "--cmd", cmd)
+        self.command(*verify, expected=2)
+        self.command(*verify, *self.report(head, "openai/gpt-5"), "--equivalent", "self", expected=2)
+        self.command(*verify, *self.report(head), "--equivalent", "nonempty tracked file implies existence")
+        st = self.state()
+        self.assertNotEqual(st["verification_plan"]["entries"], st["verifications"][0]["entries"])
+        self.assertEqual(st["verifications"][0]["reviewer_agent_id"], "r")
+
+    def test_upgrade_preserves_gear2_window_and_bans_old_heads(self):
+        self.gear1_ready(slices="fix")
+        state = self.reject_twice(("default", "default"))
+        old_head = state["slices"]["fix"]["last_rejected_wt_head_sha"]
+        self.command("discard-slice", "--slice", "fix", "--reason", "upgrade")
+        self.align("--verify-cmd", self.ok_cmd)
+        self.start()
+        self.assertEqual(self.state()["review_budget"], 4)
+        self.assertEqual(self.state()["rejected_heads"], [])
+        flow.git_bytes(self.active_wt, "reset", "--hard", old_head)
+        self.enter(expected=2)
+        self.reject_head("new")
+
+    def test_last_slot_reserved_until_both_lenses_pass(self):
+        self.deep("--verify-cmd", self.ok_cmd)
+        self.reject_head("one")
+        self.command(*self.extension(self.reject_head("two")))
+        self.reject_head("three")
+        self.command("triage", "--gear", "2", "--symptom", "X", "--root", "Z", "--re-triage")
+        self.align(slices="left,right")
+        self.start("left")
+        self.change("left")
+        self.enter()
+        self.start("right")
+        self.change("right")
+        self.assertIn("reserved", self.enter(expected=2))
+        self.sid = "left"
+        self.enter("B")
+        for lens in ("A", "B"):
+            self.command("record-review", "--slice", "left", "--lens", lens,
+                         "--verdict", "PASS", "--blockers", "0")
+        self.sid = "right"
+        self.enter()
+        self.enter("B")
+        self.block("--summary", "A blocked, B passed")
+        self.assertEqual(self.state()["slices"]["right"]["cap_reason"], "budget")
+
+    def test_rebase_keeps_rejections_and_requires_fresh_approval(self):
+        self.command("init", "--repo", str(self.repo))
+        self.command("triage", "--gear", "2", "--symptom", "X", "--root", "Y")
+        self.align("--verify-cmd", self.ok_cmd, slices="left,right")
+        self.start("left")
+        base = self.change("left")
+        self.approve()
+        self.start("right")
+        rejected = self.reject_head("right")
+        self.change("right fixed")
+        self.approve()
+        self.command("integrate", "--slice", "left")
+        self.command("integrate", "--slice", "right", expected=3)
+        flow.git_bytes(self.active_wt, "reset", "--hard", base)
+        self.change("combined")
+        self.command("mark-rebased", "--slice", "right", "--new-slice-base", base)
+        self.command("integrate", "--slice", "right", expected=2)
+        self.assertEqual(self.state()["rejected_heads"], [rejected])
+        self.assertEqual(self.state()["slices"]["right"]["review_rounds"], 1)
+        self.approve()
+        self.command("integrate", "--slice", "right")
 
 
 class GearOneFlowTest(FlowTestBase):
@@ -544,7 +817,7 @@ class GearOneFlowTest(FlowTestBase):
         self.flow("record-review", "--slice", "main-fix", "--verdict", "BLOCKING", "--blockers", "1",
                   "--counterexample", "answer(-1) crashes")
         self.assertEqual(self.slice("main-fix")["state"], "CHANGES_REQUESTED")
-        self.reject("enter-review", "--slice", "main-fix", "--reviewer-model", REVIEWER, contains="zero-fix")
+        self.reject("enter-review", "--slice", "main-fix", "--reviewer-model", REVIEWER, contains="previously rejected HEAD")
         self.commit(self.wt("main-fix"), "app.py", "def answer():\n    return 42\n", "real fix")
         self.flow("enter-review", "--slice", "main-fix", "--reviewer-model", REVIEWER)
 
@@ -1037,6 +1310,11 @@ class GearTwoFlowTest(FlowTestBase):
     def test_gear2_two_slices_dual_lens_conflict_rebase_and_rereview(self) -> None:
         self.gear2_ready()
         self.reject("isolate", "--slice", "zzz", "--branch", "feat/zzz", contains="aligned_slices")
+        verify = self.py_cmd(
+            'from pathlib import Path; import sys; '
+            'sys.exit(0 if Path("other.txt").is_file() and "42" in Path("app.py").read_text(encoding="utf-8") else 1)'
+        )
+        self.flow("align", "--verify-cmd", verify)
         self.implement("a", "feat/a", content="def answer():\n    return 42\n")
         self.implement("b", "feat/b", content="def answer():\n    return 43\n")
         self.reject("enter-review", "--slice", "a", "--reviewer-model", REVIEWER, "--lens", "default", contains="not allowed")
@@ -1072,10 +1350,7 @@ class GearTwoFlowTest(FlowTestBase):
         self.flow(
             "verify-integration",
             "--cmd",
-            self.py_cmd(
-                'from pathlib import Path; import sys; '
-                'sys.exit(0 if Path("other.txt").is_file() and "42" in Path("app.py").read_text(encoding="utf-8") else 1)'
-            ),
+            verify,
         )
         self.assertEqual(self.state()["state"], "COMPLETED")
         for sid, br in (("a", "feat/a"), ("b", "feat/b")):
@@ -1083,7 +1358,7 @@ class GearTwoFlowTest(FlowTestBase):
             self.assertEqual(self.git(self.repo, "branch", "--list", br), "")
 
     def test_gear2_round_cap_cannot_be_bypassed(self) -> None:
-        self.gear2_ready(slices="a")
+        self.gear2_ready(slices="a", legacy=True)
         self.implement("a", "feat/a")
         for i in range(2):
             if i:
@@ -1115,8 +1390,9 @@ class GearTwoFlowTest(FlowTestBase):
             if i:
                 self.commit(self.wt("a"), "app.py", f"attempt {i}\n")
             self.flow("enter-review", "--slice", "a", "--reviewer-model", REVIEWER, "--lens", "A")
+            self.flow("enter-review", "--slice", "a", "--reviewer-model", REVIEWER_B, "--lens", "B")
             self.flow("record-review", "--slice", "a", "--verdict", "BLOCKING", "--blockers", "1", "--lens", "A",
-                      "--counterexample", "bug")
+                      "--summary", "A blocked on reproduction, B passed", "--counterexample", "bug")
         self.flow("resolve-dispute", "--slice", "a", "--action", "discard", "--reason", "drop")
         self.assertEqual(self.git(self.repo, "branch", "--list", "feat/a"), "")
         self.reject("isolate", "--slice", "a", "--branch", "feat/a2", contains="round cap")
@@ -1128,8 +1404,9 @@ class GearTwoFlowTest(FlowTestBase):
             if i:
                 self.commit(self.wt("a"), "app.py", f"attempt {i}\n")
             self.flow("enter-review", "--slice", "a", "--reviewer-model", REVIEWER, "--lens", "A")
+            self.flow("enter-review", "--slice", "a", "--reviewer-model", REVIEWER_B, "--lens", "B")
             self.flow("record-review", "--slice", "a", "--verdict", "BLOCKING", "--blockers", "1", "--lens", "A",
-                      "--counterexample", "bug")
+                      "--summary", "A blocked on reproduction, B passed", "--counterexample", "bug")
         self.flow("resolve-dispute", "--slice", "a", "--action", "re-triage", "--reason", "wrong root")
         st = self.state()
         self.assertEqual((st["slices"]["a"]["state"], st["state"], st["aligned_slices"]), ("SUPERSEDED", "TRIAGED", []))
@@ -1353,7 +1630,8 @@ class GearThreeFlowTest(FlowTestBase):
         self.reject("align", "--slices", "s2", "--summary", "bad reuse", contains="already SPIKE_CLOSED")
 
         # 3. INTEGRATED slice ids are also rejected by align (and Gear-1 re-triage).
-        self.flow("align", "--slices", "prod-a,prod-b", "--summary", "two prod slices")
+        self.flow("align", "--slices", "prod-a,prod-b", "--summary", "two prod slices",
+                  "--verify-cmd", self.py_cmd('from pathlib import Path; assert Path("a.txt").is_file()'))
         self.flow("record-prereview", "--reviewer-a-model", REVIEWER, "--reviewer-b-model", REVIEWER_B,
                   "--planned-worker-models", WORKER, "--blockers", "0")
         self.implement("prod-a", "feat/prod-a", rel="a.txt", content="a\n")
@@ -1538,6 +1816,12 @@ class PostReviewHardeningTest(FlowTestBase):
 
     def test_mark_rebased_tracks_latest_target_head(self) -> None:
         self.gear2_ready(slices="a,b,c")
+        verify = self.py_cmd(
+            'from pathlib import Path; import sys; '
+            'sys.exit(0 if Path("b.txt").is_file() and Path("c.txt").is_file() '
+            'and "42" in Path("app.py").read_text(encoding="utf-8") else 1)'
+        )
+        self.flow("align", "--verify-cmd", verify)
         self.implement("a", "feat/a", content="def answer():\n    return 42\n")
         self.implement("b", "feat/b", content="def answer():\n    return 43\n")
         self.implement("c", "feat/c", rel="c.txt", content="independent\n")
@@ -1562,11 +1846,7 @@ class PostReviewHardeningTest(FlowTestBase):
         self.flow(
             "verify-integration",
             "--cmd",
-            self.py_cmd(
-                'from pathlib import Path; import sys; '
-                'sys.exit(0 if Path("b.txt").is_file() and Path("c.txt").is_file() '
-                'and "42" in Path("app.py").read_text(encoding="utf-8") else 1)'
-            ),
+            verify,
         )
         self.assertEqual(self.state()["state"], "COMPLETED")
 
