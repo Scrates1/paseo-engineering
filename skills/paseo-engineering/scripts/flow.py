@@ -921,8 +921,10 @@ def drain_agents(ctx, st, only=None, confirm=None, *, retry=False):
             require_scout_evidence(st, sl["dispatch_id"])
         if not sl.get("cleaned_at"):
             try:
+                if retry and verified:
+                    recover_prior_archive(ctx, st, sl)
                 check_slice_cleanup(st, sl)
-            except FlowError as exc:
+            except (agent_archive.Hold, FlowError) as exc:
                 pending["hold"] = str(exc)
                 raise FlowError(f"cleanup pending for {sl['id']}: {exc}; retry-cleanup", save=True)
     pending.pop("hold", None)
@@ -1003,12 +1005,51 @@ def ignored_fingerprints(wt):
     return result
 
 
+def recover_prior_archive(ctx, st, sl):
+    """The unpublished ledger wrote its pin after child cleanup, before the archive call."""
+    if (sl.get("backend") != "paseo" or "cleanup_head" not in sl or "cleanup_ignored" in sl
+            or "removal_started" in sl or "cleanup_backup" in sl or "archived" in sl):
+        return
+    wt = Path(sl["worktree"])
+    if wt.exists() or wt.is_symlink():
+        return  # An old failed archive still needs all ordinary checkout checks.
+    head = sl["cleanup_head"]
+    receipts = st.get("verifications")
+    verification = receipts[-1] if isinstance(receipts, list) and receipts else None
+    if (st["state"] != "MERGED_PENDING_VERIFY" or sl["state"] != "INTEGRATED"
+            or not isinstance(head, str) or not SHA_RE.fullmatch(head) or head != sl.get("approved_head_sha")
+            or not isinstance(verification, dict) or type(verification.get("exit_code")) is not int
+            or verification["exit_code"] != 0 or "integrity_failure" in verification
+            or not st.get("agent_service") or not st.get("agents") or not st.get("task_token")):
+        raise FlowError("unverified pre-upgrade archive")
+    agent_client(ctx, st).confirm_workspace_absent(sl, wt)
+    try:
+        if wt.resolve() != wt:
+            raise FlowError("checkout path changed")
+        wt.lstat()
+    except FileNotFoundError:
+        pass
+    except (OSError, RuntimeError):
+        raise FlowError("cannot confirm checkout absence") from None
+    else:
+        raise FlowError("checkout reappeared")
+    repo, branch = Path(st["repo_root"]), sl["branch"]
+    ref = "refs/heads/" + branch
+    worktrees = worktree_branches(repo, strict=True)
+    if (wt in worktrees or any(name == branch for name, _ in worktrees.values())
+            or git_raw(repo, "symbolic-ref", "-q", ref).returncode != 1
+            or (branch in list_branches(repo) and git_out(repo, "show-ref", "--verify", "--hash", ref) != head)):
+        raise FlowError("checkout or branch changed since prior archive")
+    sl.update(removal_started=True, archived=True)
+
+
 def check_slice_cleanup(st, sl, *, authorize=False, removing=False):
     wt = Path(sl["worktree"])
     if "cleanup_head" not in sl and "cleanup_ignored" not in sl and "removal_started" not in sl:
         if sl["state"] != "INTEGRATED" or st.get("pending_cleanup", {}).get("command") != "verify-integration":
             raise FlowError(f"missing cleanup authorization; preserve work and retry-cleanup --legacy-backup {sl['id']} <branch>")
-        sl["cleanup_head"] = sl.get("approved_head_sha")
+        # A synthesized pin must never be mistaken for an original pre-archive checkpoint.
+        sl.update(cleanup_head=sl.get("approved_head_sha"), cleanup_ignored=[])
     head = sl.get("cleanup_head")
     if sl.get("cleanup_backup") and preserved_head(st, sl["cleanup_backup"]) != head:
         raise FlowError("preserved branch changed during cleanup")

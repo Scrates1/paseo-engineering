@@ -297,14 +297,37 @@ class LocalAgents:
                 row = self.lookup(agent_id, record, rows)
                 require(record.get("archived_at") and row["archivedAt"] == record["archived_at"],
                         "workspace child not confirmed archived")
+        return rows
 
-    def archive_workspace(self, workspace_id, worktree, *, before_remove, recovering=False):
-        """Check the actual workspace binding, including background workspaces."""
+    def workspace_entries(self, workspace_id):
         require(isinstance(workspace_id, str) and re.fullmatch(r"wks_[A-Za-z0-9_-]+", workspace_id),
                 "unrecognized workspace ID")
         entries = self.read("workspace", "ls", "--background")
         require(isinstance(entries, list) and all(isinstance(r, dict) for r in entries),
                 "unknown workspace listing")
+        return entries
+
+    def confirm_workspace_absent(self, sl, worktree):
+        """Read-only reconciliation for an interrupted pre-upgrade archive."""
+        workspace_id = sl.get("workspace_id")
+        rows = self.guard_workspace(workspace_id, worktree)
+        bound = False
+        for aid, record in self.st["agents"].items():
+            row = self.lookup(aid, record, rows)
+            require(timestamp(record.get("archived_at")) and record["archived_at"] == row["archivedAt"]
+                    and row.get("status") in ("idle", "closed", "error"), "unconfirmed prior child archive")
+            if (record.get("slice") == sl["id"] and record.get("dispatch") == sl["dispatch_id"]
+                    and record.get("workspaceId") == workspace_id and record.get("cwd") == str(worktree)):
+                bound = True
+        require(bound, "prior workspace binding unconfirmed")
+        for entry in self.workspace_entries(workspace_id):
+            wid = entry.get("workspaceId")
+            require(isinstance(wid, str) and wid.strip() and wid != workspace_id
+                    and checkout_path(entry.get("cwd")) != worktree, "workspace absence unconfirmed")
+
+    def archive_workspace(self, workspace_id, worktree, *, before_remove, recovering=False):
+        """Check the actual workspace binding, including background workspaces."""
+        entries = self.workspace_entries(workspace_id)
         matches = [r for r in entries if r.get("workspaceId") == workspace_id]
         if not matches and recovering and not worktree.exists():
             # The CLI may have succeeded immediately before an interruption.

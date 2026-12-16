@@ -446,13 +446,7 @@ class ArchiveTests(test_flow.FlowTestBase):
         self.assertEqual(self.calls("archive"), [["archive", w["id"], "--json"]])
         self.assertFalse(self.wt("fix").exists())
 
-    def test_workspace_receipt_interruption_and_changed_binding(self):
-        w, r = self.reviewed()
-        self.write(rows=[w, r], mode="wrong-workspace")
-        self.command("verify-integration", "--cmd", self.success, expected=2)
-        self.assertFalse([c for c in self.calls("workspace") if c[1] == "archive"])
-        self.assertTrue(self.checkout.exists())
-        self.write(rows=self.rows())
+    def interrupt_workspace_archive(self, *args):
         real = flow.run_paseo
 
         def crash(ctx, args, **kwargs):
@@ -462,7 +456,16 @@ class ArchiveTests(test_flow.FlowTestBase):
             return result
 
         with patch.object(flow, "run_paseo", crash), self.assertRaises(KeyboardInterrupt):
-            self.command("retry-cleanup")
+            self.command(*args)
+
+    def test_workspace_receipt_interruption_and_changed_binding(self):
+        w, r = self.reviewed()
+        self.write(rows=[w, r], mode="wrong-workspace")
+        self.command("verify-integration", "--cmd", self.success, expected=2)
+        self.assertFalse([c for c in self.calls("workspace") if c[1] == "archive"])
+        self.assertTrue(self.checkout.exists())
+        self.write(rows=self.rows())
+        self.interrupt_workspace_archive("retry-cleanup")
         self.assertFalse(self.checkout.exists())
         self.assertIn("pending_cleanup", self.ledger())
         self.command("retry-cleanup")
@@ -805,3 +808,86 @@ class ArchiveTests(test_flow.FlowTestBase):
 
     def test_rollback_preserves_hidden_index_changes(self):
         self.assert_rollback_protection("paseo", hidden=True)
+
+    def prior_workspace_checkpoint(self, *, failed=False):
+        self.reviewed()
+        if failed:
+            self.write(rows=self.rows(), mode="workspace-fail")
+            self.command("verify-integration", "--cmd", self.success, expected=2)
+            self.write(rows=self.rows())
+        else:
+            self.interrupt_workspace_archive("verify-integration", "--cmd", self.success)
+        self.assertEqual(self.checkout.exists(), failed)
+        # Reproduce the unpublished on-disk shape without requiring Git history in CI.
+        state = self.ledger()
+        sl = state["slices"]["fix"]
+        self.assertEqual(sl["cleanup_head"], sl["approved_head_sha"])
+        self.assertNotIn("archived", sl)
+        del sl["cleanup_ignored"], sl["removal_started"]
+        flow.write_private(self.state_file, json.dumps(state))
+        return state
+
+    def test_prior_workspace_receipt_requires_confirmed_absence(self):
+        state = self.prior_workspace_checkpoint()
+        pin = state["slices"]["fix"]["cleanup_head"]
+        ws = self.home / "workspace.json"
+        for entry in ({"workspaceId": "wks_fix", "cwd": str(self.checkout), "isolation": "worktree"},
+                      {"workspaceId": "wks_other", "cwd": str(self.checkout)}, {"unknown": True}):
+            flow.write_private(ws, json.dumps(entry))
+            self.command("retry-cleanup", expected=2)
+            self.assertNotIn("archived", self.slice("fix"))
+            self.assertEqual(self.git(self.repo, "rev-parse", "fix"), pin)
+        flow.write_private(ws, "null")
+        self.command("retry-cleanup")
+        self.assertEqual(self.ledger()["state"], "COMPLETED")
+        self.assertTrue(self.slice("fix")["archived"])
+        self.assertEqual(self.slice("fix")["cleanup_head"], pin)
+        self.assertFalse(flow.branch_exists(self.repo, "fix"))
+        self.assertEqual(len([c for c in self.calls("workspace") if c[1] == "archive"]), 1)
+        self.assertEqual(len(self.calls("archive")), 2)
+
+    def test_prior_workspace_receipt_cannot_replace_missing_or_inconsistent_proof(self):
+        state = self.prior_workspace_checkpoint()
+        original = json.dumps(state)
+        pin = state["slices"]["fix"]["cleanup_head"]
+        base = state["slices"]["fix"]["base_sha"]
+        for change in ("modern", "unpinned", "different", "child", "identity", "verification"):
+            state = json.loads(original)
+            sl = state["slices"]["fix"]
+            if change == "modern":
+                sl["cleanup_ignored"] = []
+            elif change == "unpinned":
+                del sl["cleanup_head"]
+            elif change == "different":
+                sl["cleanup_head"] = base
+            elif change == "identity":
+                sl["workspace_id"] = "wks_mismatch"
+            elif change == "child":
+                del next(iter(state["agents"].values()))["archived_at"]
+            else:
+                state["verifications"][-1]["exit_code"] = 1
+            flow.write_private(self.state_file, json.dumps(state))
+            self.command("retry-cleanup", expected=2)
+            if change == "unpinned":
+                self.command("retry-cleanup", expected=2)
+            self.assertNotIn("archived", self.slice("fix"))
+            self.assertEqual(self.git(self.repo, "rev-parse", "fix"), pin)
+        flow.write_private(self.state_file, original)
+        self.git(self.repo, "update-ref", "refs/heads/fix", base, pin)
+        self.command("retry-cleanup", expected=2)
+        self.assertEqual(self.git(self.repo, "rev-parse", "fix"), base)
+        self.assertNotIn("archived", self.slice("fix"))
+        self.assertEqual(len([c for c in self.calls("workspace") if c[1] == "archive"]), 1)
+        self.assertEqual(len(self.calls("archive")), 2)
+
+    def test_prior_workspace_failure_with_live_checkout_still_checks_changes(self):
+        self.prior_workspace_checkpoint(failed=True)
+        late = self.checkout / "new-work"
+        flow.write_private(late, "keep")
+        self.command("retry-cleanup", expected=2)
+        self.assertEqual(late.read_text(), "keep")
+        self.assertEqual(len([c for c in self.calls("workspace") if c[1] == "archive"]), 1)
+        late.rename(self.tmp / "saved")
+        self.command("retry-cleanup")
+        self.assertEqual(len([c for c in self.calls("workspace") if c[1] == "archive"]), 2)
+        self.assertEqual(self.ledger()["state"], "COMPLETED")
