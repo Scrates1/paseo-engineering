@@ -25,6 +25,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -45,6 +46,8 @@ except ImportError:  # pragma: no cover
 
 SCHEMA_VERSION = 1
 ROUND_CAP = 2
+REVIEW_CHECKS = ("no_recurrence", "scope_unchanged", "acceptance_intact",
+                 "no_major_regression", "risk_reduced", "budget_ok")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 LENSES = ("default", "A", "B", "audit")
@@ -755,6 +758,8 @@ def maybe_hit_cap(st: Dict[str, Any], sl: Dict[str, Any], rounds: int, what: str
         escalate_to_gear2(st, sl, f"{rounds} {what} rounds in Gear 1")
         return "MUST_ESCALATE_GEAR2: task re-routed to Gear 2 (state TRIAGED)"
     sl["capped"] = True
+    if "cap_reason" in sl:
+        sl["cap_reason"] = "verify"
     set_slice_state(sl, "ROUND_CAP_REACHED", f"{rounds} {what} rounds")
     return "ROUND_CAP_REACHED: use resolve-dispute (re-triage | discard | user-escalate)"
 
@@ -809,6 +814,8 @@ def cmd_init(ctx: Ctx, args: argparse.Namespace) -> Dict[str, Any]:
     snap = compute_repo_snapshot(repo_root)
     st: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
+        "review_policy": "2+2",
+        "rejected_heads": [],
         "created_at": now_iso(),
         "repo_root": str(repo_root),
         "paseo_home": ctx.paseo_home,
@@ -904,7 +911,46 @@ def cmd_record_redteam(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> s
     return f"red-team recorded; coverage still missing a heterogeneous challenger for: {', '.join(missing)}"
 
 
+def freeze_budget(st, slices):
+    if st.get("review_policy"):
+        st.setdefault("review_budget", 4 * len(set(slices)))
+
+
+def bind_verification(st, a):
+    cmd = non_empty(a.verify_cmd, "--verify-cmd")
+    base, repo = st["initial_base_sha"], st["repo_root"]
+    entries = {}
+    # Also catch direct script arguments. Indirect dependencies must be declared.
+    try:
+        words = shlex.split(cmd)
+    except ValueError as exc:
+        raise FlowError(f"invalid --verify-cmd: {exc}")
+    paths = set(a.verify_entry)
+    paths.update(w for w in words if (w.startswith("./") or w.endswith((".sh", ".py", ".js")))
+                 and not Path(w).is_absolute() and ".." not in Path(w).parts and (Path(repo) / w).is_file())
+    for raw in sorted(paths):
+        p = Path(non_empty(raw, "--verify-entry"))
+        if p.is_absolute() or ".." in p.parts or not p.parts:
+            raise FlowError("verification entry must be a repository-relative file")
+        path = p.as_posix()
+        meta = git_bytes(repo, "ls-tree", "-z", base, "--", ":(literal)" + path)
+        if not meta.startswith((b"100644 ", b"100755 ")):
+            raise FlowError(f"verification entry {path!r} must be a regular file at initial BASE_SHA")
+        entries[path] = sha256_bytes(git_bytes(repo, "cat-file", "blob", f"{base}:{path}"))
+    plan = {"cmd": cmd, "entries": entries, "base": base}
+    if st.setdefault("verification_plan", plan) != plan:
+        raise FlowError("verification plan already fixed; justify corrections at verify-integration")
+
+
 def cmd_align(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
+    if a.verify_cmd is not None or a.verify_entry or a.slices is None:
+        rerouted = st["gear"] == 1 and st.get("review_budget") and a.slices is None
+        if not st.get("review_policy") or (st["gear"] != 2 and not rerouted):
+            raise FlowError("verification binding requires a new Gear 2 task")
+        bind_verification(st, a)
+        if a.slices is None:
+            require_gear_state(st, {1: ("EXECUTION_READY",), 2: ("ALIGNED", "EXECUTION_READY")}, "align --verify-cmd")
+            return "verification plan bound; alignment unchanged"
     override = None
     if a.user_override is not None:
         override = non_empty(a.user_override, "--user-override")
@@ -929,12 +975,17 @@ def cmd_align(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
         }
         st["state"] = "EXECUTION_READY"
     else:
+        freeze_budget(st, slices)
+        if st.get("review_policy") and (a.summary or "").strip():
+            st.setdefault("initial_card", a.summary.strip())
         st["state"] = "ALIGNED"
     st["aligned_slices"] = slices
     st["alignment"] = {"summary": (a.summary or "").strip(), "auto_authorized": bool(a.auto_authorized), "at": now_iso()}
     clear_prereview(st)
     bump_epoch(st)
-    return f"aligned slices {', '.join(slices)}; task state {st['state']}"
+    warning = "; verification UNBOUND: align --verify-cmd <cmd>" if (
+        st.get("review_budget") and not st.get("verification_plan")) else ""
+    return f"aligned slices {', '.join(slices)}; task state {st['state']}{warning}"
 
 
 def cmd_record_prereview(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
@@ -1126,12 +1177,8 @@ def _rollback_isolation(
     return None
 
 
-def cmd_isolate(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
-    sid = validate_id(a.slice)
-    kind, gear, tstate = a.kind, st.get("gear"), st["state"]
-    override = None
-    if a.user_override is not None:
-        override = non_empty(a.user_override, "--user-override")
+def _check_isolation_route(st: Dict[str, Any], sid: str, kind: str, override: Optional[str]) -> None:
+    gear, tstate = st.get("gear"), st["state"]
     if kind == "probe":
         if not (gear == 2 and tstate in ("EXPLORED", "FALSIFIED")):
             raise FlowError("probe slices are only allowed in Gear 2 EXPLORED or FALSIFIED")
@@ -1152,7 +1199,18 @@ def cmd_isolate(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
         else:
             raise FlowError(f"slice {sid!r} is not in aligned_slices {st['aligned_slices']}")
 
+
+def cmd_isolate(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
+    sid = validate_id(a.slice)
+    kind, gear = a.kind, st.get("gear")
+    override = None
+    if a.user_override is not None:
+        override = non_empty(a.user_override, "--user-override")
+    _check_isolation_route(st, sid, kind, override)
+
     prev = st["slices"].get(sid)
+    if kind == "production" and gear == 2:
+        freeze_budget(st, st["aligned_slices"] or [sid])
     inherited = (0, 0)
     if prev:
         if prev["state"] != "DISCARDED":
@@ -1242,6 +1300,11 @@ def cmd_isolate(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
         "open_blockers": 0, "active_lenses": {}, "lens_passes": {}, "reviews": [], "verify_failures": [],
         "capped": False, "created_at": now_iso(), "notes": notes, "history": [],
     }
+    if kind == "production" and gear == 2 and st.get("review_policy"):
+        sl.update(cap_reason=None, extended=False)
+        if prev and "extended" in prev and prev.get("epoch") == sl["epoch"]:
+            sl.update(extended=prev["extended"], author_families=prev["author_families"][:],
+                      author_ids=prev.get("author_ids", [])[:])
     set_slice_state(sl, "ISOLATED", f"backend={used}")
     st["slices"][sid] = sl
     if kind == "production" and sid not in st["aligned_slices"]:
@@ -1276,6 +1339,8 @@ def cmd_assign_worker(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> st
     sl["worker_model"] = full
     sl["worker_family"] = fam
     sl["worker_agent_id"] = a.agent_id
+    if st.get("review_policy") and a.agent_id and a.agent_id.strip() not in sl.setdefault("author_ids", []):
+        sl["author_ids"].append(a.agent_id.strip())
     if fam not in sl["author_families"]:
         sl["author_families"].append(fam)
     if sl["state"] == "ISOLATED":
@@ -1498,6 +1563,25 @@ def _allowed_lenses(st: Dict[str, Any], sl: Dict[str, Any]) -> Tuple[str, ...]:
     return ("A", "B") if st.get("gear") == 2 else ("default",)
 
 
+def review_slots(st):
+    # Reserve a possible rejection while both lenses are open under the ledger lock.
+    pending = sum(s["kind"] == "production" and s["state"] == "IN_REVIEW"
+                  for s in st["slices"].values())
+    return st["review_budget"] - len(st["rejected_heads"]) - pending
+
+
+def _check_review_slot(st: Dict[str, Any], head: str) -> None:
+    if head in st["rejected_heads"] or any(
+        r["verdict"] == "BLOCKING" and r["wt_head_sha"] == head
+        for s in st["slice_archive"] + list(st["slices"].values()) for r in s["reviews"]
+    ):
+        raise FlowError("cannot resubmit a previously rejected HEAD")
+    if any(s["state"] == "IN_REVIEW" and s["wt_head_sha"] == head for s in st["slices"].values()):
+        raise FlowError("HEAD already under review")
+    if st.get("review_budget") and review_slots(st) <= 0:
+        raise FlowError("task review budget exhausted or reserved by pending reviews")
+
+
 def cmd_enter_review(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
     sl = get_slice(st, validate_id(a.slice))
     lens = a.lens
@@ -1541,6 +1625,8 @@ def cmd_enter_review(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str
         raise FlowError("HARD GATE #3: no commits on top of slice_base; nothing to review")
     head = git_out(wt, "rev-parse", "HEAD")
     verify_locked_harness_for_gate(sl, wt, head)
+    if fresh and st.get("review_policy") and sl["kind"] == "production":
+        _check_review_slot(st, head)
     if head == sl.get("last_rejected_wt_head_sha"):
         raise FlowError("HARD GATE #3: HEAD equals the last rejected commit; zero-fix re-submission is blocked")
     if not fresh and head != sl.get("wt_head_sha"):
@@ -1558,6 +1644,24 @@ def cmd_enter_review(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str
     return f"slice {sl['id']} IN_REVIEW (lens {lens}, reviewer family {rev_fam}, head {head[:12]})"
 
 
+def production_rejection(st, sl, recurrence):
+    rounds = sl["review_rounds"]
+    if recurrence:
+        reason = "recurrence"
+    elif rounds >= (4 if sl["extended"] else 2):
+        reason = "review"
+    elif len(st["rejected_heads"]) >= st["review_budget"]:
+        reason = "budget"
+    else:
+        return ""
+    sl.update(capped=True, cap_reason=reason)
+    set_slice_state(sl, "ROUND_CAP_REACHED", reason)
+    actions = "re-triage | discard"
+    if reason == "review" and rounds == 2 and review_slots(st) > 0:
+        actions += " | extend"
+    return f"ROUND_CAP_REACHED ({reason}): use resolve-dispute ({actions})"
+
+
 def cmd_record_review(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
     sl = get_slice(st, validate_id(a.slice))
     lens = a.lens
@@ -1573,6 +1677,8 @@ def cmd_record_review(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> st
         raise FlowError("HARD GATE: slice worktree has uncommitted changes during review")
     if a.blockers < 0:
         raise FlowError("--blockers must be >= 0")
+    if a.recurrence and ("cap_reason" not in sl or a.verdict != "BLOCKING"):
+        raise FlowError("--recurrence requires a Gear 2 production rejection")
     entry = {
         "lens": lens, "verdict": a.verdict, "blockers": a.blockers, "wt_head_sha": sl["wt_head_sha"],
         "reviewer": sl["active_lenses"][lens], "counterexample": (a.counterexample or "").strip(),
@@ -1583,13 +1689,21 @@ def cmd_record_review(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> st
             raise FlowError("BLOCKING verdict requires --blockers >= 1")
         if not entry["counterexample"]:
             raise FlowError("BLOCKING verdict requires a non-empty --counterexample")
+        if "cap_reason" in sl:
+            if set(sl["active_lenses"]) | set(sl["lens_passes"]) != {"A", "B"}:
+                raise FlowError("collect both lenses on this HEAD before recording BLOCKING")
+            non_empty(a.summary, "--summary (both lens conclusions and evidence)")
+            entry.update(recurrence=a.recurrence, reviewers=sl["active_lenses"])
+        if st.get("review_budget") and sl["kind"] == "production":
+            st["rejected_heads"].append(sl["wt_head_sha"])
         sl["reviews"].append(entry)
         sl["last_rejected_wt_head_sha"] = sl["wt_head_sha"]
         sl["lens_passes"] = {}
         sl["active_lenses"] = {}
         sl["open_blockers"] = a.blockers
         sl["review_rounds"] = int(sl.get("review_rounds", 0)) + 1
-        msg = maybe_hit_cap(st, sl, sl["review_rounds"], "blocking review")
+        msg = (production_rejection(st, sl, a.recurrence) if "cap_reason" in sl
+               else maybe_hit_cap(st, sl, sl["review_rounds"], "blocking review"))
         if not msg:
             set_slice_state(sl, "CHANGES_REQUESTED", f"lens {lens} BLOCKING")
             msg = "CHANGES_REQUESTED"
@@ -1620,12 +1734,57 @@ def cmd_record_review(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> st
     return f"slice {sl['id']} REVIEW_PASSED approved_head_sha={head}"
 
 
+def independent_report(a, head, authors):
+    model = non_empty(a.reviewer_model, "--reviewer-model")
+    reviewer = non_empty(a.reviewer_agent_id, "--reviewer-agent-id")
+    family = normalize_family(model)
+    if a.head != head or not a.acceptance_intact:
+        raise FlowError("require --head matching the reviewed commit and --acceptance-intact")
+    if family.startswith("other:") or any(
+        family in s["author_families"] or reviewer in s.get("author_ids", []) for s in authors
+    ):
+        raise FlowError("require an independent reviewer from a distinct known model family")
+    try:
+        path = Path(non_empty(a.report, "--report")).expanduser().resolve()
+        if not path.is_file():
+            raise FlowError("--report must point to a local review file")
+        data = path.read_bytes()
+    except (OSError, RuntimeError) as exc:
+        raise FlowError(f"cannot read --report: {exc}")
+    if not re.search(rb"(?<![a-fA-F0-9])" + head.encode() + rb"(?![a-fA-F0-9])", data):
+        raise FlowError("--report must contain the full reviewed HEAD")
+    return {"head": head, "reviewer_model": model, "reviewer_agent_id": reviewer,
+            "report": str(path), "report_sha256": sha256_bytes(data), "acceptance_intact": True}
+
+
+def extend_review(st, sl, a, decision):
+    if (sl.get("cap_reason") != "review" or sl["review_rounds"] != 2 or sl["extended"]
+            or review_slots(st) <= 0):
+        raise FlowError("extend requires the second production rejection and remaining task budget")
+    wt, head = Path(sl["worktree"]), sl["last_rejected_wt_head_sha"]
+    if (not wt_is_clean(wt) or git_out(wt, "rev-parse", "HEAD") != head
+            or git_out(wt, "rev-parse", "--abbrev-ref", "HEAD") != sl["branch"]):
+        raise FlowError("extend requires a clean worktree on the rejected branch and HEAD")
+    checks = {key: getattr(a, key) for key in REVIEW_CHECKS}
+    if not all(checks.values()):
+        raise FlowError("extend requires all affirmative review checks")
+    decision.update(independent_report(a, head, [sl]), checks=checks, remaining=review_slots(st),
+                    replay=non_empty(a.replay, "--replay"), next_step=non_empty(a.next_step, "--next-step"))
+    sl.update(extended=True, capped=False, cap_reason=None)
+    set_slice_state(sl, "CHANGES_REQUESTED", "coordinator extended review ceiling to four")
+    return f"slice {sl['id']} CHANGES_REQUESTED; fresh fix and both PASS verdicts required"
+
+
 def cmd_resolve_dispute(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
     sl = get_slice(st, validate_id(a.slice))
     if sl["state"] != "ROUND_CAP_REACHED":
         raise FlowError(f"resolve-dispute requires ROUND_CAP_REACHED (slice is {sl['state']})")
     reason = non_empty(a.reason, "--reason")
     sl.setdefault("disputes", []).append({"action": a.action, "reason": reason, "at": now_iso()})
+    if a.action == "extend":
+        return extend_review(st, sl, a, sl["disputes"][-1])
+    if a.action == "user-escalate" and sl.get("cap_reason") in ("review", "recurrence", "budget"):
+        raise FlowError("production rejections cannot be reset by user-escalate")
     if a.action == "re-triage":
         invalidate_credentials(st, f"dispute re-triage: {reason}")
         st["state"] = "TRIAGED"
@@ -1643,7 +1802,12 @@ def cmd_reset_rounds(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str
     if sl["state"] != "AWAITING_USER_RULING":
         raise FlowError(f"reset-rounds requires AWAITING_USER_RULING (slice is {sl['state']})")
     reason = non_empty(a.reason, "--reason")
-    sl["review_rounds"] = min(int(sl.get("review_rounds", 0)), ROUND_CAP - 1)
+    if "cap_reason" in sl:
+        if sl["cap_reason"] != "verify":
+            raise FlowError("only verification failures can be reset")
+        sl["cap_reason"] = None
+    else:
+        sl["review_rounds"] = min(int(sl.get("review_rounds", 0)), ROUND_CAP - 1)
     sl["verify_fail_rounds"] = min(int(sl.get("verify_fail_rounds", 0)), ROUND_CAP - 1)
     sl["capped"] = False
     sl.setdefault("user_rulings", []).append({"reason": reason, "at": now_iso()})
@@ -1659,15 +1823,22 @@ def _abort_and_restore(target: Path, target_head: str, op: str) -> None:
         raise FlowError(f"CRITICAL: could not restore {target} to {target_head} after aborted {op}", code=EXIT_CONFLICT, save=True)
 
 
-def cmd_integrate(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
-    sl = get_slice(st, validate_id(a.slice))
+def _integration_head(st: Dict[str, Any], sl: Dict[str, Any]) -> str:
     if sl["kind"] != "production":
         raise FlowError(f"HARD GATE #5: {sl['kind']} slices are evidence-only and can never be merged")
     if sl["state"] != "REVIEW_PASSED" or int(sl.get("open_blockers", 0)) != 0 or not sl.get("approved_head_sha"):
         raise FlowError(f"HARD GATE #5: slice must be REVIEW_PASSED with 0 open blockers (state {sl['state']})")
     if st["state"] != "EXECUTION_READY":
         raise FlowError(f"integrate requires task state EXECUTION_READY (current {st['state']})")
+    if st.get("review_budget") and not st.get("verification_plan"):
+        raise FlowError("verification UNBOUND: bind with align --verify-cmd <cmd> before integration")
     approved = sl["approved_head_sha"]
+    return approved
+
+
+def cmd_integrate(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
+    sl = get_slice(st, validate_id(a.slice))
+    approved = _integration_head(st, sl)
     snap = verify_main(st)
     repo = Path(st["repo_root"])
     wt = Path(sl["worktree"])
@@ -1836,11 +2007,27 @@ def cmd_verify_integration(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) 
     cmd = non_empty(a.cmd, "--cmd")
     target = st.get("integration_target") or st["repo_root"]
     _verify_integration_integrity(st, target, "before --cmd")
+    record = {"cmd": cmd, "at": now_iso()}
+    plan = st.get("verification_plan")
+    if plan:
+        entries = {}
+        for path in plan["entries"]:
+            file = _assert_contained_no_symlinks(Path(target), Path(target) / path, path)
+            try:
+                entries[path] = sha256_bytes(file.read_bytes()) if file.is_file() else None
+            except OSError as exc:
+                raise FlowError(f"cannot read verification entry {path!r}: {exc}")
+        head = git_out(target, "rev-parse", "HEAD")
+        record.update(head=head, entries=entries)
+        if cmd != plan["cmd"] or entries != plan["entries"]:
+            authors = [s for s in st["slices"].values() if s["state"] == "INTEGRATED"]
+            record["equivalent"] = non_empty(a.equivalent, "command or entry changed; --equivalent")
+            record.update(independent_report(a, head, authors))
     res = subprocess.run(cmd, shell=True, cwd=target, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     output = decode(res.stdout)
     if output:
         print(output[-4000:], end="" if output.endswith("\n") else "\n")
-    record = {"cmd": cmd, "exit_code": res.returncode, "at": now_iso()}
+    record["exit_code"] = res.returncode
     st.setdefault("verifications", []).append(record)
     if res.returncode != 0:
         raise FlowError(f"verification command exited {res.returncode}; task stays MERGED_PENDING_VERIFY",
@@ -1899,6 +2086,7 @@ def cmd_decide_spike(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str
     st.setdefault("spike", {})["decision"] = a.decision
     if a.decision == "go":
         st["gear"] = 2
+        freeze_budget(st, new_slices)
         st["state"] = "ALIGNED"
         st["aligned_slices"] = new_slices
         clear_prereview(st)
@@ -1941,6 +2129,8 @@ def next_commands(st: Dict[str, Any]) -> List[str]:
         "MERGED_PENDING_VERIFY": ["verify-integration --cmd <shell_cmd>"],
     }
     out = list(task_next.get(s, []))
+    if gear in (1, 2) and st.get("review_budget") and not st.get("verification_plan") and s in ("ALIGNED", "EXECUTION_READY"):
+        out.insert(0, "align --verify-cmd <cmd> [--verify-entry <path> ...]")
     if s == "EXECUTION_READY":
         kind = "spike" if gear == 3 else "production"
         for sid in st.get("aligned_slices", []):
@@ -1981,10 +2171,13 @@ def status_payload(st: Dict[str, Any]) -> Dict[str, Any]:
         "repo_root": st["repo_root"],
         "expected_main_head_sha": st["expected_main_head_sha"],
         "aligned_slices": st.get("aligned_slices", []),
+        "verification_plan": st.get("verification_plan"),
+        "review_budget": st.get("review_budget"),
+        "rejected_heads": st.get("rejected_heads"),
         "slices": {
             sid: {k: sl.get(k) for k in ("kind", "state", "branch", "worktree", "backend", "review_rounds",
                                          "verify_fail_rounds", "autoresearch_cycles", "harness_lock",
-                                         "approved_head_sha")}
+                                         "approved_head_sha", "cap_reason", "extended")}
             for sid, sl in st.get("slices", {}).items()
         },
         "next": next_commands(st),
@@ -2006,6 +2199,9 @@ def render_status(st: Dict[str, Any]) -> str:
         "| id | kind | state | branch | review/verify rounds | worktree |",
         "| --- | --- | --- | --- | --- | --- |",
     ]
+    if st.get("review_budget"):
+        bound = "bound" if st.get("verification_plan") else "UNBOUND"
+        lines.insert(6, f"- Rejected HEADs: {len(st['rejected_heads'])}/{st['review_budget']}, verification {bound}")
     for sid, sl in sorted(st.get("slices", {}).items()):
         lines.append(
             f"| {sid} | {sl['kind']} | {sl['state']} | `{sl['branch']}` | "
@@ -2019,6 +2215,42 @@ def render_status(st: Dict[str, Any]) -> str:
 # --------------------------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------------------------
+
+
+def report_args(parser):
+    for key in ("head", "reviewer-model", "reviewer-agent-id", "report"):
+        parser.add_argument("--" + key)
+    parser.add_argument("--acceptance-intact", action="store_true")
+
+
+def _add_integration_commands(sub: argparse._SubParsersAction) -> None:
+    s = sub.add_parser("resolve-dispute")
+    s.add_argument("--slice", required=True)
+    s.add_argument("--action", choices=("re-triage", "discard", "user-escalate", "extend"), required=True)
+    report_args(s)
+    s.add_argument("--replay")
+    s.add_argument("--next-step")
+    for key in REVIEW_CHECKS:
+        if key != "acceptance_intact":
+            s.add_argument("--" + key.replace("_", "-"), action="store_true")
+    s.add_argument("--reason", required=True)
+
+    s = sub.add_parser("reset-rounds")
+    s.add_argument("--slice", required=True)
+    s.add_argument("--reason", required=True)
+
+    s = sub.add_parser("integrate")
+    s.add_argument("--slice", required=True)
+    s.add_argument("--into-worktree")
+
+    s = sub.add_parser("mark-rebased")
+    s.add_argument("--slice", required=True)
+    s.add_argument("--new-slice-base", required=True)
+
+    s = sub.add_parser("verify-integration")
+    s.add_argument("--cmd", required=True)
+    report_args(s)
+    s.add_argument("--equivalent")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2052,7 +2284,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--single-family-host", action="store_true")
 
     s = sub.add_parser("align")
-    s.add_argument("--slices", required=True)
+    s.add_argument("--slices")
+    s.add_argument("--verify-cmd")
+    s.add_argument("--verify-entry", action="append", default=[])
     s.add_argument("--summary")
     s.add_argument("--auto-authorized", action="store_true")
     s.add_argument("--spike-hypothesis")
@@ -2103,28 +2337,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--blockers", type=int, required=True)
     s.add_argument("--lens", choices=LENSES, default="default")
     s.add_argument("--counterexample")
+    s.add_argument("--recurrence", action="store_true")
     s.add_argument("--summary")
 
-    s = sub.add_parser("resolve-dispute")
-    s.add_argument("--slice", required=True)
-    s.add_argument("--action", choices=("re-triage", "discard", "user-escalate"), required=True)
-    s.add_argument("--reason", required=True)
-
-    s = sub.add_parser("reset-rounds")
-    s.add_argument("--slice", required=True)
-    s.add_argument("--reason", required=True)
-
-    s = sub.add_parser("integrate")
-    s.add_argument("--slice", required=True)
-    s.add_argument("--into-worktree")
-
-    s = sub.add_parser("mark-rebased")
-    s.add_argument("--slice", required=True)
-    s.add_argument("--new-slice-base", required=True)
-
-    s = sub.add_parser("verify-integration")
-    s.add_argument("--cmd", required=True)
-
+    _add_integration_commands(sub)
     s = sub.add_parser("decide-spike")
     s.add_argument("--slice", required=True)
     s.add_argument("--decision", choices=("go", "pivot", "kill"), required=True)
