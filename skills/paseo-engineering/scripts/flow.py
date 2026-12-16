@@ -21,6 +21,7 @@ import argparse
 import contextlib
 import datetime
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -31,8 +32,25 @@ import stat
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+# flow.py is also loaded directly by file path, outside a package.
+def _load_agent_archive():
+    path = Path(__file__).resolve().with_name("agent_archive.py")
+    if path.is_symlink():
+        raise ImportError("refusing symlinked agent_archive.py")
+    spec = importlib.util.spec_from_file_location("agent_archive", str(path))
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load agent_archive.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+agent_archive = _load_agent_archive()
+
 
 try:  # POSIX advisory locking; silently unavailable on Windows.
     import fcntl  # type: ignore
@@ -98,6 +116,7 @@ class Ctx:
     def __init__(self, run_dir: Path, paseo_home: Optional[str]) -> None:
         self.run_dir = run_dir
         self.paseo_home = paseo_home
+        self.cleanup_slices: List[str] = []
 
 
 # --------------------------------------------------------------------------------------------
@@ -339,7 +358,7 @@ def find_paseo_bin() -> Optional[str]:
     return shutil.which("paseo", path=str(local_bin)) if local_bin.is_dir() else None
 
 
-def run_paseo(ctx: Ctx, argv: List[str]) -> str:
+def run_paseo(ctx: Ctx, argv: List[str], timeout: Optional[int] = None) -> str:
     binary = find_paseo_bin()
     if not binary:
         raise PaseoUnavailable("paseo CLI not found (PASEO_BIN / PATH / ~/.local/bin/paseo)")
@@ -350,7 +369,7 @@ def run_paseo(ctx: Ctx, argv: List[str]) -> str:
         env.pop("PASEO_HOST", None)
     cmd += argv
     try:
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=timeout)
     except OSError as exc:
         raise PaseoUnavailable(f"cannot execute paseo CLI: {exc}")
     out, err = decode(res.stdout), decode(res.stderr)
@@ -764,11 +783,152 @@ def maybe_hit_cap(st: Dict[str, Any], sl: Dict[str, Any], rounds: int, what: str
     return "ROUND_CAP_REACHED: use resolve-dispute (re-triage | discard | user-escalate)"
 
 
+def agent_client(ctx, st):
+    def call(home, args):
+        try:
+            return run_paseo(Ctx(ctx.run_dir, home), args, timeout=30)
+        except (FlowError, subprocess.TimeoutExpired):
+            # CLI errors can include JSON and message content.
+            raise agent_archive.Hold(f"paseo {args[0]} failed or timed out") from None
+    client = agent_archive.LocalAgents(ctx, st, call)
+    st.setdefault("agent_service", client.service)
+    return client
+
+
+def check_dispatch(st, agent_id, role, sl=None):
+    if not agent_id:
+        return
+    aid = agent_id.strip()
+    record = st.get("agents", {}).get(aid)
+    if record:
+        if (record["role"] != role or record["epoch"] != st.get("alignment_epoch")
+                or record.get("dispatch") not in (None, (sl or {}).get("dispatch_id"))
+                or record.get("archived_at") or record.get("evidence")):
+            raise FlowError("registered agent cannot be reused for this assignment")
+    elif st.get("task_token"):
+        # A historical --agent-id alone never authorizes archival, including later relabeling.
+        st.setdefault("unregistered_ids", {})[aid] = role
+
+
+def cmd_register_agent(ctx, st, a):
+    if not st.get("task_token") or st["state"] in ("DISCARDED", "COMPLETED"):
+        raise FlowError("registration requires an open task initialized by this coordinator")
+    if a.agent_id in st.get("unregistered_ids", {}):
+        raise FlowError("register before assigning the agent to a checkpoint")
+    sl = get_slice(st, validate_id(a.slice)) if a.slice else None
+    if a.role == "Worker" and not sl:
+        raise FlowError("Worker requires --slice")
+    if sl and (sl["state"] in TERMINAL_SLICE_STATES or sl["state"] == "SUPERSEDED"
+               or not sl.get("dispatch_id")):
+        raise FlowError("registration requires an active slice dispatch")
+    agent_client(ctx, st).register(a.agent_id, a.role, sl, a.server_id)
+    return f"registered {a.role} {a.agent_id}"
+
+
+def cmd_finish_agent(ctx, st, a):
+    record = st.get("agents", {}).get(a.agent_id)
+    if not record or record["role"] not in agent_archive.EARLY or not a.no_reuse:
+        raise FlowError("early finish requires a registered Explorer or Red-Team and --no-reuse")
+    evidence = non_empty(a.evidence, "--evidence")
+    if record.get("evidence", evidence) != evidence:
+        raise FlowError("evidence already recorded; use retry-cleanup")
+    record["evidence"] = evidence
+    return drain_agents(ctx, st, only=a.agent_id)
+
+
+def cmd_retry_cleanup(ctx, st, a):
+    return drain_agents(ctx, st, confirm=a.confirm_update, retry=True)
+
+
+def guarded_cleanup(st, workspace_id):
+    # A failed or skipped registration does not make a managed workspace safe to remove.
+    # Plain Git slices without any registrations retain the offline workflow.
+    return bool(st.get("agents") or (workspace_id and st.get("task_token") and st.get("coordinator_id")))
+
+
+def request_cleanup(ctx, st, sl):
+    if guarded_cleanup(st, sl.get("workspace_id")):
+        # Commit the gate decision before any irreversible child or workspace operation.
+        ctx.cleanup_slices.append(sl["id"])
+    else:
+        cleanup_slice(ctx, st, sl)
+
+
+def drain_agents(ctx, st, only=None, confirm=None, *, retry=False):
+    pending = st.get("pending_cleanup", {})
+    slices = [get_slice(st, sid) for sid in pending.get("slices", [])]
+    closing = {sl["dispatch_id"] for sl in slices}
+    verified = pending.get("command") == "verify-integration"
+    killed = pending.get("command") == "decide-spike" and st["state"] == "DISCARDED"
+    if verified:
+        _verify_integration_integrity(st, st.get("integration_target") or st["repo_root"], "before cleanup")
+    held = []
+    archived = []
+    for aid, record in st.get("agents", {}).items():
+        early = record["role"] in agent_archive.EARLY and record.get("evidence")
+        if only and aid != only:
+            continue
+        if not (verified or killed or record.get("dispatch") in closing or (early and not pending)):
+            continue
+        if record.get("archived_at") and not pending:
+            continue
+        if retry and pending:
+            # A crash can leave later children completely unobserved.
+            record.setdefault("release_update", record["registered_update"])
+        try:
+            agent_client(ctx, st).archive(aid, record, lambda: save_state(ctx.run_dir, st), confirm)
+            record.pop("hold", None)
+            archived.append(aid)
+        except agent_archive.Hold as exc:
+            if only and "release_update" not in record:
+                # Never authorize a future retry based solely on a failed identity lookup.
+                raise FlowError(f"{aid} retained: {exc}; retry finish-agent")
+            record["hold"] = str(exc)
+            held.append(f"{aid}: {exc}")
+        save_state(ctx.run_dir, st)
+    if held:
+        raise FlowError("retained; retry-cleanup: " + ", ".join(held), save=True)
+    for sl in slices:
+        if not sl.get("cleaned_at"):
+            try:
+                cleanup_slice(ctx, st, sl)
+            except (agent_archive.Hold, FlowError) as exc:
+                pending["hold"] = str(exc)
+                raise FlowError(f"cleanup pending for {sl['id']}: {exc}; retry-cleanup", save=True)
+            save_state(ctx.run_dir, st)
+    if verified:
+        st["state"] = "COMPLETED"
+    st.pop("pending_cleanup", None)
+    return f"confirmed {len(archived)} child archives; task {st['state']}"
+
+
+def guarded_remove(ctx, st, sl, wt):
+    client = agent_client(ctx, st)
+    workspace = sl.get("workspace_id")
+    client.guard_workspace(workspace, wt)
+    repo, branch = st["repo_root"], sl["branch"]
+    if wt.is_symlink() or wt.resolve() != wt:
+        raise FlowError("checkout path changed")
+    recovering = "cleanup_head" in sl
+    if not recovering:
+        sl["cleanup_head"] = git_out(repo, "rev-parse", "--verify", f"refs/heads/{branch}")
+        save_state(ctx.run_dir, st)
+    if wt.exists():
+        _verify_new_worktree(Path(repo), wt, branch, sl["cleanup_head"])
+    if workspace and not sl.get("archived"):
+        client.archive_workspace(workspace, wt, recovering=recovering)
+        sl["archived"] = True
+        save_state(ctx.run_dir, st)
+
+
 def cleanup_slice(ctx: Ctx, st: Dict[str, Any], sl: Dict[str, Any]) -> List[str]:
     repo = st["repo_root"]
     notes: List[str] = []
     wt = Path(sl["worktree"]) if sl.get("worktree") else None
-    if sl.get("backend") == "paseo" and sl.get("workspace_id") and not sl.get("archived"):
+    guarded = guarded_cleanup(st, sl.get("workspace_id"))
+    if guarded:
+        guarded_remove(ctx, st, sl, wt)
+    elif sl.get("backend") == "paseo" and sl.get("workspace_id") and not sl.get("archived"):
         try:
             run_paseo(ctx, ["workspace", "archive", sl["workspace_id"]])
             sl["archived"] = True
@@ -776,13 +936,20 @@ def cleanup_slice(ctx: Ctx, st: Dict[str, Any], sl: Dict[str, Any]) -> List[str]
             notes.append(f"paseo workspace archive failed ({exc}); falling back to git worktree remove")
     if wt is not None and wt.exists():
         if sl.get("backend") == "paseo":
+            if guarded:
+                raise FlowError("Paseo checkout remains or was recreated")
             notes.append("worktree directory still present after paseo archive; forcing git worktree remove")
         git_raw(repo, "worktree", "remove", "--force", str(wt))
     if wt is not None and wt.exists():
         raise FlowError(f"cleanup failed: worktree directory {wt} still exists")
     git_raw(repo, "worktree", "prune")
     if sl.get("branch") and branch_exists(repo, sl["branch"]):
-        res = git_raw(repo, "branch", "-D", sl["branch"])
+        if guarded:
+            if any(name == sl["branch"] for name, _ in worktree_branches(Path(repo), strict=True).values()):
+                raise FlowError("branch is checked out elsewhere")
+            res = git_raw(repo, "update-ref", "-d", "refs/heads/" + sl["branch"], sl["cleanup_head"])
+        else:
+            res = git_raw(repo, "branch", "-D", sl["branch"])
         if res.returncode != 0 or branch_exists(repo, sl["branch"]):
             raise FlowError(f"cleanup failed: could not delete branch {sl['branch']}: {decode(res.stderr).strip()}")
     sl["cleaned_at"] = now_iso()
@@ -814,6 +981,9 @@ def cmd_init(ctx: Ctx, args: argparse.Namespace) -> Dict[str, Any]:
     snap = compute_repo_snapshot(repo_root)
     st: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
+        "run_dir": str(ctx.run_dir),
+        "task_token": str(uuid.uuid4()),
+        "coordinator_id": os.environ.get("PASEO_AGENT_ID"),
         "review_policy": "2+2",
         "rejected_heads": [],
         "created_at": now_iso(),
@@ -832,6 +1002,10 @@ def cmd_init(ctx: Ctx, args: argparse.Namespace) -> Dict[str, Any]:
         "overrides": [],
         "events": [],
     }
+    if st["coordinator_id"]:
+        # Bind even before the first dispatch. Offline init can still triage locally.
+        with contextlib.suppress(agent_archive.Hold):
+            st["agent_service"] = agent_archive.local_service(ctx, st)
     return st
 
 
@@ -1138,6 +1312,7 @@ def _rollback_isolation(
     before_branches: "set[str]",
     before_worktrees: "set[Path]",
     main_branch: Optional[str],
+    *, st: Dict[str, Any],
 ) -> Optional[str]:
     """Undo ONLY what this isolate call provably created; return a note about anything left untouched.
 
@@ -1154,7 +1329,15 @@ def _rollback_isolation(
     if not (owned_branch and owned_oid and SHA_RE.match(owned_oid)
             and owned_branch not in before_branches and owned_branch != main_branch):
         owned_branch = None
-    if ws_id:
+    if guarded_cleanup(st, ws_id):
+        try:
+            client = agent_client(ctx, st)
+            client.guard_workspace(ws_id, owned_wt)
+            if ws_id:
+                client.archive_workspace(ws_id, owned_wt)
+        except agent_archive.Hold as exc:
+            return f"rollback retained {owned_wt}: {exc}"
+    elif ws_id:
         with contextlib.suppress(FlowError):
             run_paseo(ctx, ["workspace", "archive", ws_id])
     if owned_wt.exists():
@@ -1249,6 +1432,8 @@ def cmd_isolate(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
     try:
         if a.backend in ("paseo", "auto"):
             try:
+                if st.get("agents"):
+                    agent_client(ctx, st)  # validate the bound home before creating a workspace
                 proj_id, created_ws_id, created_wt = paseo_create_worktree(ctx, repo, branch, base, a.background)
                 used = "paseo"
                 if created_wt.resolve() in before_worktrees:
@@ -1282,7 +1467,7 @@ def cmd_isolate(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
     except FlowError as exc:
         created_ws_id = created_ws_id or getattr(exc, "workspace_id", None)
         created_wt = created_wt or getattr(exc, "worktree", None)
-        note = _rollback_isolation(ctx, repo, created_ws_id, created_wt, before, before_worktrees, main_branch)
+        note = _rollback_isolation(ctx, repo, created_ws_id, created_wt, before, before_worktrees, main_branch, st=st)
         if note:
             raise FlowError(f"{exc}; {note}", code=exc.code, save=exc.save) from exc
         raise
@@ -1291,7 +1476,7 @@ def cmd_isolate(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
     if prev:
         st["slice_archive"].append(prev)
     sl: Dict[str, Any] = {
-        "id": sid, "kind": kind, "branch": branch, "backend": used, "worktree": str(wt),
+        "dispatch_id": str(uuid.uuid4()), "id": sid, "kind": kind, "branch": branch, "backend": used, "worktree": str(wt),
         "workspace_id": ws_id, "project_id": proj_id, "base_sha": base, "slice_base": slice_base,
         "has_dirty_patch": has_dirty, "dirty_patch_sha": dirty_sha, "epoch": st.get("alignment_epoch"),
         "state": "ISOLATED", "worker_model": None, "worker_family": None, "worker_agent_id": None,
@@ -1336,6 +1521,7 @@ def cmd_assign_worker(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> st
             )
         # The pre-review exemption is a cached fact; re-probe live before trusting it again.
         verify_single_family_host(ctx, {fam})
+    check_dispatch(st, a.agent_id, "Worker", sl)
     sl["worker_model"] = full
     sl["worker_family"] = fam
     sl["worker_agent_id"] = a.agent_id
@@ -1634,6 +1820,7 @@ def cmd_enter_review(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str
     if fresh:
         sl["active_lenses"] = {}
         sl["lens_passes"] = {}
+    check_dispatch(st, a.reviewer_agent_id, "Reviewer", sl)
     sl["wt_head_sha"] = head
     sl["active_lenses"][lens] = {
         "reviewer_model": reviewer, "family": rev_fam, "agent_id": a.reviewer_agent_id,
@@ -1768,6 +1955,7 @@ def extend_review(st, sl, a, decision):
     checks = {key: getattr(a, key) for key in REVIEW_CHECKS}
     if not all(checks.values()):
         raise FlowError("extend requires all affirmative review checks")
+    check_dispatch(st, a.reviewer_agent_id, "Reviewer", sl)
     decision.update(independent_report(a, head, [sl]), checks=checks, remaining=review_slots(st),
                     replay=non_empty(a.replay, "--replay"), next_step=non_empty(a.next_step, "--next-step"))
     sl.update(extended=True, capped=False, cap_reason=None)
@@ -1790,7 +1978,7 @@ def cmd_resolve_dispute(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> 
         st["state"] = "TRIAGED"
         return f"slice {sl['id']} SUPERSEDED; task returned to TRIAGED (discard superseded slices)"
     if a.action == "discard":
-        cleanup_slice(ctx, st, sl)
+        request_cleanup(ctx, st, sl)
         set_slice_state(sl, "DISCARDED", reason)
         return f"slice {sl['id']} DISCARDED (worktree and branch removed)"
     set_slice_state(sl, "AWAITING_USER_RULING", reason)
@@ -2022,6 +2210,7 @@ def cmd_verify_integration(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) 
         if cmd != plan["cmd"] or entries != plan["entries"]:
             authors = [s for s in st["slices"].values() if s["state"] == "INTEGRATED"]
             record["equivalent"] = non_empty(a.equivalent, "command or entry changed; --equivalent")
+            check_dispatch(st, a.reviewer_agent_id, "Reviewer")
             record.update(independent_report(a, head, authors))
     res = subprocess.run(cmd, shell=True, cwd=target, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     output = decode(res.stdout)
@@ -2040,10 +2229,12 @@ def cmd_verify_integration(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) 
     cleaned = []
     for sl in st["slices"].values():
         if sl["state"] == "INTEGRATED" and not sl.get("cleaned_at"):
-            cleanup_slice(ctx, st, sl)
+            request_cleanup(ctx, st, sl)
             cleaned.append(sl["id"])
-    st["state"] = "COMPLETED"
-    leftovers = [s["id"] for s in st["slices"].values() if not s.get("cleaned_at") and s["state"] != "DISCARDED"]
+    if not ctx.cleanup_slices and not st.get("agents"):
+        st["state"] = "COMPLETED"
+    leftovers = [s["id"] for s in st["slices"].values()
+                 if not s.get("cleaned_at") and s["state"] not in ("DISCARDED", "INTEGRATED")]
     tail = f"; WARNING uncleaned slices remain: {', '.join(leftovers)} (discard-slice them)" if leftovers else ""
     return f"verification passed; cleaned {', '.join(cleaned) or 'nothing'}; task COMPLETED{tail}"
 
@@ -2080,7 +2271,7 @@ def cmd_decide_spike(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str
         if sl["id"] in new_slices:
             raise FlowError(f"slice {sl['id']!r} is already SPIKE_CLOSED; choose a distinct production slice id")
         _reject_closed_slice_ids(st, new_slices)
-    cleanup_slice(ctx, st, sl)
+    request_cleanup(ctx, st, sl)
     sl["spike_decision"] = {"decision": a.decision, "summary": summary, "at": now_iso()}
     set_slice_state(sl, "SPIKE_CLOSED", a.decision)
     st.setdefault("spike", {})["decision"] = a.decision
@@ -2105,7 +2296,7 @@ def cmd_discard_slice(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> st
     if sl["state"] in TERMINAL_SLICE_STATES:
         raise FlowError(f"slice {sl['id']} is already {sl['state']}")
     reason = non_empty(a.reason, "--reason")
-    cleanup_slice(ctx, st, sl)
+    request_cleanup(ctx, st, sl)
     sl["discard_reason"] = reason
     set_slice_state(sl, "DISCARDED", reason)
     return f"slice {sl['id']} DISCARDED (worktree and branch removed)"
@@ -2117,6 +2308,8 @@ def cmd_discard_slice(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> st
 
 
 def next_commands(st: Dict[str, Any]) -> List[str]:
+    if st.get("pending_cleanup"):
+        return ["retry-cleanup"]
     s, gear = st["state"], st.get("gear")
     task_next = {
         "INIT": ["triage --symptom <site> --root <site> --gear <1|2|3>"],
@@ -2129,6 +2322,8 @@ def next_commands(st: Dict[str, Any]) -> List[str]:
         "MERGED_PENDING_VERIFY": ["verify-integration --cmd <shell_cmd>"],
     }
     out = list(task_next.get(s, []))
+    if any(r.get("hold") for r in st.get("agents", {}).values()):
+        out.append("retry-cleanup")
     if gear in (1, 2) and st.get("review_budget") and not st.get("verification_plan") and s in ("ALIGNED", "EXECUTION_READY"):
         out.insert(0, "align --verify-cmd <cmd> [--verify-entry <path> ...]")
     if s == "EXECUTION_READY":
@@ -2169,13 +2364,20 @@ def status_payload(st: Dict[str, Any]) -> Dict[str, Any]:
         "state": st["state"],
         "gear": st.get("gear"),
         "repo_root": st["repo_root"],
+        "task_token": st.get("task_token"),
+        "alignment_epoch": st.get("alignment_epoch"),
+        "coordinator_id": st.get("coordinator_id"),
+        "agent_service": st.get("agent_service"),
+        "agents": st.get("agents", {}),
+        "unregistered_ids": st.get("unregistered_ids", {}),
+        "pending_cleanup": st.get("pending_cleanup"),
         "expected_main_head_sha": st["expected_main_head_sha"],
         "aligned_slices": st.get("aligned_slices", []),
         "verification_plan": st.get("verification_plan"),
         "review_budget": st.get("review_budget"),
         "rejected_heads": st.get("rejected_heads"),
         "slices": {
-            sid: {k: sl.get(k) for k in ("kind", "state", "branch", "worktree", "backend", "review_rounds",
+            sid: {k: sl.get(k) for k in ("kind", "state", "branch", "worktree", "backend", "dispatch_id", "workspace_id", "review_rounds",
                                          "verify_fail_rounds", "autoresearch_cycles", "harness_lock",
                                          "approved_head_sha", "cap_reason", "extended")}
             for sid, sl in st.get("slices", {}).items()
@@ -2207,6 +2409,15 @@ def render_status(st: Dict[str, Any]) -> str:
             f"| {sid} | {sl['kind']} | {sl['state']} | `{sl['branch']}` | "
             f"{sl.get('review_rounds', 0)}/{sl.get('verify_fail_rounds', 0)} | `{sl.get('worktree')}` |"
         )
+    if st.get("agents") or st.get("pending_cleanup"):
+        lines += ["", "## Paseo child cleanup", ""]
+        for aid, record in st.get("agents", {}).items():
+            result = record.get("hold") or record.get("archived_at") or "retained"
+            lines.append(f"- {record['role']} {aid} ({record.get('slice', 'task')}): {result}")
+        if st.get("pending_cleanup"):
+            lines.append(f"- Cleanup pending: {st['pending_cleanup']['command']}")
+            if st["pending_cleanup"].get("hold"):
+                lines.append(f"- Retained: {st['pending_cleanup']['hold']}")
     lines += ["", "## Next legal commands", ""]
     lines += [f"- `{c}`" for c in next_commands(st)] or ["- (none)"]
     return "\n".join(lines) + "\n"
@@ -2263,6 +2474,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("init")
     s.add_argument("--repo", required=True)
+
+    s = sub.add_parser("register-agent")
+    s.add_argument("--agent-id", required=True)
+    s.add_argument("--server-id", required=True)
+    s.add_argument("--role", choices=agent_archive.ROLES, required=True)
+    s.add_argument("--slice")
+
+    s = sub.add_parser("finish-agent")
+    s.add_argument("--agent-id", required=True)
+    s.add_argument("--evidence", required=True)
+    s.add_argument("--no-reuse", action="store_true")
+
+    s = sub.add_parser("retry-cleanup")
+    s.add_argument("--confirm-update", nargs=2, metavar=("UUID", "UPDATED_AT"))
 
     s = sub.add_parser("triage")
     s.add_argument("--symptom", required=True)
@@ -2375,6 +2600,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 HANDLERS = {
+    "register-agent": cmd_register_agent,
+    "finish-agent": cmd_finish_agent,
+    "retry-cleanup": cmd_retry_cleanup,
     "triage": cmd_triage,
     "record-explore": cmd_record_explore,
     "record-redteam": cmd_record_redteam,
@@ -2407,6 +2635,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         ctx = Ctx(run_dir, args.paseo_home)
         if args.command == "init":
             resolve_init_repo(run_dir, args.repo)  # validate before creating anything on disk
+        if args.command == "status":
+            _assert_not_symlink(run_dir / ".lock", "ledger lock")
+            st = load_state(run_dir)  # atomic snapshot, never create a directory or lock
+            if args.json:
+                print(json.dumps(status_payload(st), indent=2, ensure_ascii=False))
+            else:
+                print(render_status(st), end="")
+            return 0
         with ledger_lock(run_dir):
             if args.command == "init":
                 st = cmd_init(ctx, args)
@@ -2418,18 +2654,23 @@ def main(argv: Optional[List[str]] = None) -> int:
             st = load_state(run_dir)
             if not ctx.paseo_home:
                 ctx.paseo_home = st.get("paseo_home")
-            if args.command == "status":
-                if args.json:
-                    print(json.dumps(status_payload(st), indent=2, ensure_ascii=False))
-                else:
-                    print(render_status(st), end="")
-                return 0
             try:
                 # Universal entry gate: every ledger-mutating command re-verifies the main repo snapshot
                 # (HEAD + tracked/staged/untracked content) before anything else, leaving the ledger untouched
                 # on mismatch.
                 verify_main(st)
+                if st.get("agents"):
+                    agent_archive.check_coordinator(ctx, st)
+                if st.get("pending_cleanup") and args.command != "retry-cleanup":
+                    raise FlowError("cleanup pending; run retry-cleanup")
                 msg = HANDLERS[args.command](ctx, st, args)
+                if ctx.cleanup_slices or (st.get("agents") and args.command == "verify-integration"):
+                    st["pending_cleanup"] = {"command": args.command, "slices": ctx.cleanup_slices}
+                    log_event(st, args.command, "gates passed; cleanup pending")
+                    save_state(ctx.run_dir, st)
+                    msg += "; " + drain_agents(ctx, st)
+            except agent_archive.Hold as exc:
+                raise FlowError(str(exc)) from None
             except FlowError as exc:
                 if exc.save:
                     log_event(st, args.command, f"FAILED: {exc}")

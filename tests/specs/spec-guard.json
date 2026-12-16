@@ -1,0 +1,97 @@
+{
+  "specs": [
+    {
+      "label": "Archive",
+      "spec": "tests/specs/Archive.tla",
+      "config": "tests/specs/Archive.cfg",
+      "mode": "safety",
+      "minDistinctStates": 100
+    },
+    {
+      "label": "ArchiveLiveness",
+      "spec": "tests/specs/Archive.tla",
+      "config": "tests/specs/ArchiveLiveness.cfg",
+      "mode": "liveness",
+      "minDistinctStates": 100
+    }
+  ],
+  "brokenMutations": [
+    {
+      "label": "ArchiveBrokenEarly",
+      "spec": "tests/specs/Archive.tla",
+      "config": "tests/specs/ArchiveBrokenEarly.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "EvidenceFirst"
+    },
+    {
+      "label": "ArchiveBrokenGate",
+      "spec": "tests/specs/Archive.tla",
+      "config": "tests/specs/ArchiveBrokenGate.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "FinalGate"
+    },
+    {
+      "label": "ArchiveBrokenBinding",
+      "spec": "tests/specs/Archive.tla",
+      "config": "tests/specs/ArchiveBrokenBinding.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "SameDispatch"
+    },
+    {
+      "label": "ArchiveBrokenBusy",
+      "spec": "tests/specs/Archive.tla",
+      "config": "tests/specs/ArchiveBrokenBusy.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "Quiescent"
+    },
+    {
+      "label": "ArchiveBrokenCascade",
+      "spec": "tests/specs/Archive.tla",
+      "config": "tests/specs/ArchiveBrokenCascade.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "NoCascade"
+    },
+    {
+      "label": "ArchiveBrokenReadback",
+      "spec": "tests/specs/Archive.tla",
+      "config": "tests/specs/ArchiveBrokenReadback.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "Confirmed"
+    },
+    {
+      "label": "ArchiveBrokenWorkspace",
+      "spec": "tests/specs/Archive.tla",
+      "config": "tests/specs/ArchiveBrokenWorkspace.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "NoBypass"
+    }
+  ],
+  "traces": [
+    {
+      "label": "Paseo ledger recovery",
+      "spec": "tests/specs/Archive.tla",
+      "config": "tests/specs/Archive.cfg",
+      "producerCmd": "python -B tests/trace_archive.py",
+      "requiredActions": [
+        "Evidence",
+        "EarlyArchive",
+        "EarlyConfirm",
+        "Accept",
+        "Match",
+        "Drain",
+        "Detach",
+        "Leave",
+        "Archive",
+        "Confirm",
+        "Cleanup"
+      ]
+    }
+  ]
+}

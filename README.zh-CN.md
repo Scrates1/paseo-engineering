@@ -139,6 +139,7 @@ sequenceDiagram
 | :--- | :--- | :--- |
 | **总控路由与隔离底座** | [`SKILL.md`](skills/paseo-engineering/SKILL.md) | 六角色权责红线、跨模型家族强制配对、Stage 00 只读分流、Gear 1 双人快修、守门员子命令地图及五步受管 worktree 闭环。 |
 | **守门员状态机** | `scripts/flow.py` *（位于已安装的技能目录内）* | 原子 `state.json` + `status.md` 账本、6 道确定性代码门禁、Paseo 原生 `isolate`（可回退 `git worktree`）、受边界约束的 `--re-triage` / `--user-override`。 |
+| [本地子会话台账](skills/paseo-engineering/SKILL.md#44-local-paseo-child-ledger) | `register-agent` · `finish-agent` · `retry-cleanup` | 登记本地 Paseo 直接派出的子会话。无子会话时纯 Git 流程仍可离线运行。Worker 和 Reviewer 保留到最终验收或明确终止。用 `status --json` 查看保留原因。 |
 | **Gear 2 深度攻坚 (`1 → N`)** | [`mode-deep-solve.md`](skills/paseo-engineering/references/mode-deep-solve.md) | `[Explorer]` 三范式发散、`[Red-Team]` 代码证伪、双视角预审/后审闭环与未达标干净丢弃。 |
 | **Gear 3 探索立项 (`0 → 1`)** | [`mode-explore-spike.md`](skills/paseo-engineering/references/mode-explore-spike.md) | 内外双线 `[Explorer]`、事前验尸、Spike 契约、强制异构探针数据审计及 Go → Gear 2 衔接。 |
 | **性能专项硬约束卡** | [`lens-performance.md`](skills/paseo-engineering/references/lens-performance.md) | 端到端真分母与 Amdahl `<5%` 淘汰线、缓存失效完备性证明、运行包条目级 SHA 比对、绑核/互斥锁计时、输出与降级多重集零漂移。 |
@@ -196,7 +197,7 @@ python3 scripts/install.py --lang en
 ```
 
 安装脚本执行的无损合并操作：
-- 将技能（含 POSIX 下保持可执行的辅助脚本 `scripts/flow.py`、`scripts/autoresearch_tool.py`、`scripts/spec_guard.py`、`scripts/check_privacy.py`、`scripts/check_code_health.py`、`scripts/sync_branch_rules.py`、`scripts/verify_showcase.py` 与 `scripts/release_tool.py`）安装至 `~/.paseo/skills/{paseo-engineering,autoresearch-loop,formal-spec-guard,repo-hardening,oss-showcase,release-engineering}/`（可通过 `--skills` 仅安装子集）；
+- 将技能（含 POSIX 下保持可执行的辅助脚本 `scripts/flow.py`、`scripts/agent_archive.py`、`scripts/autoresearch_tool.py`、`scripts/spec_guard.py`、`scripts/check_privacy.py`、`scripts/check_code_health.py`、`scripts/sync_branch_rules.py`、`scripts/verify_showcase.py` 与 `scripts/release_tool.py`）安装至 `~/.paseo/skills/{paseo-engineering,autoresearch-loop,formal-spec-guard,repo-hardening,oss-showcase,release-engineering}/`（可通过 `--skills` 仅安装子集）；
 - 自动软链（Windows 或 `--copy` 时复制）至 `~/.gemini/config/skills/`、`~/.codex/skills/`、`~/.agents/skills/`；
 - 原子备份 `~/.paseo/config.json`（保留原权限如 `0600`），**按 `<!-- paseo-engineering:start/end -->` 标记块与 `paseo_eng_*` 角色 ID 增量合并更新**（完整保留已有的其他共享提示块与用户自定义 Profile），并调用 `paseo reload` 无中断热重载。*(若目标主机可用模型列表不同，可通过 `paseo provider models <provider>` 核对并按需调整 `profiles/` 中的模型 ID。)*
 

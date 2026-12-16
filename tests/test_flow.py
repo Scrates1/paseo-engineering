@@ -164,6 +164,8 @@ REVIEWER_B = "antigravity/gemini-4-neon-xhigh"
 
 
 class FlowTestBase(unittest.TestCase):
+    mock_source = MOCK_PASEO_SOURCE
+
     def setUp(self) -> None:
         self._cmd_seq = 0
         self.tmp = Path(tempfile.mkdtemp(prefix="flow-test-")).resolve()
@@ -186,17 +188,18 @@ class FlowTestBase(unittest.TestCase):
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir()
         mock_py = bin_dir / "paseo.py"
-        mock_py.write_text(f"#!{sys.executable}\n" + MOCK_PASEO_SOURCE, encoding="utf-8")
+        mock_py.write_text(f"#!{sys.executable}\n" + self.mock_source, encoding="utf-8")
         if os.name == "nt":
             mock_bin = bin_dir / "paseo.cmd"
             mock_bin.write_bytes(f'@echo off\r\n"{sys.executable}" -B "%~dp0paseo.py" %*\r\n'.encode("utf-8"))
         else:
             mock_bin = bin_dir / "paseo"
-            mock_bin.write_text(f"#!{sys.executable} -B\n" + MOCK_PASEO_SOURCE, encoding="utf-8")
+            mock_bin.write_text(f"#!{sys.executable} -B\n" + self.mock_source, encoding="utf-8")
             mock_bin.chmod(0o755)
         self.mock_bin_dir = bin_dir
         self.env = mock.patch.dict(os.environ, {
             "PASEO_BIN": str(mock_bin),
+            "PASEO_AGENT_ID": "",  # standalone workflow, independent of the test runner's parent
             "MOCK_PASEO_ROOT": str(self.mock_root),
             "MOCK_PASEO_MODE": "ok",
             "MOCK_PASEO_PROVIDERS": "{}",
@@ -2202,7 +2205,7 @@ class CrossPlatformAndSecurityHardeningTest(FlowTestBase):
 
 class CliSmokeTest(unittest.TestCase):
     def test_flow_script_is_executable_and_runnable(self) -> None:
-        for path in (FLOW_PATH,):
+        for path in (FLOW_PATH, FLOW_PATH.with_name("agent_archive.py")):
             self.assertTrue(path.read_text(encoding="utf-8").startswith("#!/usr/bin/env python3\n"))
             # Source-tree permissions depend on the cloner's umask (0775/0755/0700...): assert the
             # executable bit on POSIX and the committed git index mode across all platforms.
