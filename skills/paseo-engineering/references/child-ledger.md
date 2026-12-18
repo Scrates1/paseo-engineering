@@ -13,7 +13,9 @@ The Coordinator records each direct **local** child immediately after creation, 
    | `flow-role` | `Triage`, `Explorer`, `Red-Team`, `Worker` or `Reviewer` |
    | `flow-slice` | `slices[<id>].dispatch_id` for slice assignments. Omit for task-level roles. |
 
-2. Immediately run `register-agent` for each child. Use the full UUID and server ID from the creation receipt. Match `--slice` to the label, including for external slice reviewers. Workers require a slice and its exact checkout and workspace. Keep task-level reviewers outside disposable workspaces. Never infer ownership from titles, project membership, directories or old assignment IDs. Never relabel a reused session. Use a fresh child across tasks or dispatch generations. A failed registration needs investigation before continuing. Preserve and report unverifiable, remote or unsupported sessions.
+2. Immediately run `register-agent` for each child. Use the full UUID and server ID from the creation receipt. For every slice assignment, including external slice reviewers, pass the **slice key** as `--slice <id>`. Only the `flow-slice` label takes the dispatch UUID from `slices[<id>].dispatch_id`. For task-level roles omit both `--slice` and `flow-slice`.
+
+   Workers require a slice and its exact checkout and workspace. Keep task-level reviewers outside disposable workspaces. Never infer ownership from titles, project membership, directories or old assignment IDs. Never relabel a reused session. Use a fresh child across tasks or dispatch generations. A failed registration needs investigation before continuing. Preserve and report unverifiable, remote or unsupported sessions.
 
    ```bash
    python3 <skill-dir>/scripts/flow.py --task-id <task> register-agent --role Explorer --agent-id <uuid> --server-id <local-server>

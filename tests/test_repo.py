@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -109,6 +110,22 @@ def scan_text_violations(text: str) -> list[str]:
     return hits
 
 
+def dispatch_anchors(markdown: str) -> set[str]:
+    """Collect GitHub-style ATX heading IDs and explicit HTML anchors."""
+    headings = set()
+    for title in re.findall(r"^ {0,3}#{1,6}[ \t]+(.+)$", markdown, re.MULTILINE):
+        title = re.sub(r"[ \t]+#+$", "", title).strip()
+        slug = re.sub(r"[^\w -]", "", title.lower()).replace(" ", "-")
+        anchor = slug
+        suffix = 0
+        while anchor in headings:
+            suffix += 1
+            anchor = f"{slug}-{suffix}"
+        headings.add(anchor)
+    explicit = re.findall(r"""<a\b[^>]*?\s(?:id|name)\s*=\s*["']([^"']+)["']""", markdown, re.I)
+    return headings.union(explicit)
+
+
 class RepoValidationTest(unittest.TestCase):
     def test_canonical_single_track_skill_layout(self) -> None:
         self.assertFalse((REPO_ROOT / "skills" / "zh-CN").exists(), "Duplicate skills/zh-CN tree must not exist")
@@ -140,6 +157,23 @@ class RepoValidationTest(unittest.TestCase):
             guide = (root / "references" / (mode + ".md")).read_text(encoding="utf-8")
             self.assertIn("](child-ledger.md#registration)", guide)
             self.assertIn("](../SKILL.md#43-the-five-steps)", guide)
+
+    def test_dispatch_markdown_fragments_resolve(self) -> None:
+        root = (REPO_ROOT / "skills" / "paseo-engineering").resolve()
+        pages = {}
+        for path in root.rglob("*.md"):
+            text = path.read_text(encoding="utf-8")
+            pages[path.resolve()] = re.sub(r"^ *(```|~~~).*?^ *\1 *$", "", text, flags=re.M | re.S)
+        anchors = {path: dispatch_anchors(text) for path, text in pages.items()}
+        for source, text in pages.items():
+            for link in re.findall(r"\]\(([^)\s]+)(?:\s+[^)]*)?\)", text):
+                parts = urlsplit(link)
+                if parts.scheme or parts.netloc or "#" not in link:
+                    continue
+                target = (source.parent / unquote(parts.path)).resolve() if parts.path else source
+                with self.subTest(source=source.relative_to(root), link=link):
+                    self.assertIn(target, anchors, "Missing dispatch Markdown target")
+                    self.assertIn(unquote(parts.fragment), anchors[target], f"Missing anchor in {target.name}")
 
     def test_skill_frontmatter(self) -> None:
         for skill_name in EXPECTED_SKILL_MD_FILES:

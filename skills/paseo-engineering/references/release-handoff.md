@@ -10,11 +10,33 @@ Use the [standard dispatch and review rules](../SKILL.md#43-the-five-steps). Kee
 
 Prepare the version, lockfiles and `CHANGELOG.md`. Draft notes with product value visible on the first screen, clear visual hierarchy, copy-pasteable install commands and clean prose in one locale or under `### 中文` and `### English`.
 
-Run both checks in an isolated temporary directory. Use the installed scripts under `~/.paseo/skills/` if the repository does not vendor them.
+Run this Python 3.8+ block from the target repository root on Windows or Linux. Each script resolves independently. Argument lists preserve spaces. Keep the printed evidence directory through review and live read-back. Use only a successful run's preview.
 
-```bash
-release_tool.py verify --write-notes "${NOTES_DIR}/release-notes.md"
-verify_showcase.py --release-notes "${NOTES_DIR}/release-notes.md" --json
+```python
+import hashlib, os, subprocess, sys, tempfile
+from pathlib import Path
+
+repo = Path.cwd()
+out = Path(tempfile.mkdtemp(prefix="release-")).resolve()
+notes = out / "release-notes.md"
+print("Evidence", out, flush=True)
+
+def check(relative, *args):
+    script = repo / "skills" / relative
+    if not script.is_file():
+        script = Path.home() / ".paseo/skills" / relative
+    command = [sys.executable, "-B", script, *args, "--repo", repo]
+    fd, temp = tempfile.mkstemp(dir=out)
+    with os.fdopen(fd, "wb") as log:
+        result = subprocess.run(command, cwd=out, stdout=log, stderr=subprocess.STDOUT)
+        log.flush()
+        os.fsync(fd)
+    os.replace(temp, out / (script.stem + ".log"))
+    result.check_returncode()
+
+check("release-engineering/scripts/release_tool.py", "verify", "--write-notes", notes)
+check("oss-showcase/scripts/verify_showcase.py", "--release-notes", notes, "--json")
+print("Preview", notes, "sha256", hashlib.sha256(notes.read_bytes()).hexdigest())
 ```
 
 Run real installation and applicable channel checks. Skip nonexistent `.zip.sha256` files on non-archive channels. Attach the final rendered preview path, `sha256` and raw logs.
