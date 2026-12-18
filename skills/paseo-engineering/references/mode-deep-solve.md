@@ -2,7 +2,7 @@
 
 Use for subtle root causes, multi-path architectural trade-offs, cross-module or upstream dependency changes, recurring regressions, or strict performance/precision targets. Explicitly orchestrates **`[Explorer]`**, **`[Red-Team]`**, **`[Worker]`**, and **`[Reviewer]`** Paseo sessions alongside active `lens-*.md` hard-constraint cards.
 
----
+Before creating any local child, follow [Registration](child-ledger.md#registration). Use the same ledger throughout.
 
 ## Part 1: Multi-Agent Orthogonal Discovery, Cross-Model Falsification & Alignment
 
@@ -10,7 +10,7 @@ Use for subtle root causes, multi-path architectural trade-offs, cross-module or
 
 Establish objective ground truth before proposing designs:
 
-- Trace actual execution/data flows, state machines, prior commits, and previously reverted experiments; for a new run only, run `python3 <skill-dir>/scripts/flow.py --task-id <task-id> init --repo <repo-root>` then `triage --symptom <X> --root <Y> --gear 2` so the Gatekeeper atomically maintains `$PASEO_HOME/runs/<task-id>/state.json` + `status.md` (default `~/.paseo/runs/<task-id>/`).
+- Trace actual execution/data flows, state machines, prior commits, and previously reverted experiments. Use §3 of the [entry guide](../SKILL.md) with `--gear 2` for new runs.
 - On escalation, resume the existing ledger with `status` and continue from `TRIAGED`.
 - Lock down non-negotiable **invariants** and domain-lens baselines/denominators, restating the core contradiction.
 
@@ -60,25 +60,19 @@ Draft a falsifiable implementation spec (scope, acceptance tests, non-goals, all
 
 ### Stage 2 · Isolated Worktree Implementation (Paseo `[Worker]` Sessions)
 
-- `init` already pinned `BASE_SHA` and the main-checkout snapshot (`main_diff_hash`). Cut one Paseo-native managed worktree per orthogonal slice (`id` must be in the `align --slices` list):
-  ```bash
-  python3 <skill-dir>/scripts/flow.py --task-id <task-id> isolate --slice <slice> --branch <new-branch> --kind production [--backend auto|paseo|git] [--apply-dirty-patch]
-  ```
-  `--backend auto` runs `paseo project create` + `paseo workspace create --isolation worktree --mode branch-off --new-branch <new-branch> --base <BASE_SHA> --no-background` and records `workspaceId`, `cwd`, and `slice_base`; it falls back to native `git worktree add -b` when the Paseo CLI/daemon is unavailable (or use `--backend git` explicitly). If the task depends on uncommitted main-checkout edits, `--apply-dirty-patch` commits them as a standalone `SLICE_BASE` (merge later via `integrate --into-worktree`). Configure isolated local package caches whenever package-writing commands or upstream library builds are involved.
-- Spawn each `[Worker]` bound to **both** the managed Workspace and the directory (`paseo run --no-wait -q --provider <p> --model <m> --workspace <workspaceId> --cwd <wt> --title "[Worker] <slice>"`; max 2 concurrent writers by default) and register it: `assign-worker --slice <slice> --model <provider/model> --agent-id <id>` (refused if the `[Worker]`'s family equals that of either recorded pre-reviewer).
-- **Right to Challenge**: `[Worker]` verifies the root hypothesis first and returns empirical evidence to the Coordinator if refuted (then `triage --re-triage`).
-- **Counterexamples First & Clean Commits**: `[Worker]` implements automated counterexample tests for every trap surfaced in Step 3 and Stage 1 alongside standard regressions (serializing heavy test runs against host load), and commits cleanly on the isolated branch with zero untracked residue. Failed build/test rounds go through `record-verify-fail --slice <slice> --summary <text>`.
+Follow [§4.3 steps 1–3](../SKILL.md#43-the-five-steps) for each aligned production slice. Run at most two concurrent writers by default. Bind each Worker to the managed workspace and checkout. Assignment rechecks both pre-review family exclusions.
+
+Include automated counterexamples for every trap from Step 3 and Stage 1 alongside standard regressions.
 
 ### Stage 3 · Cross-Model Dual Post-Review, Data Audit & Conflict-Free Serial Integration
 
-- **Mandatory Cross-Model Post-Review (Dual Lens on One Commit)**: [Register each local reviewer](../SKILL.md#44-local-paseo-child-ledger) before opening that lens. Run `enter-review --slice <slice> --reviewer-model <provider/model> --lens A [--reviewer-agent-id <id>]`; the Gatekeeper verifies the main checkout still matches its snapshot, `git -C <wt> status --porcelain` is empty, `<SLICE_BASE>..HEAD` has commits, the reviewer's model family differs from the `[Worker]`'s, and `HEAD` is not the previously rejected one, then records `wt_head_sha`. Add the second reviewer with `enter-review ... --lens B` on that **same `wt_head_sha`**. Use two read-only sessions **from a different model family than `[Worker]`** (bound with `--workspace <workspaceId> --cwd <wt>`).
+- **Mandatory Cross-Model Post-Review (Dual Lens on One Commit)**. Follow [§4.3 step 4](../SKILL.md#43-the-five-steps) with two read-only sessions from families distinct from the Worker. Bind both to the workspace and checkout. Register each before opening its lens with `enter-review`. Use `--lens A` and `--lens B` on the same `wt_head_sha`.
   - **`[Reviewer-Post-A]` (`--lens A`)**: Line-by-line diff audit for semantic equivalence, lock ordering, and edge-case degradation;
   - **`[Reviewer-Post-B]` (`--lens B`)**: Audit of counterexample test coverage, archive entry-level purity, and zero main-checkout/cache pollution.
   - Apply Section 4’s grading and evidence rules to both lenses. Open both lenses and collect both reports before recording a rejection. Include all findings and evidence links for A and B in required `--summary`. Mark a confirmed repeat of a prior failure with `--recurrence` and re-diagnose immediately. Record verdicts with `record-review --slice <slice> --verdict PASS|BLOCKING --blockers <n> --lens A|B [--counterexample <text>]`. Both lenses must pass on the same HEAD for `REVIEW_PASSED`. The first recorded rejection closes both lenses and counts once for that HEAD.
-  - In `CHANGES_REQUESTED`, repeat Section 4’s repair and review steps for both lenses. Re-triage early on scope growth. A second rejection on the slice, even for a different issue, triggers `ROUND_CAP_REACHED`. Stop and use `resolve-dispute` per Gate #4.
+  - In `CHANGES_REQUESTED`, repeat Section 4’s repair and review steps for both lenses. Re-triage early on scope growth. A second rejection on the slice, even for a different issue, triggers `ROUND_CAP_REACHED`. Stop and use `resolve-dispute` under [review limits](#review-limits).
 - **Controlled Empirical Comparison & Independent Data Audit**: Execute before/after verification per active `lens-*.md`; for benchmarks or large datasets, spawn an independent read-only `[Reviewer-Audit]` to verify raw logs and calculations.
-- **Conflict-Free Serial Merge or Clean Discard**: Once all gates pass, the **Coordinator** runs `integrate --slice <slice> [--into-worktree <clean-wt>]` serially without hand-editing conflicts. The Gatekeeper requires `REVIEW_PASSED`, `0` open blockers, and that both the worktree and the branch ref still equal `approved_head_sha`; it prefers `--ff-only`, otherwise dry-runs the merge and, on conflict, aborts to `NEEDS_REBASE`. In that case the original `[Worker]` rebases onto the new target tip inside its worktree and re-runs tests; the Coordinator records `mark-rebased --slice <slice> --new-slice-base <sha>`, which wipes the prior approval so a full cross-model re-review runs on the new `git diff <SLICE_BASE>...HEAD` before another `integrate`.
-- **Final Verification & Archive**: When every aligned slice is `INTEGRATED`, the task enters `MERGED_PENDING_VERIFY`. Run `verify-integration --cmd "<integration-test-command>"` on the merged tree: exit code `0` and the integrity checks allow the Gatekeeper to [reconcile children and clean up workspaces](../SKILL.md#44-local-paseo-child-ledger) before marking the task `COMPLETED`. If empirical targets fail, archive evidence first, then `discard-slice --slice <slice> --reason <text>` to remove the managed worktree/branch cleanly.
+- **Integration and cleanup**. Apply the bound [verification plan](#verification-plan) and [§4.3 step 5](../SKILL.md#43-the-five-steps) for serial integration, conflict recovery, final verification or discard. Observe [release checkpoints](child-ledger.md#release-checkpoints).
 
 ### Review limits
 

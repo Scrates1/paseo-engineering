@@ -21,6 +21,8 @@ from scripts import install
 EXPECTED_SKILL_MD_FILES = {
     "paseo-engineering": {
         Path("SKILL.md"),
+        Path("references/child-ledger.md"),
+        Path("references/release-handoff.md"),
         Path("references/dispatch.md"),
         Path("references/watchdog.md"),
         Path("references/lens-bug-precision.md"),
@@ -114,6 +116,30 @@ class RepoValidationTest(unittest.TestCase):
             skill_root = REPO_ROOT / "skills" / skill_name
             actual_files = {p.relative_to(skill_root) for p in skill_root.rglob("*.md")}
             self.assertEqual(actual_files, expected_files, f"Markdown layout mismatch for {skill_name}")
+
+    def test_dispatch_entry_routes_to_scoped_instructions(self) -> None:
+        root = REPO_ROOT / "skills" / "paseo-engineering"
+        entry = (root / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("### 4.4 Local Paseo child ledger", entry)
+        self.assertIn("### 4.3 The Five Steps", entry)
+        ledger = (root / "references/child-ledger.md").read_text(encoding="utf-8")
+        for section in ("registration", "release-checkpoints", "recovery"):
+            self.assertIn(f"](references/child-ledger.md#{section})", entry)
+            heading = section.replace("-", " ").capitalize()
+            self.assertIn(f"## {heading}\n", ledger)
+        self.assertIn("](references/release-handoff.md)", entry)
+        for filename, markers in (
+            ("child-ledger.md", ("flow-epoch", "--confirm-update", "--legacy-backup")),
+            ("release-handoff.md", ("--write-notes", "--expect-sha256", "--match-file")),
+        ):
+            reference = (root / "references" / filename).read_text(encoding="utf-8")
+            for marker in markers:
+                self.assertIn(marker, reference)
+                self.assertNotIn(marker, entry)
+        for mode in ("mode-deep-solve", "mode-explore-spike"):
+            guide = (root / "references" / (mode + ".md")).read_text(encoding="utf-8")
+            self.assertIn("](child-ledger.md#registration)", guide)
+            self.assertIn("](../SKILL.md#43-the-five-steps)", guide)
 
     def test_skill_frontmatter(self) -> None:
         for skill_name in EXPECTED_SKILL_MD_FILES:
