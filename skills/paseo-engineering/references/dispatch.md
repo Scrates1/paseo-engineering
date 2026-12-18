@@ -1,15 +1,19 @@
-# Dispatch and wait
+# Optional AGY advice and bounded Paseo wait
 
-## Admit a round before registration
+On Windows the helper looks for `.exe` and `.cmd` launchers in absolute PATH directories.
 
-A round is one Coordinator decision covering all ready launches and follow-ups, including repairs and re-reviews. Order candidates by task priority. Check provider, exact model, reasoning effort, role, workspace and family eligibility first. Keep user preferences unchanged. Use [watchdog.py reserve](watchdog.md) for actual local AGY admission across projects, one ticket per candidate turn, including follow-ups. Keep native turns outside AGY. Use the following optional one-shot plan only for advice. It reads its own snapshot and cannot hold a slot. Skip it on the ordinary reserve path. From the skill root, pass one class per candidate in order, including repeats.
+## One-shot AGY plan
+
+Use `plan` only for a verified Antigravity (AGY) deployment whose `agy usage --json` reports `command.data.groups` with `Gemini Models` and `Claude and GPT models`, each with `weekly` and `5h` buckets. The groups and thresholds below apply only to this adapter. Never infer transport or model family from them.
+
+The plan offers advice for one round of launches and follow-ups. It cannot hold a slot or authorize dispatch. Skip it when using [shared reservations](watchdog.md) to avoid duplicate usage queries. Check role, exact model, effort, workspace and family eligibility first. From the skill root, pass one verified class per candidate in priority order, including repeats.
 
 ```sh
 python3 -B scripts/dispatch.py plan agy/gemini agy/claude agy/gpt claude codex non-agy
 python3 -B scripts/dispatch.py plan agy/claude agy/claude
 ```
 
-These are alternative examples. AGY (Antigravity) Gemini uses `gemini`. AGY Claude and GPT share `3p`. Native Claude and Codex bypass both pools. Use `non-agy` for any other verified non-AGY provider in a mixed round. All three return `native` even on AGY failure. Skip plan entirely in non-AGY rounds. Native monitoring is optional. Hold only candidates with uncertain transport or unmapped AGY models for clarification. Use actual provider/model identities for Gatekeeper commands.
+These are alternative examples. AGY (Antigravity) Gemini uses `gemini`. AGY Claude and GPT share `3p`. Native Claude and Codex bypass both pools. Use `non-agy` for any other verified non-AGY provider in a mixed round. All three return `native` even on AGY failure. Skip plan entirely in non-AGY rounds. Hold only candidates with uncertain transport or unmapped AGY models for clarification. Use actual provider/model identities for Gatekeeper commands.
 
 Read `routes` in argument order. One `agy usage --json` call (20 s bound) covers both groups. Each active window shows remaining fraction and UTC reset. Use the smaller active fraction. Explicitly disabled windows contribute nothing. With weekly active, `week_elapsed` measures progress through the seven days ending at reset. If consumption leads this by over 10 percentage points (`ahead`), cap normal and steady at serial.
 
@@ -22,14 +26,14 @@ Read `routes` in argument order. One `agy usage --json` call (20 s bound) covers
 | >0–<5% | queue | Defer until reset or use an eligible alternative. |
 | 0 | cooldown | Block the entire group through the latest exhausted reset (`until`). |
 
-- For serial and reserve, the helper queues later same-group candidates. The plan sees only its argument list. A successful reserve takes the shared user lock and records a durable slot. Admit at most one per limited group across projects. If busy, remote or uncertain, queue the group. Only explicitly essential tasks may use the reserve tier.
+- For serial and reserve, the helper queues later same-group candidates. The plan sees only its argument list. If group availability is uncertain, queue the group. Only explicitly essential tasks may use the reserve tier.
 - Before registration, prefer an eligible equal-strength candidate in a different available pool or a native route. Recheck every family and role constraint. Otherwise queue until completion or reset, or report blocked if no safe route exists. Never substitute under an existing reviewer registration. Resume the recorded reviewer or stop at that checkpoint.
 - Missing, stale, ambiguous or invalid data, no active bucket, command failure and timeouts give no admission for affected AGY groups. Treat missing helper output as unknown. Never retry within the group on unknown or exhaustion, including by changing models. On runtime exhaustion stop the group, record available reset evidence and reconcile the original session. Without reliable reset evidence require clarification or corrected usage data.
-- Record compact group, route, observation and reset evidence in the current task evidence or next applicable `--summary`. Respect recorded cooldowns across resumes, even after a shorter window recovers. Call reserve for each new turn. It shares both groups for at most 60 seconds, expires at the earliest active reset and retains each exhausted deadline independently. Never poll AGY or reuse an expired snapshot. No private payloads or preference writes.
+- Record compact group, route, observation and reset evidence in the current task evidence or next applicable `--summary`. Respect recorded cooldowns across resumes, even after a shorter window recovers. Never poll AGY or reuse an expired snapshot. No private payloads or preference writes.
 
 ## Wait on the original agent
 
-Use Paseo completion, error and permission notifications by default. For monitored tasks, register the new subscription promptly, acknowledge consumed final notifications and follow the [recovery instructions](watchdog.md). Only if unavailable, make one bounded fallback call for the outstanding turn. Supply the full original agent ID on the correct server. These examples use a synthetic ID and show alternative durations.
+The optional `wait` command works independently of AGY and Watchdog. Use it once only if notifications are unavailable. Supply the full original agent ID on the correct server. These examples use a synthetic ID and show alternative durations.
 
 ```sh
 python3 -B scripts/dispatch.py wait 00000000-0000-4000-8000-000000000001

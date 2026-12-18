@@ -1,10 +1,12 @@
-# Local admission and optional watchdog
+# Optional Linux Watchdog
 
-Linux, Python 3.8+ standard library, one trusted Unix user, local filesystem and default local Paseo home. All projects use the same HOME, server, CLI and AGY account. Run from the skill root. No daemon installation is required for admission. No monitoring or model wakeups start automatically.
+Opt in only on Linux with Python 3.8+, one trusted Unix user, a local filesystem and the default local Paseo home. All projects use the same HOME, server, CLI and AGY account. Run from the skill root. No daemon installation is required for admission. No monitoring or model wakeups start automatically.
+
+Use shared reservations only for the [supported AGY schema and routes](dispatch.md). Skip the standalone plan. Each reservation checks the shared ledger under a user lock. Both groups share one snapshot for up to 60 seconds or the earliest active reset. Exhausted deadlines persist independently. Admit at most one turn per limited group across participating projects. Missing or uncertain evidence blocks that group. Never fall back silently to unreserved dispatch.
 
 ## Coordinator protocol
 
-1. Apply [dispatch](dispatch.md) eligibility and strength checks. Before Gatekeeper registration (including review), launch or follow-up, reserve **one** ticket per local AGY turn, in priority order. For a native turn reserve only when monitoring it. From the original top-level Coordinator with real Paseo agent and workspace environment, run one of these examples.
+1. In shared mode, reserve **one fresh ticket** per local AGY turn in priority order before Gatekeeper registration (including `enter-review`), launch or follow-up. For a native turn reserve only when monitoring it. From the original top-level Coordinator with real Paseo agent and workspace environment, run one of these examples.
 
    ```sh
    python3 -B scripts/watchdog.py reserve agy/claude --essential

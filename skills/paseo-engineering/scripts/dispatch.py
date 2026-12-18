@@ -1,6 +1,7 @@
 """One-shot Coordinator advice. Never starts, resumes or replaces an agent."""
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -50,8 +51,23 @@ def compact(value):
     return json.dumps(value, allow_nan=False)
 
 
+def windows_executable(name):
+    # Resolve the fixed CLI name on PATH without Windows' implicit cwd search.
+    for directory in os.get_exec_path():
+        directory = directory.strip('"')
+        if not os.path.isabs(directory):
+            continue
+        for suffix in (".exe", ".cmd"):
+            candidate = os.path.join(directory, name + suffix)
+            if os.path.isfile(candidate):
+                return candidate
+    raise FileNotFoundError(name)
+
+
 def once(args, seconds, project):
     try:
+        if sys.platform == "win32":
+            args = [windows_executable(args[0]), *args[1:]]
         proc = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, timeout=seconds)
         if proc.returncode:

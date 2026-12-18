@@ -1,9 +1,13 @@
 """Local admission and optional reconciliation. No launch or replacement API."""
 
+import sys
+
+if __name__ == "__main__" and sys.platform != "linux":
+    sys.exit("watchdog.py requires Linux. No action taken.")
+
 import argparse
 import json
 import os
-import sys
 import time
 import uuid
 

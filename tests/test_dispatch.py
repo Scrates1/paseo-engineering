@@ -92,7 +92,6 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(quotas(self.doc, NOW)["gemini"]["tier"], "normal")
 
 
-@unittest.skipUnless(os.name == "posix", "Temporary CLI fixtures use POSIX executable scripts")
 class CommandTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -112,8 +111,16 @@ print('private', file=sys.stderr)
 print((home / 'data').read_text())
 sys.exit(int(os.environ['EXIT']))
 """)
-            script.chmod(0o700)
-        env = patch.dict(os.environ, {"HOME": tmp.name, "PATH": tmp.name, "EXIT": "0"}, clear=True)
+            if os.name == "nt":
+                launcher = self.home / (name + ".cmd")
+                launcher.write_text(f'@echo off\n"{sys.executable}" -B "%~dp0{name}" %*\n')
+            else:
+                script.chmod(0o700)
+        values = {"HOME": tmp.name, "PATH": tmp.name, "EXIT": "0"}
+        if os.name == "nt":
+            values["SystemRoot"] = os.environ["SystemRoot"]
+            values["ComSpec"] = os.path.join(values["SystemRoot"], "System32", "cmd.exe")
+        env = patch.dict(os.environ, values, clear=True)
         env.start()
         self.addCleanup(env.stop)
         clock = patch.object(dispatch, "datetime")
@@ -240,6 +247,42 @@ sys.exit(int(os.environ['EXIT']))
         run.side_effect = FileNotFoundError("private")
         self.assertEqual(self.run_command("wait fake", {}, 1), {"status": "error"})
         self.assertEqual(run.call_count, 4)
+
+    def test_windows_path_and_fixed_arguments(self):
+        launcher = self.home / "paseo.cmd"
+        launcher.touch()
+        with patch.object(sys, "platform", "win32"), patch.object(subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, b'{"status":"idle","agentId":"fake"}')
+            self.assertEqual(self.run_command("wait fake", {}), {"status": "idle"})
+            self.assertEqual(run.call_args.args[0], [str(launcher), "wait", "fake", "--timeout", "3600s", "--json"])
+            self.assertFalse(run.call_args.kwargs.get("shell"))
+            program = self.home / "paseo.exe"
+            program.touch()
+            self.assertEqual(dispatch.windows_executable("paseo"), str(program))
+            os.environ["PATH"] = ""
+            self.assertEqual(self.run_command("wait fake", {}, 1), {"status": "error"})
+            run.assert_called_once()
+
+    def test_watchdog_rejects_unsupported_platform_before_imports(self):
+        script = Path(dispatch.__file__).with_name("watchdog.py")
+        runner = """
+import runpy, sys
+sys.platform = "win32"
+sys.modules["fcntl"] = None
+sys.path.insert(0, sys.argv.pop(1))
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        before = set(self.home.iterdir())
+        proc = subprocess.run([sys.executable, "-B", "-c", runner, str(script.parent),
+                               str(script), "reserve", "agy/gpt"],
+                              cwd=self.home, capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("requires Linux", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        self.assertEqual(self.calls.read_text(), "")
+        self.assertEqual(set(self.home.iterdir()), before)
 
     def test_cli_entrypoint_and_invalid_arguments(self):
         (self.home / "data").write_text(json.dumps({"status": "permission", "agentId": "fake"}))
