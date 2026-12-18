@@ -21,6 +21,8 @@ from scripts import install
 EXPECTED_SKILL_MD_FILES = {
     "paseo-engineering": {
         Path("SKILL.md"),
+        Path("references/dispatch.md"),
+        Path("references/watchdog.md"),
         Path("references/lens-bug-precision.md"),
         Path("references/lens-performance.md"),
         Path("references/lens-refactor-arch.md"),
@@ -53,7 +55,10 @@ EXPECTED_SKILL_MD_FILES = {
 }
 
 EXPECTED_SKILL_SCRIPTS = {
-    "paseo-engineering": {"flow.py", "agent_archive.py"},
+    "paseo-engineering": {
+        "flow.py", "agent_archive.py", "agy_quota.py", "dispatch.py",
+        "watch_local.py", "watch_quota.py", "watch_timeline.py", "watchdog.py",
+    },
     "autoresearch-loop": {"autoresearch_tool.py"},
     "formal-spec-guard": {"spec_guard.py"},
     "repo-hardening": {"check_privacy.py", "check_code_health.py", "sync_branch_rules.py"},

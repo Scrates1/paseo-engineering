@@ -1,0 +1,95 @@
+{
+  "specs": [
+    {
+      "spec": "tests/watchdog_specs/Watch.tla",
+      "config": "tests/watchdog_specs/WatchClean.cfg",
+      "label": "Clean",
+      "mode": "safety",
+      "minDistinctStates": 40
+    },
+    {
+      "spec": "tests/watchdog_specs/Watch.tla",
+      "config": "tests/watchdog_specs/WatchLive.cfg",
+      "label": "Live",
+      "mode": "liveness"
+    }
+  ],
+  "brokenMutations": [
+    {
+      "spec": "tests/watchdog_specs/Watch.tla",
+      "config": "tests/watchdog_specs/WatchRace.cfg",
+      "label": "Race",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "Exclusive"
+    },
+    {
+      "spec": "tests/watchdog_specs/Watch.tla",
+      "config": "tests/watchdog_specs/WatchRetry.cfg",
+      "label": "Retry",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "Once"
+    },
+    {
+      "spec": "tests/watchdog_specs/Watch.tla",
+      "config": "tests/watchdog_specs/WatchReplay.cfg",
+      "label": "Replay",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "UniqueReceipt"
+    },
+    {
+      "spec": "tests/watchdog_specs/Watch.tla",
+      "config": "tests/watchdog_specs/WatchLate.cfg",
+      "label": "Late",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "NoLateClaim"
+    },
+    {
+      "spec": "tests/watchdog_specs/Watch.tla",
+      "config": "tests/watchdog_specs/WatchStall.cfg",
+      "label": "Stall",
+      "expectedExitCode": 13,
+      "expectedStatus": "liveness",
+      "expectedProperty": "Handled"
+    },
+    {
+      "spec": "tests/watchdog_specs/Watch.tla",
+      "config": "tests/watchdog_specs/WatchStaleClaim.cfg",
+      "label": "StaleClaim",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "NoStaleClaim"
+    },
+    {
+      "spec": "tests/watchdog_specs/Watch.tla",
+      "config": "tests/watchdog_specs/WatchStaleConsume.cfg",
+      "label": "StaleConsume",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "NoStaleReceipt"
+    }
+  ],
+  "traces": [
+    {
+      "spec": "tests/watchdog_specs/Watch.tla",
+      "config": "tests/watchdog_specs/WatchClean.cfg",
+      "label": "ledger",
+      "producerCmd": "python3 -B tests/watchdog_specs/trace.py",
+      "requiredActions": [
+        "Reserve",
+        "Gemini",
+        "Register",
+        "Ready",
+        "Ack",
+        "Claim",
+        "Queued",
+        "Consume",
+        "Release",
+        "Supersede"
+      ]
+    }
+  ]
+}
