@@ -10,7 +10,7 @@ Use the [standard dispatch and review rules](../SKILL.md#43-the-five-steps). Kee
 
 Prepare the version, lockfiles and `CHANGELOG.md`. Draft notes with product value visible on the first screen, clear visual hierarchy, copy-pasteable install commands and clean prose in one locale or under `### 中文` and `### English`.
 
-Run this Python 3.8+ block from the target repository root on Windows or Linux. Each script resolves independently. Argument lists preserve spaces. Keep the printed evidence directory through review and live read-back. Use only a successful run's preview.
+Run this Python 3.8+ block from the target repository root on Windows or Linux. For each script prefer the project’s `scripts/`, then its skill bundle, then the installed copy. Argument lists preserve spaces. Keep the printed evidence directory through review and live read-back. Use only a successful run's preview.
 
 ```python
 import hashlib, os, subprocess, sys, tempfile
@@ -21,10 +21,15 @@ out = Path(tempfile.mkdtemp(prefix="release-")).resolve()
 notes = out / "release-notes.md"
 print("Evidence", out, flush=True)
 
+def resolve_script(repo, relative):
+    for script in (repo / "scripts" / relative.name, repo / "skills" / relative):
+        if script.is_file():
+            return script
+    home = Path(os.getenv("PASEO_HOME") or Path.home() / ".paseo")
+    return home.resolve() / "skills" / relative
+
 def check(relative, *args):
-    script = repo / "skills" / relative
-    if not script.is_file():
-        script = Path.home() / ".paseo/skills" / relative
+    script = resolve_script(repo, Path(relative))
     command = [sys.executable, "-B", script, *args, "--repo", repo]
     fd, temp = tempfile.mkstemp(dir=out)
     with os.fdopen(fd, "wb") as log:

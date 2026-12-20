@@ -11,6 +11,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -174,6 +176,42 @@ class RepoValidationTest(unittest.TestCase):
                 with self.subTest(source=source.relative_to(root), link=link):
                     self.assertIn(target, anchors, "Missing dispatch Markdown target")
                     self.assertIn(unquote(parts.fragment), anchors[target], f"Missing anchor in {target.name}")
+
+    def test_release_handoff_script_precedence(self) -> None:
+        guide = REPO_ROOT / "skills/paseo-engineering/references/release-handoff.md"
+        example = guide.read_text(encoding="utf-8").split("```python", 1)[1].split("```", 1)[0]
+        # Exercise only the resolver, without launching the documented checks.
+        functions = {node.name: node for node in ast.parse(example).body if isinstance(node, ast.FunctionDef)}
+        self.assertIn("resolve_script", functions)
+        module = ast.Module(body=[functions["resolve_script"]], type_ignores=[])
+        env = {"PASEO_HOME": ""}
+        namespace = {"__builtins__": {}, "Path": Path, "os": SimpleNamespace(getenv=env.get)}
+        exec(compile(module, str(guide), "exec"), namespace)
+        resolve = namespace["resolve_script"]
+        release = Path("release-engineering/scripts/release_tool.py")
+        showcase = Path("oss-showcase/scripts/verify_showcase.py")
+        with tempfile.TemporaryDirectory(prefix="release layout ") as tmp:
+            repo = Path(tmp).resolve() / "repo"
+            home = repo.parent / "home"
+            custom = repo.parent / "custom"
+            local = repo / "scripts" / release.name
+            other = repo / "scripts" / showcase.name
+            bundled = repo / "skills" / showcase
+            files = {local, other}
+            with patch.object(Path, "home", return_value=home), patch.object(Path, "is_file", lambda path: path in files):
+                self.assertEqual(resolve(repo, release), local)
+                self.assertEqual(resolve(repo, showcase), other)
+
+                files.remove(other)
+                for root in (home / ".paseo", custom, repo):
+                    files.update(root / "skills" / item for item in (release, showcase))
+                self.assertEqual(resolve(repo, release), local)
+                self.assertEqual(resolve(repo, showcase), bundled)
+                files.remove(bundled)
+                self.assertEqual(resolve(repo, showcase), home / ".paseo/skills" / showcase)
+                env["PASEO_HOME"] = str(custom)
+                self.assertEqual(resolve(repo, showcase), custom / "skills" / showcase)
+                self.assertEqual(resolve(repo, release), local)
 
     def test_skill_frontmatter(self) -> None:
         for skill_name in EXPECTED_SKILL_MD_FILES:
