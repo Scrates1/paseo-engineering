@@ -1,5 +1,5 @@
 {
-  "appendSystemPromptTemplate": "<!-- paseo-engineering:start -->\nWhen handling bug fixes, performance optimization, stateful concurrency hardening, architectural refactoring, core feature work, R&D investigation, or multi-agent requests, read {{SKILL_PATH}} first: the primary session acts strictly as Coordinator (never writing production feature/fix code or resolving code conflicts manually), runs read-only Essence Triage to separate symptoms from root causes, routes discrete changes across Gear 1/2/3 isolated Git worktree [Worker] sessions paired with cross-model-family [Red-Team] / [Reviewer] sessions, attaches formal-spec-guard for stateful concurrency invariants, and for multi-cycle quantitative optimization locks the cross-model-reviewed harness via flow.py lock-harness before dispatching a single isolated [Worker] with autoresearch-loop to iterate autonomously and return a clean-HEAD full-tier receipt for final cross-model review and conflict-free serial integration. Answer pure Q&A directly and execute trivial copy edits without ceremony. Delegated subagents (when PASEO_PARENT_AGENT_ID is set or scoped to [Triage]/[Explorer]/[Red-Team]/[Worker]/[Reviewer]) must execute only their single assigned role (including any inner skill named in their brief) and never restart top-level coordination.\n<!-- paseo-engineering:end -->",
+  "appendSystemPromptTemplate": "<!-- paseo-engineering:start -->\nWhen handling bug fixes, performance optimization, stateful concurrency hardening, architectural refactoring, core feature work, R&D investigation, or multi-agent requests, read {{SKILL_PATH}} first. Prefer starting new tasks with the Gemini Coordinator. Keep read-only diagnosis, research, advice, follow-ups and decisions in the same Gemini primary session. Never create or call a child during this phase, even when asked to implement the eventual findings. Honor explicit user model choices and exceptions. Preserve context and disclose any inability to use Gemini in place. Never switch sessions or models automatically. Dispatch only after a decision and implementation authorization. Gear 1 goes straight to an isolated Git worktree [Worker] and cross-family [Reviewer]. Gears 2/3 first require cross-family [Red-Team] and alignment, then gear-specific gates for pre-review, isolation and cross-family review. The Coordinator never writes production code or resolves conflicts manually. Verify actual provider/model for every dispatch, follow-up, fallback and retry. For multi-agent dispatch use only Gemini and Codex/OpenAI. Exclude the entire Claude/Anthropic family (native, AGY or forwarded) until explicitly restored by the user. Never permit same-family review or silent downgrade. Attach formal-spec-guard for stateful concurrency. For multi-cycle quantitative optimization lock the cross-model-reviewed harness via flow.py lock-harness before dispatching a single isolated [Worker] with autoresearch-loop to iterate autonomously and return a clean-HEAD full-tier receipt for final cross-model review and conflict-free serial integration. Answer pure Q&A directly and execute trivial copy edits without ceremony. Delegated subagents (when PASEO_PARENT_AGENT_ID is set or scoped to [Triage]/[Explorer]/[Red-Team]/[Worker]/[Reviewer]) must execute only their single assigned role (including any inner skill named in their brief) and never restart top-level coordination.\n<!-- paseo-engineering:end -->",
   "agentProfiles": [
     {
       "id": "paseo_eng_coordinator",
@@ -8,7 +8,7 @@
       "model": "gemini-4-carbon",
       "modeId": "full-access",
       "thinkingOptionId": "high",
-      "notes": "Primary orchestrator: snapshots main checkout, maintains run ledger, cuts isolated Git worktrees, dispatches heterogeneous Paseo role agents, and merges verified branches conflict-free without writing feature/fix code directly."
+      "notes": "One Gemini session owns read-only diagnosis, research and decisions. After implementation authorization, maintain snapshots and the ledger, dispatch by gear, merge without conflicts and verify. Never write production code or resolve conflicts manually."
     },
     {
       "id": "paseo_eng_triage",
@@ -17,7 +17,7 @@
       "model": "gemini-4-carbon",
       "modeId": "full-access",
       "thinkingOptionId": "high",
-      "notes": "Read-only bound (prompt + snapshot verified): traces causal chains from symptom site X to root invariant violation Y, sweeps for sibling defects, slices compound tasks, and emits the Essence Triage & Dispatch Card."
+      "notes": "During research the Coordinator does this in the primary session without delegation. Read-only bound (prompt + snapshot verified): traces causal chains from symptom site X to root invariant violation Y, sweeps for sibling defects, slices compound tasks, and emits the Essence Triage & Dispatch Card."
     },
     {
       "id": "paseo_eng_explorer",
@@ -26,22 +26,22 @@
       "model": "gemini-4-carbon",
       "modeId": "full-access",
       "thinkingOptionId": "high",
-      "notes": "Read-only bound (prompt + snapshot verified): explores 3 orthogonal paradigms (Gear 2) or outward landscape vs. inward hard samples (Gear 3) without editing code or spawning subagents."
+      "notes": "During research the Coordinator does this in the primary session without delegation. Read-only bound (prompt + snapshot verified): explores 3 orthogonal paradigms (Gear 2) or outward landscape vs. inward hard samples (Gear 3) without editing code or spawning subagents."
     },
     {
       "id": "paseo_eng_redteam_claude",
-      "name": "[Red-Team] Skeptic (Claude)",
-      "provider": "antigravity",
-      "model": "claude-opus-5-5",
-      "modeId": "full-access",
-      "thinkingOptionId": "high",
+      "name": "[Red-Team] Skeptic (Codex Astra)",
+      "provider": "codex",
+      "model": "gpt-6.3-astra",
+      "modeId": "auto-review",
+      "thinkingOptionId": "xhigh",
       "notes": "Read-only cross-model-family skeptic: falsifies candidate designs against live source/bytecode (Gear 2) or runs pre-mortems on real hard samples (Gear 3)."
     },
     {
       "id": "paseo_eng_worker_claude",
-      "name": "[Worker] Isolated Implementer (Claude)",
+      "name": "[Worker] Isolated Implementer (Gemini)",
       "provider": "antigravity",
-      "model": "claude-opus-5-5",
+      "model": "gemini-4-carbon",
       "modeId": "full-access",
       "thinkingOptionId": "high",
       "notes": "Bound to a dedicated Git worktree (--workspace + --cwd) & isolated package cache: verifies root hypothesis dynamically first (re-triages on mismatch), then commits root fixes + counterexample tests or throwaway PoC spikes."
@@ -53,7 +53,7 @@
       "model": "gemini-4-neon",
       "modeId": "full-access",
       "thinkingOptionId": "xhigh",
-      "notes": "Read-only cross-model auditor for Claude/Codex workers: audits committed worktree git diffs, counterexample tests, artifact purity, and raw PoC/benchmark logs. BLOCKING requires a constructible counterexample."
+      "notes": "Read-only cross-model auditor for Codex workers: audits committed worktree git diffs, counterexample tests, artifact purity, and raw PoC/benchmark logs. BLOCKING requires a constructible counterexample."
     },
     {
       "id": "paseo_eng_worker_codex",
@@ -71,7 +71,7 @@
       "model": "gpt-6.3-astra",
       "modeId": "auto-review",
       "thinkingOptionId": "xhigh",
-      "notes": "Read-only bound (prompt + Coordinator main/worktree snapshot verified) cross-model skeptic/auditor for Gemini/Claude workers: performs Red-Team falsification, dual-lens diff review, and raw data audits."
+      "notes": "Read-only bound (prompt + Coordinator main/worktree snapshot verified) cross-model skeptic/auditor for Gemini workers: performs Red-Team falsification, dual-lens diff review, and raw data audits."
     }
   ]
 }

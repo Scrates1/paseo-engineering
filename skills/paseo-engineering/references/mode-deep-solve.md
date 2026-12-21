@@ -1,24 +1,16 @@
 # Gear 2 · Deep Engineering Solve (1 → N: Complex Problems in Existing Systems)
 
-Use for subtle root causes, multi-path architectural trade-offs, cross-module or upstream dependency changes, recurring regressions, or strict performance/precision targets. Explicitly orchestrates **`[Explorer]`**, **`[Red-Team]`**, **`[Worker]`**, and **`[Reviewer]`** Paseo sessions alongside active `lens-*.md` hard-constraint cards.
+Use for subtle root causes, multi-path architectural trade-offs, cross-module or upstream dependency changes, recurring regressions, or strict performance/precision targets. Apply the active domain lenses.
 
-Before creating any local child, follow [Registration](child-ledger.md#registration). Use the same ledger throughout.
+## Part 1: Discovery, Cross-Model Falsification & Alignment
 
-## Part 1: Multi-Agent Orthogonal Discovery, Cross-Model Falsification & Alignment
+### Step 1 · Ground the Problem
 
-### Step 1 · Fact & Invariant Grounding (Coordinator / `[Triage]` Read-Only)
+The Coordinator follows [§3](../SKILL.md) with `--gear 2`. On escalation resume the ledger with `status` from `TRIAGED`. Trace real data flows and state transitions. Identify the violated invariant and pin baselines and denominators.
 
-Establish objective ground truth before proposing designs:
+### Step 2 · Compare Three Designs
 
-- Trace actual execution/data flows, state machines, prior commits, and previously reverted experiments. Use §3 of the [entry guide](../SKILL.md) with `--gear 2` for new runs.
-- On escalation, resume the existing ledger with `status` and continue from `TRIAGED`.
-- Lock down non-negotiable **invariants** and domain-lens baselines/denominators, restating the core contradiction.
-
-Run independent roles in parallel within available capacity.
-
-### Step 2 · Three-Paradigm Ideation (Paseo `[Explorer]` Read-Only Sessions)
-
-For cross-module or high-complexity problems, launch 2–3 read-only `[Explorer]` sessions via Paseo (titled e.g. `[Explorer-A] Incremental`, `[Explorer-B] Structural`, `[Explorer-C] Boundary-Shift`; use at most `N-1` available model families so ≥1 distinct family remains available for Red-Team falsification) spanning three orthogonal paradigms, then log the discovery with `record-explore --author-models <csv> --summary <text>` (`TRIAGED` → `EXPLORED`):
+In the same primary session examine all three perspectives without delegation. Use the actual Coordinator model as the sole author in `record-explore --author-models <provider/model> --summary <text>` (`TRIAGED` → `EXPLORED`).
 
 - **Paradigm A · Incremental / Local**: Smallest blast radius using existing hooks; lowest risk, bounded ceiling.
 - **Paradigm B · Structural / Model**: Reshape data structures, indexes, state machines, or abstractions to eliminate an entire failure class.
@@ -26,12 +18,12 @@ For cross-module or high-complexity problems, launch 2–3 read-only `[Explorer]
 
 ### Step 3 · Cross-Model Red-Team Falsification (Paseo `[Red-Team]` Read-Only Session)
 
-Launch **read-only `[Red-Team]` session(s) from a different model family than each candidate's authoring `[Explorer]`**, passing paths to candidate designs and live sources with the sole mandate to falsify them. Record each pass with `record-redteam --model <provider/model> --summary <text>` (`EXPLORED` → `FALSIFIED`); the Gatekeeper requires, for every family that authored candidates, at least one Red-Team model from a different family (a verified `--single-family-host` is the only exception):
+Stop before this step for research or advice. Only after a decision and implementation authorization, follow [Registration](child-ledger.md#registration) for each local child. Give an independent read-only Red-Team from the other family the designs and live sources. Record its evidence with `record-redteam --model <provider/model> --summary <text>` (`EXPLORED` → `FALSIFIED`).
 
 1. **Premise & Duplication Audit**: Do assumed invariants hold in current code? Does `main`/`develop` already implement part of this or conflict with it?
 2. **Bypass & Counterexample Hunt**: Search repo-wide for unguarded entry points, lock-order inversions, cache invalidation gaps, exception/degradation swallowing, or missing-dependency (`Phantom` / unresolved symbol) traps.
 3. **Value-vs-Complexity Challenge**: Does the true end-to-end gain justify the complexity? Prune both low-ceiling band-aids and over-engineered abstractions.
-4. **Autonomous Micro-Probe (Zero Extra Human Stops)**: If a candidate hinges on a single unverified runtime fact, the Coordinator may cut a temporary isolated worktree (`isolate --kind probe`, legal only in `EXPLORED` / `FALSIFIED`) and run a 10-minute disposable `[Worker]` micro-probe directly (without entering [mode-explore-spike.md](mode-explore-spike.md)'s human checkpoints), feeding empirical facts straight into Step 4.
+4. **Implementation probe**. Only within authorized implementation scope, a Worker may test a runtime assumption in a ten-minute disposable worktree (`isolate --kind probe` in `EXPLORED` or `FALSIFIED`). Return refuting evidence to the original Coordinator for re-triage.
 
 ### Step 4 · Trade-off Synthesis & Human Alignment (Single Default Stop)
 
@@ -52,11 +44,11 @@ Before implementation and each repair, the coordinator and worker check the orig
 
 ### Stage 1 · Dual-Lens Pre-Review (2 Paseo `[Reviewer]` Read-Only Sessions)
 
-Draft a falsifiable implementation spec (scope, acceptance tests, non-goals, allowed degradation, invariants and counterexamples) and spawn two read-only Paseo pre-review sessions (when `N ≥ 2` model families are online, **both** reviewers `A` and `B` must belong to families different from every planned and actually dispatched `[Worker]`; `assign-worker` re-checks this binding and refuses a `[Worker]` whose family matches either pre-reviewer):
+Draft a falsifiable implementation spec (scope, acceptance tests, non-goals, allowed degradation, invariants and counterexamples) and spawn two read-only Paseo pre-review sessions. Both must differ in family from all planned and actual Workers.
 
 - **`[Reviewer-Pre-A]` (Semantics & Invariants)**: Behavioral equivalence, state lifecycle, concurrency safety, exception/degradation conservation, compatibility.
 - **`[Reviewer-Pre-B]` (Verifiability & Isolation)**: Counterexample test effectiveness, worktree/package-cache zero-pollution plan, fairness of empirical comparisons.
-- **Entry Gate**: Fold all evidence-backed `BLOCKING` items into the revised spec, then record it with `record-prereview --reviewer-a-model <m1> --reviewer-b-model <m2> --planned-worker-models <csv> --blockers <n>`. The Gatekeeper moves `ALIGNED` → `EXECUTION_READY` only when `blockers == 0` and **both** reviewers belong to model families distinct from every planned `[Worker]` family (a verified `--single-family-host` is the only exception when just one family is online).
+- **Entry Gate**: Fold all evidence-backed `BLOCKING` items into the revised spec, then record it with `record-prereview --reviewer-a-model <m1> --reviewer-b-model <m2> --planned-worker-models <csv> --blockers <n>`. The Gatekeeper moves `ALIGNED` → `EXECUTION_READY` only when `blockers == 0` and **both** reviewers belong to model families distinct from every planned `[Worker]` family.
 
 ### Stage 2 · Isolated Worktree Implementation (Paseo `[Worker]` Sessions)
 

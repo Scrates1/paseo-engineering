@@ -9,7 +9,7 @@ Use shared reservations only for the [supported AGY schema and routes](dispatch.
 1. In shared mode, reserve **one fresh ticket** per local AGY turn in priority order before Gatekeeper registration (including `enter-review`), launch or follow-up. For a native turn reserve only when monitoring it. From the original top-level Coordinator with real Paseo agent and workspace environment, run one of these examples.
 
    ```sh
-   python3 -B scripts/watchdog.py reserve agy/claude --essential
+   python3 -B scripts/watchdog.py reserve agy/gemini --essential
    python3 -B scripts/watchdog.py reserve codex --notify
    ```
 

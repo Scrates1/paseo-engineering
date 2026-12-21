@@ -160,6 +160,12 @@ class RepoValidationTest(unittest.TestCase):
             self.assertIn("](child-ledger.md#registration)", guide)
             self.assertIn("](../SKILL.md#43-the-five-steps)", guide)
 
+    def test_dispatch_examples_exclude_suspended_routes(self) -> None:
+        root = REPO_ROOT / "skills" / "paseo-engineering"
+        for filename in ("dispatch.md", "watchdog.md"):
+            guide = (root / "references" / filename).read_text(encoding="utf-8")
+            self.assertNotRegex(guide, r"(?im)^[ \t]*python3 .*\b(?:claude|anthropic)\b")
+
     def test_dispatch_markdown_fragments_resolve(self) -> None:
         root = (REPO_ROOT / "skills" / "paseo-engineering").resolve()
         pages = {}
@@ -299,6 +305,8 @@ class RepoValidationTest(unittest.TestCase):
                         "listen": "127.0.0.1:6767",
                         "appendSystemPrompt": "<!-- paseo-engineering:start -->\nbroken unclosed\n<!-- paseo-shared:start -->\nexisting shared rule\n<!-- paseo-shared:end -->",
                         "agentProfiles": [
+                            {"id": "paseo_eng_redteam_claude", "provider": "antigravity", "model": "claude-opus-5-5"},
+                            {"id": "paseo_eng_worker_claude", "provider": "antigravity", "model": "claude-opus-5-5"},
                             {"id": "user_custom", "name": "Custom", "provider": "codex", "model": "gpt-6.1-sol"},
                             {"id": "paseo_auto_dev_worker", "name": "Shared Worker", "provider": "codex", "model": "gpt-6.1-sol"},
                         ],
@@ -342,6 +350,8 @@ class RepoValidationTest(unittest.TestCase):
                 self.assertIn("paseo_auto_dev_worker", profile_ids)
                 self.assertEqual(len(profile_ids), 10)
                 profiles_by_id = {p["id"]: p for p in updated["daemon"]["agentProfiles"]}
+                self.assertEqual(profiles_by_id["paseo_eng_redteam_claude"]["model"], "gpt-6.3-astra")
+                self.assertEqual(profiles_by_id["paseo_eng_worker_claude"]["model"], "gemini-4-carbon")
                 self.assertEqual(profiles_by_id["paseo_eng_coordinator"]["model"], "gemini-4-carbon")
                 self.assertEqual(profiles_by_id["paseo_eng_coordinator"]["thinkingOptionId"], "high")
                 self.assertEqual(profiles_by_id["paseo_eng_reviewer_gemini"]["model"], "gemini-4-neon")
@@ -712,8 +722,7 @@ class RepoValidationTest(unittest.TestCase):
             "paseo_eng_coordinator": ("gemini-4-carbon", "high"),
             "paseo_eng_triage": ("gemini-4-carbon", "high"),
             "paseo_eng_explorer": ("gemini-4-carbon", "high"),
-            "paseo_eng_redteam_claude": ("claude-opus-5-5", "high"),
-            "paseo_eng_worker_claude": ("claude-opus-5-5", "high"),
+            "paseo_eng_worker_claude": ("gemini-4-carbon", "high"),
             "paseo_eng_reviewer_gemini": ("gemini-4-neon", "xhigh"),
         }
         manifests = [
@@ -729,6 +738,15 @@ class RepoValidationTest(unittest.TestCase):
                 raw = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
                 data = json.loads(raw)
                 self.assertEqual(raw, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+                codex = {p["id"]: (p["model"], p["thinkingOptionId"]) for p in data[key] if p["provider"] == "codex"}
+                self.assertEqual(codex, {
+                    "paseo_eng_redteam_claude": ("gpt-6.3-astra", "xhigh"),
+                    "paseo_eng_worker_codex": ("gpt-6.3-astra", "high"),
+                    "paseo_eng_reviewer_codex": ("gpt-6.3-astra", "xhigh"),
+                })
+                for profile in data[key]:
+                    self.assertNotRegex(" ".join(profile[k] for k in ("provider", "model", "name", "notes")),
+                                        r"(?i)claude|anthropic|opus|sonnet|haiku")
                 ag_entries = [p for p in data[key] if p.get("provider") == "antigravity"]
                 self.assertEqual(len(ag_entries), len(expected_antigravity))
                 seen: dict[str, tuple[str, str]] = {}

@@ -1,37 +1,35 @@
-# Gear 3 · Explore & Spike (0 → 1: Multi-Agent Recon, Pre-Mortem & Isolated PoC)
+# Gear 3 · Explore & Spike (0 → 1)
 
-Use when exploring a new technical direction, introducing a novel mechanism/algorithm, evaluating competing architectures, or testing unproven hypotheses on real workloads. Core principle: **orchestrate Paseo roles to spend 10% effort on outward/inward recon, cross-model pre-mortem, an isolated throwaway PoC, and mandatory cross-model data audit before invoking heavy Gear 2 production gates**.
+Use for new directions and unproven hypotheses. Test the smallest viable hypothesis before committing to Gear 2 production.
 
-Before creating any local child, follow [Registration](child-ledger.md#registration). Use the same ledger throughout.
+## Step 1 · Compare External and Internal Evidence
 
-## Step 1 · External × Internal Recon (2 Paseo `[Explorer]` Read-Only Sessions)
+The Coordinator follows [§3](../SKILL.md) with `--gear 3` and gathers both kinds of evidence in the same primary session without delegation. Record only the actual Coordinator model with `record-explore --author-models <provider/model> --summary <text>` (`TRIAGED` → `RECON_DONE`).
 
-Follow [§3](../SKILL.md) with `--gear 3`, then launch two complementary read-only Paseo Explorer sessions in parallel when capacity permits (reserving ≥1 distinct model family for Red-Team) and log them with `record-explore --author-models <csv> --summary <text>` (`TRIAGED` → `RECON_DONE`):
-
-- **`[Explorer-Outward]` · External Landscape Survey**:
+- **External landscape**
   - Survey 2–4 representative approaches across production systems, open-source tools, protocols, or literature.
   - Strip marketing claims: extract **core assumptions, structural ceilings (what it fundamentally cannot solve), known engineering failure modes, and maintenance cost**.
-- **`[Explorer-Inward]` · Internal Workload & Substrate Audit**:
+- **Internal workload and constraints**
   - Extract **3–5 representative hard pain-point samples** from real repository workloads (never toy examples).
   - Map host extension points, input shapes, and hard CPU/RAM/latency budgets.
 
 ## Step 2 · Cross-Model Red-Team Pre-Mortem (Paseo `[Red-Team]` Read-Only Session)
 
-Launch **read-only `[Red-Team]` session(s) from a different model family than `[Explorer]`** and record them with `record-redteam --model <provider/model> --summary <text>` (`RECON_DONE` → `PREMORTEM_DONE`; the Gatekeeper rejects a Red-Team model from the same family as the explorers unless a verified `--single-family-host` applies):
+For research alone return the recommendation before this step. Only after a decision and implementation authorization for the spike, follow [Registration](child-ledger.md#registration) for each local child. Have an independent read-only Red-Team from the other family challenge the direction. Record its evidence with `record-redteam --model <provider/model> --summary <text>` (`RECON_DONE` → `PREMORTEM_DONE`).
 
 - **Framing**: *"Assume this direction failed and was abandoned 6 months from now—what killed it?"*
-- Collide each external route from `[Explorer-Outward]` against the real hard samples and substrate constraints from `[Explorer-Inward]`, pruning paper-pretty mismatches down to 1–2 falsifiable candidates.
+- Test external routes against real samples and constraints. Keep 1–2 falsifiable candidates. If the premise fails, return to the original Coordinator for reassessment.
 
 ## Step 3 · Checkpoint 1: Lock the Minimal Falsifiable Spike Contract
 
 Present a concise **Direction Matrix & Spike Proposal** and **pause for Checkpoint 1**:
 
 - Pick 1 (or 2) routes to prototype;
-- Lock the **Spike Contract**: (1) single core hypothesis under test; (2) exact real hard samples; (3) quantitative/qualitative **Go** vs. **Kill** thresholds. *(Conclude here if the user requested research only.)* Record the ruling with `python3 <skill-dir>/scripts/flow.py --task-id <task-id> align --slices <spike-slice> --spike-hypothesis <h> --spike-samples <s> --go-criteria <g>` (`PREMORTEM_DONE` → `EXECUTION_READY`); all three contract fields must be non-empty.
+- Lock the **Spike Contract**: (1) single core hypothesis under test; (2) exact real hard samples; (3) quantitative/qualitative **Go** vs. **Kill** thresholds. Record the ruling with `python3 <skill-dir>/scripts/flow.py --task-id <task-id> align --slices <spike-slice> --spike-hypothesis <h> --spike-samples <s> --go-criteria <g>` (`PREMORTEM_DONE` → `EXECUTION_READY`); all three contract fields must be non-empty.
 
 ## Step 4 · Isolated Managed Worktree Throwaway PoC + Mandatory Cross-Model Data Audit
 
-- Follow [§4.3 steps 1–3](../SKILL.md#43-the-five-steps) with `isolate --slice <spike-slice> --branch spike/<topic> --kind spike` per aligned route. Use two parallel slices with isolated caches for A/B comparisons.
+- Follow [§4.3 steps 1–3](../SKILL.md#43-the-five-steps) with `isolate --slice <spike-slice> --branch spike/<topic> --kind spike` per aligned route. Use separate slices with isolated caches for A/B comparisons.
 - **Skip production polish, enforce mandatory cross-model data audit**:
   - Skip broad edge-case polish and style ceremony to reach real signal fast and commit on the spike branch;
   - **Never fake signal**: no hardcoded sample answers, synthetic stubs, or cherry-picked easy inputs. Once `[Worker]` finishes, the Coordinator **must launch a cross-model-family read-only `[Reviewer-Audit]`** to verify the spike contains no hardcoded shortcuts, the main checkout still matches its snapshot, and raw logs/latency/memory/hit metrics are genuine. After [local child registration](child-ledger.md#registration), gate the audit before requesting the review with `enter-review --slice <spike-slice> --reviewer-model <provider/model> --lens audit [--reviewer-agent-id <id>]` (clean, committed worktree and a family different from the `[Worker]`'s) and record the outcome with `record-review --slice <spike-slice> --verdict PASS|BLOCKING --blockers <n> --lens audit`; a `PASS` moves the slice to `SPIKE_AUDITED`.

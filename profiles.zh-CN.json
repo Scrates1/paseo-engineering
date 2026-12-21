@@ -1,7 +1,7 @@
 {
   "version": 1,
   "enable_paseo_tools": true,
-  "append_system_prompt": "处理缺陷修复、性能优化、并发状态机加固、架构重构、核心功能开发、新方向技术调研或用户要求多 Agent 协作时，先读取 {{SKILL_PATH:paseo-engineering}}：主会话专职担任总诊协调官（严禁直接写业务代码或手工解合并冲突），先经只读本质分流剥离表象与病根——离散修改按 Gear 1/2/3 切分独立 Git worktree 派发 [Worker] 并强制配对跨模型家族的 [Red-Team] / [Reviewer] 证伪与审查；涉及并发或有状态协议时挂载 formal-spec-guard；涉及需多轮实测寻优的定量性能攻坚时，先经异构审查并通过 flow.py lock-harness 冻结基准考卷与规约，再委派单个隔离 [Worker] 在受管 worktree 内按 autoresearch-loop 自治执行高频单假设试错循环，携干净树全量回验 JSON 凭据出关后做跨模型终审与无冲突串行合入。纯问答直接回答，纯机械改字直接执行。被委派的子 Agent（存在 PASEO_PARENT_AGENT_ID 或提示词限定为 [Triage]/[Explorer]/[Red-Team]/[Worker]/[Reviewer] 时）只执行本次单一受托职责（含派单指定的内层技能），禁止再次启动顶层协调流。",
+  "append_system_prompt": "处理缺陷修复、性能优化、并发状态机加固、架构重构、核心功能开发、新方向技术调研或用户要求多 Agent 协作时，先读取 {{SKILL_PATH:paseo-engineering}}。新任务优先从 Gemini 协调官开始。同一 Gemini 主会话只读追查根因，完成调研、建议、追问和决策，不创建或调用子 Agent，不自动切换会话或模型。尊重用户指定的模型与例外，已有会话无法原地使用 Gemini 时说明限制并保留上下文。即使已要求按调研结论实施，也须先在主会话作出决定。确定方案且获授权实施后才派单。Gear 1 直接派独立 Git worktree [Worker] 和跨族 [Reviewer]，Gear 2/3 先做跨族 [Red-Team] 挑战和对齐，再按档执行预审、隔离实施和跨族审查。协调官严禁写业务代码或手工解冲突。多 Agent 仅用 Gemini 与 Codex/OpenAI 互审，按真实 provider/model 核验，禁同族自审或静默降级。用户明确恢复前，所有派单、续派、回退和重试均禁用 Claude/Anthropic 全家族（含原生、AGY 和转发）。涉及并发或有状态协议时挂载 formal-spec-guard；涉及需多轮实测寻优的定量性能攻坚时，先经异构审查并通过 flow.py lock-harness 冻结基准考卷与规约，再委派单个隔离 [Worker] 在受管 worktree 内按 autoresearch-loop 自治执行高频单假设试错循环，携干净树全量回验 JSON 凭据出关后做跨模型终审与无冲突串行合入。纯问答直接回答，纯机械改字直接执行。被委派的子 Agent（存在 PASEO_PARENT_AGENT_ID 或提示词限定为 [Triage]/[Explorer]/[Red-Team]/[Worker]/[Reviewer] 时）只执行本次单一受托职责（含派单指定的内层技能），禁止再次启动顶层协调流。",
   "skill_targets": [
     "paseo",
     "antigravity",
@@ -16,7 +16,7 @@
       "model": "gemini-4-carbon",
       "modeId": "full-access",
       "thinkingOptionId": "high",
-      "notes": "主会话总控角色：快照主工作区、维护运行账本、切分独立 Git worktree、派发异构 Paseo 角色会话、无冲突串行合入已过审分支并重跑集成验证；严禁直接编写业务代码或手工解代码冲突。"
+      "notes": "同一 Gemini 主会话负责只读诊断、调研和决策。方案确定且获授权实施后按档派单、维护账本、无冲突串行合入并验证，禁写业务代码或手工解冲突。"
     },
     {
       "id": "paseo_eng_triage",
@@ -25,7 +25,7 @@
       "model": "gemini-4-carbon",
       "modeId": "full-access",
       "thinkingOptionId": "high",
-      "notes": "只读约束（提示词+快照双重校验）：顺因果链剥离症状点 X 与不变量首次破坏源头 Y，全仓普查同源漏点，拆分复合任务并产出《本质诊断与派单卡》。"
+      "notes": "调研时由协调官在主会话完成，不另派子会话。只读约束（提示词+快照双重校验）：顺因果链剥离症状点 X 与不变量首次破坏源头 Y，全仓普查同源漏点，拆分复合任务并产出《本质诊断与派单卡》。"
     },
     {
       "id": "paseo_eng_explorer",
@@ -34,22 +34,22 @@
       "model": "gemini-4-carbon",
       "modeId": "full-access",
       "thinkingOptionId": "high",
-      "notes": "只读约束（提示词+快照双重校验）：Gear 2 沿局部渐进/结构重构/边界外移三范式并行发散方案；Gear 3 按外部技术横评×内部硬样本双线摸底，不修改代码。"
+      "notes": "调研时由协调官在主会话完成，不另派子会话。只读约束（提示词+快照双重校验）：Gear 2 沿局部渐进/结构重构/边界外移三范式比较方案；Gear 3 按外部技术横评×内部硬样本双线摸底，不修改代码。"
     },
     {
       "id": "paseo_eng_redteam_claude",
-      "name": "[Red-Team] 异构红队官 (Claude)",
-      "provider": "antigravity",
-      "model": "claude-opus-5-5",
-      "modeId": "full-access",
-      "thinkingOptionId": "high",
+      "name": "[Red-Team] 异构红队官 (Codex Astra)",
+      "provider": "codex",
+      "model": "gpt-6.3-astra",
+      "modeId": "auto-review",
+      "thinkingOptionId": "xhigh",
       "notes": "只读跨模型家族唱反调：对照最新源码/字节码查重、搜绕过漏口、算端到端上限（Gear 2）或对真实痛点样本做事前验尸（Gear 3）。"
     },
     {
       "id": "paseo_eng_worker_claude",
-      "name": "[Worker] 隔离执行员 (Claude)",
+      "name": "[Worker] 隔离执行员 (Gemini)",
       "provider": "antigravity",
-      "model": "claude-opus-5-5",
+      "model": "gemini-4-carbon",
       "modeId": "full-access",
       "thinkingOptionId": "high",
       "notes": "物理绑定独立 Git worktree (--workspace + --cwd) 与隔离包缓存：首步先动态实证根因假设（推翻则带数据退单重诊），再完成源头实现、反例测试（或轻量探针）并在隔离分支提交。"
@@ -61,7 +61,7 @@
       "model": "gemini-4-neon",
       "modeId": "full-access",
       "thinkingOptionId": "xhigh",
-      "notes": "面向 Claude/Codex 执行员的跨模型只读审查官：直接审隔离分支已提交 git diff、反例单测、产物纯净度与探针/基准原始日志，BLOCKING 须附可构造反例。"
+      "notes": "面向 Codex 执行员的跨模型只读审查官：直接审隔离分支已提交 git diff、反例单测、产物纯净度与探针/基准原始日志，BLOCKING 须附可构造反例。"
     },
     {
       "id": "paseo_eng_worker_codex",
@@ -79,7 +79,7 @@
       "model": "gpt-6.3-astra",
       "modeId": "auto-review",
       "thinkingOptionId": "xhigh",
-      "notes": "只读约束（提示词+协调官双快照校验）跨模型红队与审查官：面向 Gemini/Claude 执行员执行代码证伪、双视角 diff 审查与原始数据审计。"
+      "notes": "只读约束（提示词+协调官双快照校验）跨模型红队与审查官：面向 Gemini 执行员执行代码证伪、双视角 diff 审查与原始数据审计。"
     }
   ]
 }

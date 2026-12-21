@@ -1309,6 +1309,27 @@ class PaseoBackendTest(FlowTestBase):
         self.assertEqual(set(probed), {"codex"})
 
 
+class CoordinatorDiscoveryTest(FlowTestBase):
+    def test_single_author_requires_independent_challenge(self) -> None:
+        profiles = json.loads((REPO_ROOT / "profiles.json").read_text(encoding="utf-8"))["profiles"]
+        models = {p["id"]: p["provider"] + "/" + p["model"] for p in profiles}
+        author = models["paseo_eng_coordinator"]
+        for gear, ready in (("2", "FALSIFIED"), ("3", "PREMORTEM_DONE")):
+            with self.subTest(gear=gear):
+                self.run_dir = self.tmp / ("gear-" + gear)
+                self.flow("init", "--repo", str(self.repo))
+                self.flow("triage", "--symptom", "slow reads", "--root", "repeated scans", "--gear", gear)
+                self.flow("record-explore", "--author-models", author, "--summary", "index vs batching")
+                self.assertEqual(self.state()["explore"]["models"], [author])
+                self.assertFalse(self.state().get("agents"))
+                self.reject("align", "--slices", "a", contains=ready)
+                self.reject("record-redteam", "--model", models["paseo_eng_reviewer_gemini"],
+                            "--summary", "same family", contains="heterogeneous")
+                self.flow("record-redteam", "--model", models["paseo_eng_redteam_claude"],
+                          "--summary", "index invalidated on each write")
+                self.assertEqual(self.state()["state"], ready)
+
+
 class GearTwoFlowTest(FlowTestBase):
     def test_gear2_two_slices_dual_lens_conflict_rebase_and_rereview(self) -> None:
         self.gear2_ready()
