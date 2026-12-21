@@ -693,6 +693,32 @@ class RepoValidationTest(unittest.TestCase):
         self.assertTrue(insp["workflows"]["hasSlsaProvenance"])
         self.assertEqual(insp["workflows"]["unpinnedActionCount"], 0)
 
+    def test_research_delegation_policy(self) -> None:
+        skill = REPO_ROOT / "skills" / "paseo-engineering"
+        policy = (skill / "SKILL.md").read_text(encoding="utf-8")
+        self.assertRegex(policy, r"work alone or delegate .*read-only.*Explorer")
+        self.assertNotRegex(policy, r"Do not create or call any child during research|Dispatch only after")
+        for mode in ("mode-deep-solve", "mode-explore-spike"):
+            text = (skill / "references" / (mode + ".md")).read_text(encoding="utf-8")
+            self.assertRegex(text, r"actual design authors.*record-explore --author-models")
+            self.assertNotRegex(text, r"without delegation|sole author|only the actual Coordinator")
+
+        for suffix, choice, ban in (
+            ("", "work alone or delegate", "Never create or call a child|Dispatch only after|without delegation"),
+            (".zh-CN", "自行调研或委派", "不创建或调用子|实施后才派单|不另派子会话"),
+        ):
+            with self.subTest(locale=suffix):
+                fleet = json.loads((REPO_ROOT / f"profiles{suffix}.json").read_text(encoding="utf-8"))
+                prompt = fleet["append_system_prompt"]
+                self.assertIn(choice, prompt)
+                self.assertIn("[Explorer]", prompt.split("Gear 1")[0])
+                self.assertNotRegex(prompt + " ".join(p["notes"] for p in fleet["profiles"]), ban)
+                readme = (REPO_ROOT / f"README{suffix}.md").read_text(encoding="utf-8")
+                self.assertNotRegex(readme, r"primary session without children|不提前调用子会话|single-session discovery|主会话探源")
+                diagram = readme.split("sequenceDiagram", 1)[1].split("```", 1)[0]
+                self.assertRegex(diagram, r"opt .*Explorer")
+                self.assertLess(diagram.index("Explorer-->>Coord"), diagram.index("record-explore"))
+
     def test_cross_locale_profiles_key_set_technical_fields_and_skill_path_parity(self) -> None:
         en = json.loads((REPO_ROOT / "profiles.json").read_text(encoding="utf-8"))
         zh = json.loads((REPO_ROOT / "profiles.zh-CN.json").read_text(encoding="utf-8"))

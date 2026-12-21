@@ -25,20 +25,22 @@
 
 4. **只写在提示词里的规则，赶进度时必被跳过**：Worker 自己“审”自己、审批通过后偷偷追加提交、带着未清零的 blocker 合入。
 
-新任务优先从 **Gemini 协调官**开始。调研、建议、追问和决策全程留在同一主会话，即使已要求按结论实施，也不提前调用子会话。尊重用户指定的模型，无法原地使用 Gemini 时说明限制，保留原会话。方案确定且实施获授权后才按档派单，证据推翻结论时回原主会话重判。
+默认由**Gemini 协调官**在同一主会话持续负责调研和讨论。协调官可按需自行调研或委派 [Explorer] 独立只读取证，无需另行征求同意。主会话负责核验和整合证据、跟进追问并作出最终判断。复用已有证据，避免不必要的切换。尊重用户的模型偏好，无法原地使用 Gemini 时说明限制和实际模型，保留上下文。
+
+仅需建议时给出建议即止。方案确定且获授权实施后才进入实施流程。新证据推翻结论时，由主会话重新判断。
 
 ---
 
 ## 六大 Agent 角色职责与权限红线
 
-协调官在主会话完成分流与探路，保留相应档案以兼容既有配置。只有 Worker 编写业务代码。
+即使只做调研，也要登记本地 Explorer，记录结果或失败后按台账清理。`record-explore` 只记实际方案作者，单纯查证者不列为作者。为跨族红队保留一个未参与设计的模型家族。只有 Worker 编写业务代码。
 
 | 角色代号 | 核心功能（干什么） | 工作区与读写红线（严禁干什么） | 输入原件 → 交付产物 | 跨模型家族制衡规则 |
 | :--- | :--- | :--- | :--- | :--- |
 | **`Coordinator`<br>总诊协调官** *(主会话)* | 识别意图、对主工作区做状态快照（`MAIN_DIFF_HASH`）、驱动守门员 `scripts/flow.py` 并维护其磁盘 `state.json` + `status.md` 账本、切分 Paseo 受管 worktree、派发与回收 Paseo 子会话、执行**无冲突**串行合入并重跑集成验证 | 主工作区只读锚定与无冲突合入；**严禁直接编写业务代码或亲手解合并冲突** | 用户诉求 → 角色派单指令、合入代码与最终验证报告 | 当前主会话模型 |
 | **`[Triage]`<br>本质分流官** | 顺因果链从**症状点 `X`** 逆向追到**不变量首次破坏源头 `Y`**，全仓普查同源漏点，拆分复合问题，定档并指定专项卡 | **只读约束**（提示词+`MAIN_DIFF_HASH` 双重核验；禁改代码、禁在主目录跑产生副产物的构建） | 报错栈/日志/现象 → **《本质诊断与派单卡》**（含禁贴膏药红线） | 主会话 |
-| **`[Explorer]`<br>正交探路与调研员** | **Gear 2**：沿*局部渐进 / 结构重构 / 边界外移*三正交范式发散方案；<br>**Gear 3**：按*外部路线横评 × 内部真实硬样本*双线摸底 | **只读约束** | 已锚定的事实与不变量 → 候选方案集或技术路线横评表 | 主会话 |
-| **`[Red-Team]`<br>异构红队证伪官** | 对照最新源码/字节码专门**证伪主会话的方案**（查主干重复、搜隐藏绕过入口、算端到端真上限），或对真实硬样本做**事前验尸** | **只读约束** | 候选方案 + 原始代码路径 → 可构造反例清单与淘汰裁决 | **强制与被审候选方案的实际作者不同模型家族** |
+| **`[Explorer]`**<br>正交探路与调研员 | 查资料或对照源码。Gear 2 比较局部渐进、结构重构和边界外移三种方案，Gear 3 对照外部路线与内部真实样本。 | **只读约束** | 调研问题 → 证据或候选方案 | 主会话或受委派的 Explorer |
+| **`[Red-Team]`<br>异构红队证伪官** | 对照最新源码/字节码专门**证伪候选方案**（查主干重复、搜隐藏绕过入口、算端到端真上限），或对真实硬样本做**事前验尸** | **只读约束** | 候选方案 + 原始代码路径 → 可构造反例清单与淘汰裁决 | **强制与被审候选方案的实际作者不同模型家族** |
 | **`[Worker]`<br>隔离执行员** | `1 Worker = 1 独立分支 = 1 独立 Worktree`；首步先动态实证根因假设（**推翻假设有权带数据退单重诊**），再完成源头修复 + 反例单测（或轻量 PoC 探针）并在隔离分支完成提交 | **仅限在受管 worktree（`--workspace <id> --cwd <wt>`）与隔离本地包缓存内读写**；禁碰主工作区、禁写全局缓存、禁 `git push` | 派单卡 + 独立 worktree → 干净的隔离分支提交（commits）、反例测试与原始日志 | 按任务复杂度选强编码 / 强推理模型 |
 | **`[Reviewer]`<br>双视角异构审查与审计官** | 负责方案双预审、对隔离分支已提交 `git diff <SLICE_BASE>...HEAD` 做双后审（*视角 A 审语义/并发/退化守恒 · 视角 B 审反例覆盖/产物纯净度*）及探针/基准原始数据强制终审 | **只读约束**（提示词+主工作区/隔离树双快照核验；直接读取隔离分支原件、diff 与日志，禁听摘要） | 已提交分支 diff + 原始测试/基准日志 → `PASS` 或附反例证据的 `BLOCKING` | **强制与对应 `[Worker]` 不同模型家族** |
 
@@ -92,16 +94,27 @@ sequenceDiagram
     actor User as 用户
     participant Coord as Coordinator（主工作区只读锚点）
     participant Gate as 守门员（scripts/flow.py）
+    participant Explorer as [Explorer]
     participant Red as [Red-Team]
     participant Worker as [Worker]（模型家族 A<br/>受管 Worktree）
     participant Rev as [Reviewer]（模型家族 B<br/>跨模型只读审查）
 
     User->>Coord: 提出缺陷 / 性能瓶颈 / 重构 / 新方向诉求
-    Coord->>Gate: init + triage（症状点 X、源头 Y、档位）
-    Coord->>Coord: 主会话只读调研并决策
+    opt 按需委派 Explorer 独立查证
+        Coord->>Gate: 按需 init
+        Coord->>Explorer: 只读取证
+        Coord->>Gate: register-agent
+        Explorer-->>Coord: 结果或失败
+        Coord->>Gate: 无需续聊时带证据 finish-agent
+    end
+    Coord->>Coord: 主会话核验证据并决策
+    break 仅需建议
+        Coord-->>User: 返回建议
+    end
     Note over Coord: 仅在获授权实施后继续
+    Coord->>Gate: 按需 init + triage（症状点 X、源头 Y、档位）
     opt Gear 2 或 Gear 3
-        Coord->>Gate: record-explore (真实作者)
+        Coord->>Gate: record-explore（实际方案作者）
         Coord->>Red: 跨族挑战
         Red-->>Coord: 证据
         Coord->>Gate: record-redteam
@@ -143,8 +156,8 @@ sequenceDiagram
 | **总控路由与隔离底座** | [`SKILL.md`](skills/paseo-engineering/SKILL.md) | 六角色权责红线、跨模型家族强制配对、Stage 00 只读分流、Gear 1 双人快修、守门员子命令地图及五步受管 worktree 闭环。 |
 | **守门员状态机** | `scripts/flow.py` *（位于已安装的技能目录内）* | 原子 `state.json` + `status.md` 账本、6 道确定性代码门禁、Paseo 原生 `isolate`（可回退 `git worktree`）、受边界约束的 `--re-triage` / `--user-override`。 |
 | [本地子会话台账](skills/paseo-engineering/SKILL.md#44-local-paseo-child-ledger) | `register-agent` · `finish-agent` · `retry-cleanup` | 登记本地 Paseo 直接派出的子会话。无子会话时纯 Git 流程仍可离线运行。Worker 和 Reviewer 保留到最终验收或明确终止。用 `status --json` 查看保留原因。 |
-| **Gear 2 深度攻坚 (`1 → N`)** | [`mode-deep-solve.md`](skills/paseo-engineering/references/mode-deep-solve.md) | 主会话比较三种方案、`[Red-Team]` 代码证伪、双视角预审/后审闭环与未达标干净丢弃。 |
-| **Gear 3 探索立项 (`0 → 1`)** | [`mode-explore-spike.md`](skills/paseo-engineering/references/mode-explore-spike.md) | 主会话对照内外证据、事前验尸、Spike 契约、强制异构探针数据审计及 Go → Gear 2 衔接。 |
+| **Gear 2 深度攻坚 (`1 → N`)** | [`mode-deep-solve.md`](skills/paseo-engineering/references/mode-deep-solve.md) | 比较三种方案、`[Red-Team]` 代码证伪、双视角预审/后审闭环与未达标干净丢弃。 |
+| **Gear 3 探索立项 (`0 → 1`)** | [`mode-explore-spike.md`](skills/paseo-engineering/references/mode-explore-spike.md) | 对照内外证据、事前验尸、Spike 契约、强制异构探针数据审计及 Go → Gear 2 衔接。 |
 | **性能专项硬约束卡** | [`lens-performance.md`](skills/paseo-engineering/references/lens-performance.md) | 端到端真分母与 Amdahl `<5%` 淘汰线、缓存失效完备性证明、运行包条目级 SHA 比对、绑核/互斥锁计时、输出与降级多重集零漂移。 |
 | **缺陷与精度专项卡** | [`lens-bug-precision.md`](skills/paseo-engineering/references/lens-bug-precision.md) | 红绿最小复现先行、源头不变量修复（严禁下游判空掩盖）、全仓同源普查、正反双向回归（防修漏报引误报）。 |
 | **重构与架构专项卡** | [`lens-refactor-arch.md`](skills/paseo-engineering/references/lens-refactor-arch.md) | 反射/SPI/外部契约全盘点、单轨收敛清理旧轨（防永久双轨泥潭）、可观察行为快照等价。 |
@@ -223,7 +236,7 @@ python3 scripts/install.py --lang zh-CN --skills repo-hardening,oss-showcase,rel
 | :--- | :--- |
 | 只做调研 | *“比较替代方案，说明什么证据能推翻你的建议，先不实施。”* |
 | 夜间挂机全自动跑到底 | *“选通过红队反证的最优根源方案，直接全自动推进到底”* |
-| 看似小事但怀疑水深，强制深度会诊 | *“别打补丁，按 Gear 2 主会话探源和异构审查来做”* |
+| 看似小事但怀疑水深，强制深度会诊 | *“按 Gear 2 追查根因并进行异构审查。”* |
 | 重启或配额切换后断点续跑 | *“执行 `flow.py status` / 读一下运行账本（`status.md`）继续刚才的任务”* |
 | 冻结考卷跑多轮定量性能极限冲刺 | *“先审并 `lock-harness` 锁定 `Probe/Full` 压测靶场，再让单 Worker 用 `autoresearch-loop` 跑 15 轮优化”* |
 | 给多线程池/状态机加 1 秒形式化验证 | *“用 `formal-spec-guard` 补齐 `.tla` 安全性/活性检查、反向变异自检与单测 JSON 轨迹核对”* |
