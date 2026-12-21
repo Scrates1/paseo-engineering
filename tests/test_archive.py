@@ -121,6 +121,16 @@ class ArchiveTests(test_flow.FlowTestBase):
         self.command("retry-cleanup")
         self.assertEqual(self.calls(), [])
 
+    def test_research_only_explorer_needs_no_implementation_slice(self):
+        self.command(*self.init)
+        explorer = self.child("Explorer")
+        self.register(explorer)
+        self.command("finish-agent", "--agent-id", explorer["id"], "--no-reuse",
+                     "--evidence", "Checked upstream source against the current branch")
+        self.assertEqual([call[1] for call in self.calls("archive")], [explorer["id"]])
+        self.assertEqual(self.ledger()["state"], "INIT")
+        self.assertFalse(self.ledger()["slices"])
+
     def test_binding_and_retention(self):
         self.ready()
         child = self.child("Explorer")

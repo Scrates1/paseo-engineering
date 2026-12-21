@@ -10,7 +10,7 @@ The Coordinator follows [§3](../SKILL.md) with `--gear 2`. On escalation resume
 
 ### Step 2 · Compare Three Designs
 
-In the same primary session examine all three perspectives without delegation. Use the actual Coordinator model as the sole author in `record-explore --author-models <provider/model> --summary <text>` (`TRIAGED` → `EXPLORED`).
+The Coordinator compares all three perspectives using verified findings, including any [Explorer] evidence. For authorized work, record the actual design authors with `record-explore --author-models <csv> --summary <text>` (`TRIAGED` → `EXPLORED`).
 
 - **Paradigm A · Incremental / Local**: Smallest blast radius using existing hooks; lowest risk, bounded ceiling.
 - **Paradigm B · Structural / Model**: Reshape data structures, indexes, state machines, or abstractions to eliminate an entire failure class.
@@ -18,7 +18,7 @@ In the same primary session examine all three perspectives without delegation. U
 
 ### Step 3 · Cross-Model Red-Team Falsification (Paseo `[Red-Team]` Read-Only Session)
 
-Stop before this step for research or advice. Only after a decision and implementation authorization, follow [Registration](child-ledger.md#registration) for each local child. Give an independent read-only Red-Team from the other family the designs and live sources. Record its evidence with `record-redteam --model <provider/model> --summary <text>` (`EXPLORED` → `FALSIFIED`).
+For advice alone, stop with the recommendation. Once the Coordinator has decided and the user has authorized implementation, follow [Registration](child-ledger.md#registration) for the Red-Team. Give an independent read-only Red-Team from the other family the designs and live sources. Record its evidence with `record-redteam --model <provider/model> --summary <text>` (`EXPLORED` → `FALSIFIED`).
 
 1. **Premise & Duplication Audit**: Do assumed invariants hold in current code? Does `main`/`develop` already implement part of this or conflict with it?
 2. **Bypass & Counterexample Hunt**: Search repo-wide for unguarded entry points, lock-order inversions, cache invalidation gaps, exception/degradation swallowing, or missing-dependency (`Phantom` / unresolved symbol) traps.

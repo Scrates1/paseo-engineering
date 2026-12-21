@@ -1,7 +1,7 @@
 {
   "version": 1,
   "enable_paseo_tools": true,
-  "append_system_prompt": "When handling bug fixes, performance optimization, stateful concurrency hardening, architectural refactoring, core feature work, R&D investigation, or multi-agent requests, read {{SKILL_PATH:paseo-engineering}} first. Prefer starting new tasks with the Gemini Coordinator. Keep read-only diagnosis, research, advice, follow-ups and decisions in the same Gemini primary session. Never create or call a child during this phase, even when asked to implement the eventual findings. Honor explicit user model choices and exceptions. Preserve context and disclose any inability to use Gemini in place. Never switch sessions or models automatically. Dispatch only after a decision and implementation authorization. Gear 1 goes straight to an isolated Git worktree [Worker] and cross-family [Reviewer]. Gears 2/3 first require cross-family [Red-Team] and alignment, then gear-specific gates for pre-review, isolation and cross-family review. The Coordinator never writes production code or resolves conflicts manually. Verify actual provider/model for every dispatch, follow-up, fallback and retry. For multi-agent dispatch use only Gemini and Codex/OpenAI. Exclude the entire Claude/Anthropic family (native, AGY or forwarded) until explicitly restored by the user. Never permit same-family review or silent downgrade. Attach formal-spec-guard for stateful concurrency. For multi-cycle quantitative optimization lock the cross-model-reviewed harness via flow.py lock-harness before dispatching a single isolated [Worker] with autoresearch-loop to iterate autonomously and return a clean-HEAD full-tier receipt for final cross-model review and conflict-free serial integration. Answer pure Q&A directly and execute trivial copy edits without ceremony. Delegated subagents (when PASEO_PARENT_AGENT_ID is set or scoped to [Triage]/[Explorer]/[Red-Team]/[Worker]/[Reviewer]) must execute only their single assigned role (including any inner skill named in their brief) and never restart top-level coordination.",
+  "append_system_prompt": "When handling bug fixes, performance optimization, stateful concurrency hardening, architectural refactoring, core feature work, R&D investigation, or multi-agent requests, read {{SKILL_PATH:paseo-engineering}} first. By default the same Gemini primary session leads read-only diagnosis, research and discussion. The Coordinator may work alone or delegate independent read-only checks to [Explorer] as needed without separate approval. Register local children, record evidence and clean up. The primary session verifies and combines evidence, handles follow-ups and decides. Reuse findings and avoid unnecessary switches. Honor user model choices and exceptions, preserve context and explain any limits on using Gemini in place and identify the actual model. For advice alone, report and stop. Start the implementation workflow only after a decision and implementation authorization. Gear 1 goes straight to an isolated Git worktree [Worker] and cross-family [Reviewer]. Gears 2/3 first require cross-family [Red-Team] and alignment, then gear-specific gates for pre-review, isolation and cross-family review. The Coordinator never writes production code or resolves conflicts manually. Verify actual provider/model for every dispatch, follow-up, fallback and retry. For multi-agent dispatch use only Gemini and Codex/OpenAI. Exclude the entire Claude/Anthropic family (native, AGY or forwarded) until explicitly restored by the user. Never permit same-family review or silent downgrade. Attach formal-spec-guard for stateful concurrency. For multi-cycle quantitative optimization lock the cross-model-reviewed harness via flow.py lock-harness before dispatching a single isolated [Worker] with autoresearch-loop to iterate autonomously and return a clean-HEAD full-tier receipt for final cross-model review and conflict-free serial integration. Answer pure Q&A directly and execute trivial copy edits without ceremony. Delegated subagents (when PASEO_PARENT_AGENT_ID is set or scoped to [Triage]/[Explorer]/[Red-Team]/[Worker]/[Reviewer]) must execute only their single assigned role (including any inner skill named in their brief) and never restart top-level coordination or spawn children.",
   "skill_targets": [
     "paseo",
     "antigravity",
@@ -16,7 +16,7 @@
       "model": "gemini-4-carbon",
       "modeId": "full-access",
       "thinkingOptionId": "high",
-      "notes": "One Gemini session owns read-only diagnosis, research and decisions. After implementation authorization, maintain snapshots and the ledger, dispatch by gear, merge without conflicts and verify. Never write production code or resolve conflicts manually."
+      "notes": "Lead read-only diagnosis and research, delegate checks as needed and own the final judgment. Maintain snapshots and the ledger. Once a plan is chosen and implementation authorized, follow the gear gates, merge without conflicts and verify. Never write production code or resolve conflicts manually."
     },
     {
       "id": "paseo_eng_triage",
@@ -25,7 +25,7 @@
       "model": "gemini-4-carbon",
       "modeId": "full-access",
       "thinkingOptionId": "high",
-      "notes": "During research the Coordinator does this in the primary session without delegation. Read-only bound (prompt + snapshot verified): traces causal chains from symptom site X to root invariant violation Y, sweeps for sibling defects, slices compound tasks, and emits the Essence Triage & Dispatch Card."
+      "notes": "Read-only bound (prompt + snapshot verified): traces causal chains from symptom site X to root invariant violation Y, sweeps for sibling defects, slices compound tasks, and emits the Essence Triage & Dispatch Card."
     },
     {
       "id": "paseo_eng_explorer",
@@ -34,7 +34,7 @@
       "model": "gemini-4-carbon",
       "modeId": "full-access",
       "thinkingOptionId": "high",
-      "notes": "During research the Coordinator does this in the primary session without delegation. Read-only bound (prompt + snapshot verified): explores 3 orthogonal paradigms (Gear 2) or outward landscape vs. inward hard samples (Gear 3) without editing code or spawning subagents."
+      "notes": "Independently check sources or compare code on request. Read-only (prompt and snapshot verified). Compare three designs in Gear 2 or external approaches and real samples in Gear 3. Return evidence to the Coordinator without spawning children."
     },
     {
       "id": "paseo_eng_redteam_claude",

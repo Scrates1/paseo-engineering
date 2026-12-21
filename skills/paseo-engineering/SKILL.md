@@ -16,9 +16,11 @@ Answer pure Q&A and status directly without children or worktrees. Only mechanic
 
 Prefer injected Paseo MCP tools and consult the `paseo` skill for runtime schemas when available. Fall back to `paseo --help` and `paseo run --help`. Never invent a parent ID or launch a replacement for tracking.
 
-Start new work directly with the Gemini Coordinator by default. Keep diagnosis, research, advice, follow-ups and the decision in the same Gemini primary session. Honor explicit user model choices and exceptions. In an existing non-Gemini session preserve context, identify the real model and disclose if Gemini is unavailable in place. Never switch agents, models or sessions automatically.
+By default, the same Gemini primary session leads diagnosis, research and discussion. Respect user model choices and exceptions. Preserve context, avoid unnecessary switches and reuse verified findings. In an existing non-Gemini session identify the actual model and explain any limits on using Gemini in place.
 
-Do not create or call any child during research, including Triage, Explorer, Red-Team or a probe Worker. For advice alone, report findings and stop. Dispatch only after a concrete decision and implementation authorization. A request to research and then implement authorizes the later work but never starts delegation early. Apply the gear's gates in order. Never count self-critique as independent review or skip required `align`. If evidence overturns the decision, halt implementation and reassess in the original primary session.
+The Coordinator may work alone or delegate independent read-only checks to [Explorer] as needed, without separate approval. Examples include checking primary sources or comparing source revisions. Follow §4.4 for local children even on research-only tasks. The primary session verifies and integrates evidence, handles follow-ups and makes the final judgment.
+
+For advice alone, report findings and stop. Begin the implementation workflow only after a concrete decision and implementation authorization. A request to research and then implement covers that later work. Apply the gear's gates in order. Never count self-critique as independent review or skip required `align`. If evidence overturns the decision, halt implementation and reassess in the original primary session.
 
 ## 2. Six Specialized Roles & Cross-Model-Family Rule
 
@@ -27,7 +29,7 @@ The Coordinator owns briefs, dispatch, snapshots, ledger, gates, serial integrat
 | Role | Mandate |
 | --- | --- |
 | `[Triage]` | Coordinator traces causes and verifies the snapshot in §3. |
-| `[Explorer]` | Coordinator compares three designs or external and internal evidence. |
+| `[Explorer]` | Check sources, compare designs or gather external and internal evidence for the Coordinator. |
 | `[Red-Team]` | Falsify designs against live source or bytecode for duplication, bypasses and Amdahl limits, or run a pre-mortem. Return counterexamples and pruning decisions. |
 | `[Worker]` | Use a strong coding or reasoning model. Test, implement and deliver clean commits and raw logs in one assigned branch, isolated worktree and private cache. |
 | `[Reviewer]` | Pre-review designs, grade diffs and audit raw benchmark or PoC data per §4.3. Verify unchanged worktree HEAD afterward. |
@@ -37,7 +39,7 @@ Only Workers may write among children. No artifact-producing builds in main. Pre
 **Dispatch and handoff across all gears**
 
 - Until the user explicitly restores Claude/Anthropic, exclude the entire family from multi-agent work. Check the actual provider/model via Paseo MCP or `paseo provider ls` and `paseo provider models <provider>` before every turn, including native, AGY, forwarded routes, fallback, follow-ups and retries. Profile IDs, aliases and quota groups cannot establish eligibility. Preserve standalone manual use, model recognition and historical ledgers.
-- For multi-agent dispatch use only Gemini and Codex/OpenAI. Red-Team must differ in family from every design author, and Reviewers from every relevant Worker (including planned Workers at pre-review). If identity is uncertain or a pair unavailable, queue and report. Never allow same-family review, use `--single-family-host` or silently downgrade.
+- For multi-agent dispatch use only Gemini and Codex/OpenAI. Keep one family independent for Red-Team when assigning design work. In `record-explore` list every actual design author by provider/model. Evidence checks alone confer no authorship. Red-Team must differ in family from every design author, and Reviewers from every relevant Worker (including planned Workers at pre-review). If identity is uncertain or a pair unavailable, queue and report. Never allow same-family review, use `--single-family-host` or silently downgrade.
 - On Windows and Linux no quota query, extra service or reservation lock is required by default. Respect user preferences and preserve roles, lenses, models and reasoning effort.
 - Read [AGY advice](references/dispatch.md) or [Linux Watchdog](references/watchdog.md) only on explicit opt-in. Only Linux shared mode requires a fresh ticket before registration or dispatch for each AGY turn, including follow-ups. Never bypass a failed reservation. All approvals and family rules still apply.
 - When using a quota check, unknown data never authorizes dispatch. On known exhaustion, stop attempts across the pool, including model switches. Record reset evidence and reconcile the original turn before waiting for recovery or choosing an eligible alternative. Recheck family and registration constraints.

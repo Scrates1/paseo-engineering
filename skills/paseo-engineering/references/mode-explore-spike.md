@@ -4,7 +4,7 @@ Use for new directions and unproven hypotheses. Test the smallest viable hypothe
 
 ## Step 1 · Compare External and Internal Evidence
 
-The Coordinator follows [§3](../SKILL.md) with `--gear 3` and gathers both kinds of evidence in the same primary session without delegation. Record only the actual Coordinator model with `record-explore --author-models <provider/model> --summary <text>` (`TRIAGED` → `RECON_DONE`).
+The Coordinator follows [§3](../SKILL.md) with `--gear 3` and weighs both kinds of evidence, including any [Explorer] findings. For authorized work, record the actual design authors with `record-explore --author-models <csv> --summary <text>` (`TRIAGED` → `RECON_DONE`).
 
 - **External landscape**
   - Survey 2–4 representative approaches across production systems, open-source tools, protocols, or literature.
@@ -15,7 +15,7 @@ The Coordinator follows [§3](../SKILL.md) with `--gear 3` and gathers both kind
 
 ## Step 2 · Cross-Model Red-Team Pre-Mortem (Paseo `[Red-Team]` Read-Only Session)
 
-For research alone return the recommendation before this step. Only after a decision and implementation authorization for the spike, follow [Registration](child-ledger.md#registration) for each local child. Have an independent read-only Red-Team from the other family challenge the direction. Record its evidence with `record-redteam --model <provider/model> --summary <text>` (`RECON_DONE` → `PREMORTEM_DONE`).
+For advice alone, stop with the recommendation. Once the Coordinator has decided and the user has authorized the spike, follow [Registration](child-ledger.md#registration) for the Red-Team. Have an independent read-only Red-Team from the other family challenge the direction. Record its evidence with `record-redteam --model <provider/model> --summary <text>` (`RECON_DONE` → `PREMORTEM_DONE`).
 
 - **Framing**: *"Assume this direction failed and was abandoned 6 months from now—what killed it?"*
 - Test external routes against real samples and constraints. Keep 1–2 falsifiable candidates. If the premise fails, return to the original Coordinator for reassessment.
