@@ -236,7 +236,7 @@ New Paseo sessions route tasks automatically—you can also steer explicitly in 
 | :--- | :--- |
 | Research only | *"Compare alternatives and tell me what would disprove your recommendation. Stop there."* |
 | Unattended overnight run | *"Pick the strongest root-cause option that survives Red-Team falsification and run end-to-end."* |
-| Force full Gear 2 rigor on a deceptive bug | *"Do not patch symptoms—run Gear 2 single-session discovery and cross-model review."* |
+| Force full Gear 2 rigor on a deceptive bug | *"Use Gear 2 to trace the root cause and conduct a cross-model review."* |
 | Resume after daemon restart or quota failover | *"Run `flow.py status` / read the run ledger (`status.md`) and continue the current task."* |
 | Quantitative performance loop under frozen harness | *"Freeze a Probe/Full benchmark harness with `lock-harness` and run 15 cycles of `autoresearch-loop`."* |
 | Sub-second TLA+ formal concurrency guard | *"Use `formal-spec-guard` to verify safety/liveness specs, broken mutations, and runtime trace conformance."* |

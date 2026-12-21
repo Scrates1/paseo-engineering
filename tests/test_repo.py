@@ -714,7 +714,7 @@ class RepoValidationTest(unittest.TestCase):
                 self.assertIn("[Explorer]", prompt.split("Gear 1")[0])
                 self.assertNotRegex(prompt + " ".join(p["notes"] for p in fleet["profiles"]), ban)
                 readme = (REPO_ROOT / f"README{suffix}.md").read_text(encoding="utf-8")
-                self.assertNotRegex(readme, r"primary session without children|不提前调用子会话")
+                self.assertNotRegex(readme, r"primary session without children|不提前调用子会话|single-session discovery|主会话探源")
                 diagram = readme.split("sequenceDiagram", 1)[1].split("```", 1)[0]
                 self.assertRegex(diagram, r"opt .*Explorer")
                 self.assertLess(diagram.index("Explorer-->>Coord"), diagram.index("record-explore"))

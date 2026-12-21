@@ -156,8 +156,8 @@ sequenceDiagram
 | **总控路由与隔离底座** | [`SKILL.md`](skills/paseo-engineering/SKILL.md) | 六角色权责红线、跨模型家族强制配对、Stage 00 只读分流、Gear 1 双人快修、守门员子命令地图及五步受管 worktree 闭环。 |
 | **守门员状态机** | `scripts/flow.py` *（位于已安装的技能目录内）* | 原子 `state.json` + `status.md` 账本、6 道确定性代码门禁、Paseo 原生 `isolate`（可回退 `git worktree`）、受边界约束的 `--re-triage` / `--user-override`。 |
 | [本地子会话台账](skills/paseo-engineering/SKILL.md#44-local-paseo-child-ledger) | `register-agent` · `finish-agent` · `retry-cleanup` | 登记本地 Paseo 直接派出的子会话。无子会话时纯 Git 流程仍可离线运行。Worker 和 Reviewer 保留到最终验收或明确终止。用 `status --json` 查看保留原因。 |
-| **Gear 2 深度攻坚 (`1 → N`)** | [`mode-deep-solve.md`](skills/paseo-engineering/references/mode-deep-solve.md) | 主会话比较三种方案、`[Red-Team]` 代码证伪、双视角预审/后审闭环与未达标干净丢弃。 |
-| **Gear 3 探索立项 (`0 → 1`)** | [`mode-explore-spike.md`](skills/paseo-engineering/references/mode-explore-spike.md) | 主会话对照内外证据、事前验尸、Spike 契约、强制异构探针数据审计及 Go → Gear 2 衔接。 |
+| **Gear 2 深度攻坚 (`1 → N`)** | [`mode-deep-solve.md`](skills/paseo-engineering/references/mode-deep-solve.md) | 比较三种方案、`[Red-Team]` 代码证伪、双视角预审/后审闭环与未达标干净丢弃。 |
+| **Gear 3 探索立项 (`0 → 1`)** | [`mode-explore-spike.md`](skills/paseo-engineering/references/mode-explore-spike.md) | 对照内外证据、事前验尸、Spike 契约、强制异构探针数据审计及 Go → Gear 2 衔接。 |
 | **性能专项硬约束卡** | [`lens-performance.md`](skills/paseo-engineering/references/lens-performance.md) | 端到端真分母与 Amdahl `<5%` 淘汰线、缓存失效完备性证明、运行包条目级 SHA 比对、绑核/互斥锁计时、输出与降级多重集零漂移。 |
 | **缺陷与精度专项卡** | [`lens-bug-precision.md`](skills/paseo-engineering/references/lens-bug-precision.md) | 红绿最小复现先行、源头不变量修复（严禁下游判空掩盖）、全仓同源普查、正反双向回归（防修漏报引误报）。 |
 | **重构与架构专项卡** | [`lens-refactor-arch.md`](skills/paseo-engineering/references/lens-refactor-arch.md) | 反射/SPI/外部契约全盘点、单轨收敛清理旧轨（防永久双轨泥潭）、可观察行为快照等价。 |
@@ -236,7 +236,7 @@ python3 scripts/install.py --lang zh-CN --skills repo-hardening,oss-showcase,rel
 | :--- | :--- |
 | 只做调研 | *“比较替代方案，说明什么证据能推翻你的建议，先不实施。”* |
 | 夜间挂机全自动跑到底 | *“选通过红队反证的最优根源方案，直接全自动推进到底”* |
-| 看似小事但怀疑水深，强制深度会诊 | *“别打补丁，按 Gear 2 主会话探源和异构审查来做”* |
+| 看似小事但怀疑水深，强制深度会诊 | *“按 Gear 2 追查根因并进行异构审查。”* |
 | 重启或配额切换后断点续跑 | *“执行 `flow.py status` / 读一下运行账本（`status.md`）继续刚才的任务”* |
 | 冻结考卷跑多轮定量性能极限冲刺 | *“先审并 `lock-harness` 锁定 `Probe/Full` 压测靶场，再让单 Worker 用 `autoresearch-loop` 跑 15 轮优化”* |
 | 给多线程池/状态机加 1 秒形式化验证 | *“用 `formal-spec-guard` 补齐 `.tla` 安全性/活性检查、反向变异自检与单测 JSON 轨迹核对”* |
