@@ -9,11 +9,11 @@ Use `plan` only for a verified Antigravity (AGY) deployment whose `agy usage --j
 The plan offers advice for one round of launches and follow-ups. It cannot hold a slot or authorize dispatch. Skip it when using [shared reservations](watchdog.md) to avoid duplicate usage queries. Check role, exact model, effort, workspace and family eligibility first. From the skill root, pass one verified class per candidate in priority order, including repeats.
 
 ```sh
-python3 -B scripts/dispatch.py plan agy/gemini agy/claude agy/gpt claude codex non-agy
-python3 -B scripts/dispatch.py plan agy/claude agy/claude
+python3 -B scripts/dispatch.py plan agy/gemini agy/gpt codex
+python3 -B scripts/dispatch.py plan agy/gpt agy/gpt
 ```
 
-These are alternative examples. AGY (Antigravity) Gemini uses `gemini`. AGY Claude and GPT share `3p`. Native Claude and Codex bypass both pools. Use `non-agy` for any other verified non-AGY provider in a mixed round. All three return `native` even on AGY failure. Skip plan entirely in non-AGY rounds. Hold only candidates with uncertain transport or unmapped AGY models for clarification. Use actual provider/model identities for Gatekeeper commands.
+AGY Gemini uses `gemini`. AGY GPT shares `3p` with Claude. The quota label and legacy routes grant no dispatch permission. Apply [family restrictions](../SKILL.md) first. Codex and other verified `non-agy` routes return `native` even on AGY failure. Skip plan for native-only rounds. Hold unknown routes. Use actual provider/model identities for Gatekeeper commands.
 
 Read `routes` in argument order. One `agy usage --json` call (20 s bound) covers both groups. Each active window shows remaining fraction and UTC reset. Use the smaller active fraction. Explicitly disabled windows contribute nothing. With weekly active, `week_elapsed` measures progress through the seven days ending at reset. If consumption leads this by over 10 percentage points (`ahead`), cap normal and steady at serial.
 

@@ -14,34 +14,40 @@ If `PASEO_PARENT_AGENT_ID` is set or the prompt assigns a child role in §2, exe
 
 Answer pure Q&A and status directly without children or worktrees. Only mechanical edits with zero causal logic (literal typos or constant renames) may be made and verified directly.
 
-Prefer injected Paseo MCP tools and consult the `paseo` skill for runtime schemas when available. Fall back to `paseo --help` and `paseo run --help`. If tracking is requested without `PASEO_AGENT_ID`, launch the Coordinator through Paseo. Never invent a parent ID.
+Prefer injected Paseo MCP tools and consult the `paseo` skill for runtime schemas when available. Fall back to `paseo --help` and `paseo run --help`. Never invent a parent ID or launch a replacement for tracking.
+
+Start new work directly with the Gemini Coordinator by default. Keep diagnosis, research, advice, follow-ups and the decision in the same Gemini primary session. Honor explicit user model choices and exceptions. In an existing non-Gemini session preserve context, identify the real model and disclose if Gemini is unavailable in place. Never switch agents, models or sessions automatically.
+
+Do not create or call any child during research, including Triage, Explorer, Red-Team or a probe Worker. For advice alone, report findings and stop. Dispatch only after a concrete decision and implementation authorization. A request to research and then implement authorizes the later work but never starts delegation early. Apply the gear's gates in order. Never count self-critique as independent review or skip required `align`. If evidence overturns the decision, halt implementation and reassess in the original primary session.
 
 ## 2. Six Specialized Roles & Cross-Model-Family Rule
 
 The Coordinator owns briefs, dispatch, snapshots, ledger, gates, serial integration, verification and reporting. Stay read-only except for workflow operations, conflict-free merges and §1 copy edits. Never write production code or resolve conflicts by hand.
 
-| Child | Mandate |
+| Role | Mandate |
 | --- | --- |
-| `[Triage]` | Verify the snapshot and trace causes for §3. Use scouts for broad issues. The Coordinator can triage local ones. |
-| `[Explorer]` | Develop three orthogonal designs or map external research and internal hard samples. |
+| `[Triage]` | Coordinator traces causes and verifies the snapshot in §3. |
+| `[Explorer]` | Coordinator compares three designs or external and internal evidence. |
 | `[Red-Team]` | Falsify designs against live source or bytecode for duplication, bypasses and Amdahl limits, or run a pre-mortem. Return counterexamples and pruning decisions. |
 | `[Worker]` | Use a strong coding or reasoning model. Test, implement and deliver clean commits and raw logs in one assigned branch, isolated worktree and private cache. |
 | `[Reviewer]` | Pre-review designs, grade diffs and audit raw benchmark or PoC data per §4.3. Verify unchanged worktree HEAD afterward. |
 
 Only Workers may write among children. No artifact-producing builds in main. Prefer native read-only sandboxes. Otherwise enforce read-only prompts and compare main and target HEADs before and after.
 
-First count online families N via Paseo MCP or `paseo provider ls` and `paseo provider models <provider>`. With N ≥ 2 reserve one family for Red-Team. Require different families for Red-Team versus each author and Reviewer versus each relevant Worker (including planned Workers at pre-review). Same-family tiers never qualify. Only verified N = 1 permits `--single-family-host`. Disclose it.
-
 **Dispatch and handoff across all gears**
 
-- Default dispatch on Windows and Linux requires no specific provider, model mapping, quota query, extra service or reservation lock. Respect user preferences. Queue work without weakening roles, lenses, models or reasoning effort.
+- Until the user explicitly restores Claude/Anthropic, exclude the entire family from multi-agent work. Check the actual provider/model via Paseo MCP or `paseo provider ls` and `paseo provider models <provider>` before every turn, including native, AGY, forwarded routes, fallback, follow-ups and retries. Profile IDs, aliases and quota groups cannot establish eligibility. Preserve standalone manual use, model recognition and historical ledgers.
+- For multi-agent dispatch use only Gemini and Codex/OpenAI. Red-Team must differ in family from every design author, and Reviewers from every relevant Worker (including planned Workers at pre-review). If identity is uncertain or a pair unavailable, queue and report. Never allow same-family review, use `--single-family-host` or silently downgrade.
+- On Windows and Linux no quota query, extra service or reservation lock is required by default. Respect user preferences and preserve roles, lenses, models and reasoning effort.
 - Read [AGY advice](references/dispatch.md) or [Linux Watchdog](references/watchdog.md) only on explicit opt-in. Only Linux shared mode requires a fresh ticket before registration or dispatch for each AGY turn, including follow-ups. Never bypass a failed reservation. All approvals and family rules still apply.
 - When using a quota check, unknown data never authorizes dispatch. On known exhaustion, stop attempts across the pool, including model switches. Record reset evidence and reconcile the original turn before waiting for recovery or choosing an eligible alternative. Recheck family and registration constraints.
 - Search first and expand as needed. Keep histories and long logs local. Share the card, pinned SHAs, change summary, commands, results and paths to lenses and raw evidence.
 
 ## 3. Stage 00 · Mandatory Read-Only Essence Triage & Three-Gear Routing
 
-Initialize once under the actual Coordinator before delegated triage. **Before creating any local child**, including same-workspace scouts, follow [Registration](references/child-ledger.md#registration). Use the installed directory for `<skill-dir>`.
+For complex problems, recurring failures or new directions, first verify the active branch and running version. Revisit research reports, design decisions and failed experiments. Search external primary sources for critical gaps. Challenge the problem framing, distinguish symptoms from causes and compare at least one alternative outside the current approach. Briefly cite decisive evidence and what would refute the choice.
+
+Initialize once under the actual Coordinator for tracked work. **Before creating any local child**, follow [Registration](references/child-ledger.md#registration). Use the installed directory for `<skill-dir>`.
 
 ```bash
 python3 <skill-dir>/scripts/flow.py --task-id <task-id> init --repo <repo-root>
@@ -53,8 +59,8 @@ Register the **Essence Triage & Dispatch Card** before production edits. Trace s
 Choose by cause and uncertainty, never diff size.
 
 - **Gear 1** addresses one unambiguous omission. From `EXECUTION_READY` go directly to one isolated Worker and one cross-family Reviewer without pre-review or human stops.
-- **Gear 2** handles design trade-offs, cross-module or upstream changes and strict performance or precision targets. Read [Deep Solve](references/mode-deep-solve.md) for three paradigms, falsification, one alignment stop, verification binding, dual pre-review, parallel implementation, dual review and data audit.
-- **Gear 3** explores unproven directions. Read [Explore & Spike](references/mode-explore-spike.md) for parallel reconnaissance, pre-mortem, two human stops (Spike Contract and Go/Pivot/Kill), an isolated PoC and mandatory cross-family raw data audit. Go requires fresh Gear 2 production slices.
+- **Gear 2** handles design trade-offs, cross-module or upstream changes and strict performance or precision targets. Read [Deep Solve](references/mode-deep-solve.md) for three paradigms, falsification, one alignment stop, verification binding, dual pre-review, isolated implementation, dual review and data audit.
+- **Gear 3** explores unproven directions. Read [Explore & Spike](references/mode-explore-spike.md) for internal and external evidence, pre-mortem, two human stops (Spike Contract and Go/Pivot/Kill), an isolated PoC and mandatory cross-family raw data audit. Go requires fresh Gear 2 production slices.
 
 On hidden coupling, refuted causes or expanding scope, run `triage ... --re-triage`. This invalidates discovery, falsification, pre-review and alignment. Non-integrated slices become `SUPERSEDED` and can only be discarded.
 
@@ -89,7 +95,7 @@ Use all steps for production. Gear 3 uses steps 1–3 and step 4's audit lens fo
 
 1. **Isolate** from the recorded 40-hex `BASE_SHA`, never literal HEAD. Run `isolate --slice <id> --branch <new-branch> [--kind production|spike|probe] [--backend auto|paseo|git] [--apply-dirty-patch]` per write slice.
    - Auto uses `paseo project create` and `paseo workspace create --isolation worktree --mode branch-off --new-branch <branch> --base <BASE_SHA> --no-background` (`--background` on request). It rejects existing branches, verifies branch and HEAD and records `workspaceId`, `cwd` and `slice_base`. Only unavailable CLI or daemon triggers fallback to `git worktree add -b <branch> <dir> <BASE_SHA>`. Explicit backends force the choice.
-   - Production requires Gear 1 or aligned Gear 2 execution readiness. Spikes require aligned Gear 3 execution readiness. Disposable probes require Gear 2 `EXPLORED` or `FALSIFIED`.
+   - Production requires Gear 1 or aligned Gear 2 execution readiness. Spikes require aligned Gear 3 execution readiness. Authorized implementation probes require Gear 2 `EXPLORED` or `FALSIFIED`.
    - Only for explicit dependencies on dirty main edits use `--apply-dirty-patch`. It pins the patch by SHA-256 in a separate baseline commit and advances `SLICE_BASE`. Deliver only via `integrate --into-worktree <clean-wt>`. Isolate all package writes including upstream builds.
 2. **Dispatch**
    - Before work, confirm inputs and test entry points. Give Workers and Reviewers the same card covering role, root cause, anti-band-aid rule, behavior, files, code size limit, original mandatory tests, commands, inputs, dependencies, non-goals and allowed degradation. Bind the [Gear 2 verification plan](references/mode-deep-solve.md#verification-plan) at alignment.
@@ -122,7 +128,7 @@ Follow [release checkpoints](references/child-ledger.md#release-checkpoints) bef
 
 ## 5. Resilience, Load Mutual Exclusion & Safety Boundaries
 
-- **Heavy-Load Mutual Exclusion**: Reading code, static reviews, and isolated worktree coding may run in parallel (2–3 active subagents typical); **full test suites, heavy builds, and benchmarks must check host load and run serially or core-pinned**.
+- **Heavy-Load Mutual Exclusion**: After dispatch, static reviews and isolated worktree coding may run in parallel. **Full test suites, heavy builds, and benchmarks must check host load and run serially or core-pinned**.
 - **Resume and wait.** Read `flow.py status` and original evidence first. Never redispatch pending or finished work. Set `notifyOnFinish: true` on MCP `create_agent` and `send_agent_prompt` for completion, error and permission notifications. Never wake a model by schedule, heartbeat or status polling. If notifications are unavailable, use one bounded wait (e.g. `paseo wait`) on the original agent and server. Verify raw results.
 - After two rounds without new evidence, inspect the original task, session, tools and worktree before deciding. Review and verification limits still apply. Reminders permit only read-only investigation. Silence, timeout, lost heartbeat or unknown status never justify stopping active tools or replacing a session. Confirm termination and cessation of writes before replacement.
 - **Gatekeeper Is Authoritative**. For infrastructure errors, fix the cause and retry the same checkpoint on the same run. Both `init` and `isolate` require `git worktree list --porcelain -z`. Upgrade Git or switch `PATH` if unsupported. Missing Paseo permits `--backend git`. Infrastructure failures never authorize replacing a started Gatekeeper run with a manual ledger. If Python is unavailable from the outset, track the same checkpoints, separate review and verification limits and escalation paths manually and disclose the lack of machine enforcement.

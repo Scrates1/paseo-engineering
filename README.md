@@ -25,30 +25,30 @@ Single-agent coding workflows—and naive homogeneous multi-agent swarms—fail 
 
 A fourth failure follows: **rules written only in prompts get skipped under pressure**—a worker "reviews" itself, appends a commit after approval, or merges with a blocker still open.
 
-**Paseo Engineering** solves this by separating **who diagnoses, who explores, who attacks, who writes code in an isolated Paseo-managed worktree, and who audits from a different model family**—and by enforcing the critical checkpoints with a deterministic Gatekeeper state machine (`scripts/flow.py`) instead of trusting prompt discipline. Depth adapts across three execution gears while the main checkout stays untouched.
+Start new work with the **Gemini Coordinator**. Keep research, recommendations, follow-ups and decisions in one primary session without children, even when implementation is already requested. Respect explicit model choices. If Gemini is unavailable in place, explain and keep the existing session. Once a direction is chosen and implementation authorized, follow the gear-specific gates below. Return to the original session if evidence overturns the decision.
 
 ---
 
 ## Six Specialized Agent Roles & Authority Boundaries
 
-Except for trivial copy edits, **the primary session never acts as both orchestrator and feature/fix code writer**. Every task is executed by six specialized roles with explicit workspace and model-family boundaries:
+The Coordinator handles Triage and Explorer work directly. These profiles remain available for compatibility. Only Workers write production code.
 
 | Role | Core Function (What It Does) | Workspace & Write Boundary | Input → Deliverable | Model-Family Pairing Rule |
 | :--- | :--- | :--- | :--- | :--- |
 | **`Coordinator`**<br>*(Primary Session)* | Grounds user intent, snapshots main checkout (`MAIN_DIFF_HASH`), drives the Gatekeeper (`scripts/flow.py`) and its on-disk `state.json` + `status.md` ledger, cuts Paseo-managed isolated worktrees, dispatches Paseo child sessions, performs **conflict-free** serial merges, and runs final integration checks. | Read-only anchor + conflict-free merge in main checkout. **Never writes feature/fix code or hand-edits merge conflicts.** | User request → Dispatch briefs, merged code & final verification report | Primary session model |
-| **`[Triage]`**<br>*Essence Diagnostician* | Traces the causal chain backward from **symptom site `X`** to **first broken invariant `Y`**, sweeps the repo for sibling defects, slices compound tasks, and picks the execution gear + domain lenses. | **Read-only bound** (prompt + `MAIN_DIFF_HASH` verified; no file edits or artifact-emitting builds in main checkout). | Raw symptom / stack / logs → *Essence Triage & Dispatch Card* | Coordinator read-only when localized; dedicated scout session(s) when cross-cutting |
-| **`[Explorer]`**<br>*Orthogonal Explorer* | **Gear 2**: Diverges across 3 orthogonal paradigms (*Incremental* / *Structural* / *Boundary-Shift*).<br>**Gear 3**: Runs parallel *Outward Landscape* × *Inward Hard-Sample* recon. | **Read-only bound**. | Grounded invariants → Candidate options or R&D route matrix | Parallel models across at most `N-1` families (reserving ≥1 distinct family for Red-Team) |
-| **`[Red-Team]`**<br>*Adversarial Skeptic* | Attempts to **falsify** `[Explorer]` proposals against live source/bytecode (duplication check, unguarded bypass entry points, true end-to-end ceiling) or runs a **Pre-Mortem** on real hard samples. | **Read-only bound**. | Candidate designs + raw repo paths → Constructible counterexamples & pruning list | **Mandatory cross-family from each candidate's authoring `[Explorer]`** |
+| **`[Triage]`**<br>*Essence Diagnostician* | Traces the causal chain backward from **symptom site `X`** to **first broken invariant `Y`**, sweeps the repo for sibling defects, slices compound tasks, and picks the execution gear + domain lenses. | **Read-only bound** (prompt + `MAIN_DIFF_HASH` verified; no file edits or artifact-emitting builds in main checkout). | Raw symptom / stack / logs → *Essence Triage & Dispatch Card* | Primary session |
+| **`[Explorer]`**<br>*Orthogonal Explorer* | **Gear 2**: Diverges across 3 orthogonal paradigms (*Incremental* / *Structural* / *Boundary-Shift*).<br>**Gear 3**: Combines *Outward Landscape* × *Inward Hard-Sample* recon. | **Read-only bound**. | Grounded invariants → Candidate options or R&D route matrix | Primary session |
+| **`[Red-Team]`**<br>*Adversarial Skeptic* | Attempts to **falsify** the proposed direction against live source/bytecode (duplication check, unguarded bypass entry points, true end-to-end ceiling) or runs a **Pre-Mortem** on real hard samples. | **Read-only bound**. | Candidate designs + raw repo paths → Constructible counterexamples & pruning list | **Mandatory cross-family from each candidate's actual author** |
 | **`[Worker]`**<br>*Isolated Implementer* | `1 Worker = 1 Branch = 1 Isolated Worktree`. Dynamically verifies the root-cause hypothesis first (**right to challenge & re-triage** if refuted), then writes root fixes + counterexample tests (or throwaway PoC spikes) and commits cleanly on the branch. | **Read/write strictly inside its managed worktree (`--workspace <id> --cwd <wt>`) & isolated local package cache**; never touches main checkout, global caches, or `git push`. | Dispatch card + isolated worktree → Clean branch commits, counterexample tests & raw logs | Strong coding / reasoning model matched to domain |
-| **`[Reviewer]`**<br>*Cross-Model Auditor* | Runs Dual-Lens Pre-Review (design contract), Dual-Lens Post-Review on committed `git diff <SLICE_BASE>...HEAD` (*Lens A: semantics/concurrency* · *Lens B: counterexamples/artifact purity*), and mandatory raw PoC/benchmark data audits. | **Read-only bound** (prompt + main/worktree snapshot verified; audits raw worktree files, diffs & logs directly—never summaries). | Committed worktree diff + raw test/benchmark logs → `PASS` or evidence-backed `BLOCKING` | **Mandatory cross-family from the corresponding `[Worker]`** *(Opus reviewing Sonnet does NOT count)* |
+| **`[Reviewer]`**<br>*Cross-Model Auditor* | Runs Dual-Lens Pre-Review (design contract), Dual-Lens Post-Review on committed `git diff <SLICE_BASE>...HEAD` (*Lens A: semantics/concurrency* · *Lens B: counterexamples/artifact purity*), and mandatory raw PoC/benchmark data audits. | **Read-only bound** (prompt + main/worktree snapshot verified; audits raw worktree files, diffs & logs directly—never summaries). | Committed worktree diff + raw test/benchmark logs → `PASS` or evidence-backed `BLOCKING` | **Mandatory cross-family from the corresponding `[Worker]`** |
 
 ### Role Participation Across the Three Gears
 
 | Gear | Problem Essence | Active Roles & Paseo Topology | Human Stops |
 | :--- | :--- | :--- | :---: |
-| **Gear 1 · Fast Root Fix** | Single unambiguous root omission; zero architectural trade-offs | `Coordinator` + `[Triage]` → `1 Isolated [Worker]` → `1 Cross-Model [Reviewer]` → Conflict-free serial merge | **`0`** *(auto-escalates to Gear 2 after 2 unresolved rounds)* |
-| **Gear 2 · Deep Solve (`1 → N`)** | Subtle bottlenecks, systemic bugs/FN/FP, cross-module or upstream library trade-offs | `Coordinator` + `[Triage]` → `2–3 [Explorer]s` → `Cross-Model [Red-Team]` → **[Stop]** → `2 Pre-[Reviewer]s` → `1–2 Isolated [Worker]s` → `2 Cross-Model Post-[Reviewer]s` (+ Data Audit) → Conflict-free serial merge | **`1`** *(at surviving trade-off table)* |
-| **Gear 3 · Explore & Spike (`0 → 1`)** | Uncharted capability or unproven R&D direction | `Coordinator` + `[Triage]` → `[Explorer-Outward]` + `[Explorer-Inward]` → `Cross-Model [Red-Team]` → **[Stop 1]** → `Isolated [Worker-Spike]` + `Cross-Model [Reviewer-Audit]` → **[Stop 2: Go / Pivot / Kill]** *(Go discards draft spike & enters Gear 2 Part 2)* | **`2`** *(Spike Contract & Go/Kill)* |
+| **Gear 1 · Fast Root Fix** | Single unambiguous root omission; zero architectural trade-offs | Coordinator → `1 Isolated [Worker]` → `1 Cross-Model [Reviewer]` → Conflict-free serial merge | **`0`** *(auto-escalates to Gear 2 after 2 unresolved rounds)* |
+| **Gear 2 · Deep Solve (`1 → N`)** | Subtle bottlenecks, systemic bugs/FN/FP, cross-module or upstream library trade-offs | Coordinator compares three designs → `Cross-Model [Red-Team]` → **[Stop]** → `2 Pre-[Reviewer]s` → `1–2 Isolated [Worker]s` → `2 Cross-Model Post-[Reviewer]s` (+ Data Audit) → Conflict-free serial merge | **`1`** *(at surviving trade-off table)* |
+| **Gear 3 · Explore & Spike (`0 → 1`)** | Uncharted capability or unproven R&D direction | Coordinator gathers external and internal evidence → `Cross-Model [Red-Team]` → **[Stop 1]** → `Isolated [Worker-Spike]` + `Cross-Model [Reviewer-Audit]` → **[Stop 2: Go / Pivot / Kill]** *(Go discards draft spike & enters Gear 2 Part 2)* | **`2`** *(Spike Contract & Go/Kill)* |
 
 ---
 
@@ -66,7 +66,7 @@ Prompts alone cannot stop a tired agent from skipping a gate. Paseo Engineering 
 
 | # | Violation Hard-Blocked | Enforcement |
 | :--- | :--- | :--- |
-| 1 | **Same-family review** (self-review rubber-stamp) | `enter-review` rejects a reviewer whose normalized model family equals the `[Worker]`'s; a `--single-family-host` self-report is rejected when ≥ 2 families are online. |
+| 1 | **Same-family review** (self-review rubber-stamp) | `enter-review` rejects a reviewer whose normalized model family equals the `[Worker]`'s. Dispatch policy forbids the legacy `--single-family-host` exception. |
 | 2 | **Uncommitted work, or unreviewed commits added after review** | Requires a clean worktree with commits beyond `SLICE_BASE`; `record-review` / `integrate` re-check `HEAD == wt_head_sha / approved_head_sha`; zero-fix resubmission of a rejected `HEAD` is refused. |
 | 3 | **Main-checkout tampering** (including byte edits to untracked files) | Every checkpoint compares `HEAD` and `main_diff_hash` (status + binary diff + SHA-256 of each untracked file) with the snapshot. |
 | 4 | **Bypassing the 2-round cap** | Round counters live in `state.json`: Gear 1 auto-escalates to Gear 2; Gear 2/3 land in `ROUND_CAP_REACHED`, leaving only `resolve-dispute` (re-triage / discard / user-escalate). |
@@ -92,16 +92,19 @@ sequenceDiagram
     actor User
     participant Coord as Coordinator (Main Checkout)
     participant Gate as Gatekeeper (scripts/flow.py)
-    participant Triage as [Triage / Explorer + Red-Team]
+    participant Red as [Red-Team]
     participant Worker as [Worker] (Model Family A<br/>Managed Worktree)
     participant Rev as [Reviewer] (Model Family B<br/>Read-Only Cross-Model)
 
     User->>Coord: Describe bug / bottleneck / feature / R&D goal
     Coord->>Gate: init + triage (symptom X, root Y, gear)
-    Coord->>Triage: Read-only causal trace (plus Gear 2/3 ideation + falsification)
-    Triage-->>Coord: Essence Triage Card (Root Y, anti-band-aid rule, sibling sites)
+    Coord->>Coord: Read-only research and decision in this session
+    Note over Coord: Proceed only with implementation authorization
     opt Gear 2 or Gear 3
-        Coord->>Gate: record-explore / record-redteam (family check)
+        Coord->>Gate: record-explore (actual author)
+        Coord->>Red: Challenge decision
+        Red-->>Coord: Evidence
+        Coord->>Gate: record-redteam
         Coord->>User: Present surviving options / Spike Contract
         User->>Coord: Approve target slice(s)
         Coord->>Gate: align (+ record-prereview in Gear 2)
@@ -140,8 +143,8 @@ Only the compact router in `SKILL.md` loads initially; detailed mode runbooks an
 | **Core Router & Lifecycle** | [`SKILL.md`](skills/paseo-engineering/SKILL.md) | Six-role boundaries, cross-model-family rule, Stage 00 Essence Triage, Gear 1 loop, Gatekeeper subcommand map, and 5-step managed-worktree lifecycle. |
 | **Gatekeeper State Machine** | `scripts/flow.py` *(inside the installed skill directory)* | Atomic `state.json` + `status.md` ledger, 6 deterministic code gates, Paseo-native `isolate` with `git worktree` fallback, bounded `--re-triage` / `--user-override`. |
 | [Local child ledger](skills/paseo-engineering/SKILL.md#44-local-paseo-child-ledger) | `register-agent` · `finish-agent` · `retry-cleanup` | Register direct local Paseo children. Git-only runs without children still work offline. Release Workers and Reviewers after final verification or explicit termination. Inspect holds with `status --json`. |
-| **Gear 2 Mode (`1 → N`)** | [`mode-deep-solve.md`](skills/paseo-engineering/references/mode-deep-solve.md) | 3-paradigm `[Explorer]` divergence, `[Red-Team]` code falsification, dual-lens pre/post reviews, and clean withdrawal on missed gates. |
-| **Gear 3 Mode (`0 → 1`)** | [`mode-explore-spike.md`](skills/paseo-engineering/references/mode-explore-spike.md) | Outward × inward `[Explorer]` recon, pre-mortem, Spike Contract, mandatory cross-model PoC data audit, and Go → Gear 2 handoff. |
+| **Gear 2 Mode (`1 → N`)** | [`mode-deep-solve.md`](skills/paseo-engineering/references/mode-deep-solve.md) | Three designs from the Coordinator, `[Red-Team]` code falsification, dual-lens pre/post reviews, and clean withdrawal on missed gates. |
+| **Gear 3 Mode (`0 → 1`)** | [`mode-explore-spike.md`](skills/paseo-engineering/references/mode-explore-spike.md) | External and internal evidence from the Coordinator, pre-mortem, Spike Contract, mandatory cross-model PoC data audit, and Go → Gear 2 handoff. |
 | **Performance Lens** | [`lens-performance.md`](skills/paseo-engineering/references/lens-performance.md) | True end-to-end denominator & Amdahl `<5%` cutoff, cache invalidation proofs, archive entry-level SHA diff, lock/CPU-isolated timing, zero output/diagnostic multiset drift. |
 | **Bug & Precision Lens** | [`lens-bug-precision.md`](skills/paseo-engineering/references/lens-bug-precision.md) | Red-Green deterministic reproduction first, upstream invariant fixes (no symptom short-circuits), sibling sweep, bidirectional FN × FP regression guards. |
 | **Refactor & Arch Lens** | [`lens-refactor-arch.md`](skills/paseo-engineering/references/lens-refactor-arch.md) | Reflection/SPI/external contract inventory, single-track convergence (delete obsolete tracks), observable snapshot equivalence. |
@@ -177,7 +180,9 @@ Best if you use 2+ machines (Linux / Windows / macOS / intranet hosts) or want a
    - **Use as-is (`Inherited`)**: Untouched roles and skills stay zero-copy and auto-upgrade whenever this repo updates;
    - **Add your own (`Private`)**: Click **`+ Add Role`** / **`+ Add Skill`** anytime — saved in your private Git repo and never overwritten by upstream;
    - **Tweak an inherited item (`Private Override`)**: Edit and save any upstream role or skill — only that 1 item is saved to your repo via Copy-on-Write (click **Reset to Upstream** anytime), while everything else keeps auto-updating;
-   - **Sync everywhere**: Pair your other machines via `paseo pair --relay` for automatic E2EE sync and per-host model fallback.
+   - **Sync everywhere**: Pair your other machines via `paseo pair --relay` for automatic E2EE sync.
+
+Personal fleet overrides and installer updates use stable IDs. `paseo_eng_redteam_claude` now selects Codex Astra and `paseo_eng_worker_claude` selects Gemini. Check the effective provider/model after overrides and on retries, follow-ups or fallback. Only Gemini and Codex/OpenAI may cross-review. Until explicitly restored by the user, Claude/Anthropic is suspended for multi-agent dispatch across native, AGY and forwarded routes. Manual standalone use is unaffected.
 
 ---
 
@@ -216,9 +221,9 @@ New Paseo sessions route tasks automatically—you can also steer explicitly in 
 
 | Goal | Phrase to append |
 | :--- | :--- |
-| Discovery & Red-Team falsification only (no code edits) | *"Run Part 1 discovery and Red-Team falsification only; don't edit code yet."* |
+| Research only | *"Compare alternatives and tell me what would disprove your recommendation. Stop there."* |
 | Unattended overnight run | *"Pick the strongest root-cause option that survives Red-Team falsification and run end-to-end."* |
-| Force full Gear 2 rigor on a deceptive bug | *"Do not patch symptoms—run Gear 2 multi-agent discovery and cross-model review."* |
+| Force full Gear 2 rigor on a deceptive bug | *"Do not patch symptoms—run Gear 2 single-session discovery and cross-model review."* |
 | Resume after daemon restart or quota failover | *"Run `flow.py status` / read the run ledger (`status.md`) and continue the current task."* |
 | Quantitative performance loop under frozen harness | *"Freeze a Probe/Full benchmark harness with `lock-harness` and run 15 cycles of `autoresearch-loop`."* |
 | Sub-second TLA+ formal concurrency guard | *"Use `formal-spec-guard` to verify safety/liveness specs, broken mutations, and runtime trace conformance."* |

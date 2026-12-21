@@ -18,7 +18,7 @@ The Coordinator records each direct **local** child immediately after creation, 
    Workers require a slice and its exact checkout and workspace. Keep task-level reviewers outside disposable workspaces. Never infer ownership from titles, project membership, directories or old assignment IDs. Never relabel a reused session. Use a fresh child across tasks or dispatch generations. A failed registration needs investigation before continuing. Preserve and report unverifiable, remote or unsupported sessions.
 
    ```bash
-   python3 <skill-dir>/scripts/flow.py --task-id <task> register-agent --role Explorer --agent-id <uuid> --server-id <local-server>
+   python3 <skill-dir>/scripts/flow.py --task-id <task> register-agent --role Red-Team --agent-id <uuid> --server-id <local-server>
    python3 <skill-dir>/scripts/flow.py --task-id <task> register-agent --role Worker --slice <id> --agent-id <uuid> --server-id <local-server>
    python3 <skill-dir>/scripts/flow.py --task-id <task> register-agent --role Reviewer --slice <id> --agent-id <uuid> --server-id <local-server>
    ```
