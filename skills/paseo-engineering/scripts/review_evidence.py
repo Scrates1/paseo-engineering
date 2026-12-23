@@ -173,7 +173,7 @@ def _profiles(client):
         _require(isinstance(data, dict) and not data.get("error"), "unknown profile source")
         client._role_profiles = data.get("value")
     rows = client._role_profiles
-    _require(isinstance(rows, list) and all(isinstance(r, dict) for r in rows), "missing profiles")
+    _require(isinstance(rows, list), "missing profiles")
     return rows
 
 
@@ -184,7 +184,7 @@ def _active(row):
 
 
 def _verified_role(client, rows, key, quota):
-    matches = [row for row in rows if row.get("id") == key]
+    matches = [row for row in rows if isinstance(row, dict) and row.get("id") == key]
     _require(len(matches) == 1 and _active(matches[0]), "missing or ambiguous managed role")
     row = matches[0]
     source, leaf, option = row.get("provider"), row.get("model"), row.get("thinkingOptionId")
@@ -208,18 +208,26 @@ def _verified_role(client, rows, key, quota):
 
 
 class NoEligiblePair(ValueError):
-    """All four roles are verified, but the proposed family cannot staff this dispatch."""
+    """Verified role evidence rules out a pair for the proposed dispatch."""
+
+
+def _verify_role_pair(client, rows, quota, roles, role):
+    for suffix in ("codex", "gemini"):
+        group, details = _verified_role(client, rows, f"paseo_eng_{role}_{suffix}", quota)
+        _require(role not in roles[group], "missing role in one family")
+        roles[group][role] = details
 
 
 def role_eligibility(client, quota, surviving, opposite):
     """Resolve only a split family. The unmodified raw pools still govern every actual dispatch."""
     rows = _profiles(client)
     roles = {"google": {}, "openai": {}}
-    for role in ("worker", "reviewer"):
-        for suffix in ("codex", "gemini"):
-            group, details = _verified_role(client, rows, f"paseo_eng_{role}_{suffix}", quota)
-            _require(role not in roles[group], "missing role in one family")
-            roles[group][role] = details
+    # Missing Worker evidence cannot erase two verified Reviewer denials.
+    _verify_role_pair(client, rows, quota, roles, "reviewer")
+    if all(group["reviewer"]["state"] == "exhausted" for group in roles.values()):
+        raise NoEligiblePair("no eligible reviewer available in either family")
+    _require(all(isinstance(r, dict) for r in rows), "malformed profiles")
+    _verify_role_pair(client, rows, quota, roles, "worker")
     if roles[opposite]["reviewer"]["state"] == "available":
         return None
     # An available opposite Worker cannot review this Worker. It still
