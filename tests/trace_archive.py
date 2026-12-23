@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
-from test_flow import flow
+from test_flow import flow, REVIEWER
 from test_archive import ArchiveTests, PARENT
 
 
@@ -15,7 +15,9 @@ def drive(t, stream):
     t.register(scout)
     worker = t.managed()
     t.commit(t.checkout, "change", "reviewed")
-    t.command("enter-review", "--slice", "fix", "--reviewer-model", "anthropic/claude")
+    reviewer = t.child("Reviewer", "fix")
+    t.register(reviewer, "fix")
+    t.command("enter-review", "--slice", "fix", "--reviewer-model", REVIEWER, "--reviewer-agent-id", reviewer["id"])
     t.command("record-review", "--slice", "fix", "--verdict", "PASS", "--blockers", "0")
     t.command("integrate", "--slice", "fix")
     child = t.child("Triage")
@@ -24,7 +26,7 @@ def drive(t, stream):
     other["labels"] = {}
     worker["labels"]["paseo.parent-agent-id"] = other["id"]
     worker["status"] = "running"
-    t.write(rows=[scout, worker, child, other])
+    t.write(rows=[scout, worker, child, other, reviewer])
     actions = dict(evidence="Evidence", earlySent="EarlyArchive", earlyAck="EarlyConfirm",
                    verified="Accept", bound="Match", idle="Drain", leaf="Detach",
                    vacant="Leave", sent="Archive", ack="Confirm", workspace="Cleanup")
@@ -87,7 +89,7 @@ def drive(t, stream):
         t.write(rows=rows)
         observe()
         t.command("retry-cleanup", expected=2)
-        t.write(rows=t.rows()[:2])
+        t.write(rows=[r for r in t.rows() if r["id"] != other["id"]])
         observe()
         flow.write_private(late, "work after approval")
         observe()

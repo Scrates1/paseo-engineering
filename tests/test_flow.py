@@ -16,6 +16,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from policy_fixtures import actor_args, synthetic_actors
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FLOW_PATH = REPO_ROOT / "skills" / "paseo-engineering" / "scripts" / "flow.py"
 
@@ -158,13 +160,14 @@ sys.stderr.write("unsupported mock call: %r\n" % (argv,))
 sys.exit(2)
 '''
 
-WORKER = "claude/opus"
-REVIEWER = "codex/gpt-6.1-sol"
-REVIEWER_B = "antigravity/gemini-4-neon-xhigh"
+WORKER = "codex/gpt-6.1-sol"
+REVIEWER = "antigravity/gemini-4-neon"
+REVIEWER_B = "antigravity/gemini-4-carbon"
 
 
 class FlowTestBase(unittest.TestCase):
     mock_source = MOCK_PASEO_SOURCE
+    use_actor_doubles = True
 
     def setUp(self) -> None:
         self._cmd_seq = 0
@@ -206,6 +209,10 @@ class FlowTestBase(unittest.TestCase):
             "PASEO_HOST": "stale-host:1",
         })
         self.env.start()
+        if self.use_actor_doubles:
+            actors = synthetic_actors(flow)
+            actors.__enter__()
+            self.addCleanup(actors.__exit__, None, None, None)
 
     def tearDown(self) -> None:
         self.env.stop()
@@ -237,6 +244,8 @@ class FlowTestBase(unittest.TestCase):
             raise
 
     def flow(self, *args, expect=0, glob=()):
+        if self.use_actor_doubles:
+            args = actor_args(args)
         argv = ["--run-dir", str(self.run_dir), "--paseo-home", str(self.paseo_home)] + list(glob) + list(args)
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -297,7 +306,7 @@ class FlowTestBase(unittest.TestCase):
 
     def use_legacy_ledger(self):
         old = self.state()
-        del old["review_policy"], old["rejected_heads"]
+        del old["review_policy"], old["rejected_heads"], old["dispatch_policy"]
         flow.write_private(self.run_dir / "state.json", json.dumps(old))
 
     def gear2_ready(self, slices="a,b", *, legacy=False):
@@ -306,7 +315,7 @@ class FlowTestBase(unittest.TestCase):
             self.use_legacy_ledger()
         self.flow("triage", "--symptom", "slow endpoint", "--root", "n+1 query loop", "--gear", "2",
                   "--lenses", "performance")
-        self.flow("record-explore", "--author-models", REVIEWER_B, "--summary", "two candidate roots")
+        self.flow("record-explore", "--author-models", WORKER, "--summary", "two candidate roots")
         self.flow("record-redteam", "--model", REVIEWER, "--summary", "falsified candidate 2")
         self.flow("align", "--slices", slices, "--summary", "plan")
         self.flow("record-prereview", "--reviewer-a-model", REVIEWER, "--reviewer-b-model", REVIEWER_B,
@@ -475,16 +484,16 @@ class ReviewRoundCapTest(FlowTestBase):
         return out + err
 
     def align(self, *plan, slices="fix"):
-        self.command("record-explore", "--author-models", "openai/gpt", "--summary", "options")
-        self.command("record-redteam", "--model", "anthropic/claude", "--summary", "risks")
+        self.command("record-explore", "--author-models", WORKER, "--summary", "options")
+        self.command("record-redteam", "--model", REVIEWER, "--summary", "risks")
         self.command("align", "--slices", slices, "--auto-authorized", *plan)
-        self.command("record-prereview", "--reviewer-a-model", "anthropic/claude",
-                     "--reviewer-b-model", "google/gemini", "--planned-worker-models", "openai/gpt",
+        self.command("record-prereview", "--reviewer-a-model", REVIEWER,
+                     "--reviewer-b-model", REVIEWER_B, "--planned-worker-models", WORKER,
                      "--blockers", "0")
 
     def start(self, sid="fix"):
         self.command("isolate", "--slice", sid, "--branch", sid, "--backend", "git")
-        self.command("assign-worker", "--slice", sid, "--model", "openai/gpt", "--agent-id", "w")
+        self.command("assign-worker", "--slice", sid, "--model", WORKER, "--agent-id", "w")
         self.sid = sid
         self.active_wt = self.run_dir / "worktrees" / sid
 
@@ -499,7 +508,7 @@ class ReviewRoundCapTest(FlowTestBase):
 
     def enter(self, lens="A", expected=0):
         return self.command("enter-review", "--slice", self.sid, "--lens", lens, "--reviewer-model",
-                            "anthropic/claude" if lens == "A" else "google/gemini", expected=expected)
+                            REVIEWER if lens == "A" else REVIEWER_B, expected=expected)
 
     def block(self, *extra, expected=0):
         self.command("record-review", "--slice", self.sid, "--verdict", "BLOCKING", "--lens", "A",
@@ -518,7 +527,7 @@ class ReviewRoundCapTest(FlowTestBase):
             self.command("record-review", "--slice", self.sid, "--lens", lens,
                          "--verdict", "PASS", "--blockers", "0")
 
-    def report(self, head, model="anthropic/claude", reviewer="r"):
+    def report(self, head, model=REVIEWER, reviewer="r"):
         path = self.run_dir / (head + ".md")
         flow.write_private(path, f"Reviewed {head}\nAll historical cases replayed. Coverage intact.")
         return ("--head", head, "--reviewer-model", model, "--reviewer-agent-id", reviewer,
@@ -539,7 +548,7 @@ class ReviewRoundCapTest(FlowTestBase):
         extend = self.extension(second)
         before = (self.run_dir / "state.json").read_bytes()
         for bad in (self.extension(first), self.extension(second, "openai/gpt-5"),
-                    self.extension(second, "google/gemini", "w"), extend[:-2],
+                    self.extension(second, REVIEWER_B, "w"), extend[:-2],
                     tuple(x for x in extend if x != "--risk-reduced")):
             self.command(*bad, expected=2)
         self.command(*self.dispute, "user-escalate", expected=2)
@@ -785,10 +794,10 @@ class GearOneFlowTest(FlowTestBase):
 
     def test_same_family_review_blocked_and_cross_family_router_allowed(self) -> None:
         self.gear1_ready()
-        self.implement("main-fix", "fix/answer", worker="antigravity/claude-opus-5-5-high")
-        self.reject("enter-review", "--slice", "main-fix", "--reviewer-model", "claude/opus", contains="HARD GATE #2")
+        self.implement("main-fix", "fix/answer", worker=WORKER)
+        self.reject("enter-review", "--slice", "main-fix", "--reviewer-model", "codex/gpt-6.2-astra", contains="HARD GATE #2")
         self.reject("enter-review", "--slice", "main-fix", "--reviewer-model", "claude-sonnet-5-5")
-        self.flow("enter-review", "--slice", "main-fix", "--reviewer-model", "antigravity/gemini-4-neon-xhigh")
+        self.flow("enter-review", "--slice", "main-fix", "--reviewer-model", REVIEWER)
         self.assertEqual(self.slice("main-fix")["state"], "IN_REVIEW")
 
     def test_uncommitted_zero_commit_and_post_review_injection_blocked(self) -> None:
@@ -1197,15 +1206,13 @@ class PaseoBackendTest(FlowTestBase):
     def test_single_family_host_is_verified_not_self_reported(self) -> None:
         self.gear1_ready()
         self.implement("main-fix", "fix/answer")
-        os.environ["MOCK_PASEO_PROVIDERS"] = json.dumps({"claude": ["opus"], "codex": ["gpt-6.1-sol"]})
-        self.reject("enter-review", "--slice", "main-fix", "--reviewer-model", "claude/sonnet", "--single-family-host",
-                    contains="REJECTED")
-        os.environ["MOCK_PASEO_PROVIDERS"] = json.dumps({"claude": ["opus"], "antigravity": ["gemini-4-neon-xhigh"]})
-        self.reject("enter-review", "--slice", "main-fix", "--reviewer-model", "claude/sonnet", "--single-family-host",
-                    contains="2 distinct model families")
-        os.environ["MOCK_PASEO_PROVIDERS"] = json.dumps({"claude": ["opus", "sonnet"]})
-        self.flow("enter-review", "--slice", "main-fix", "--reviewer-model", "claude/sonnet", "--single-family-host")
-        self.assertTrue(self.slice("main-fix")["active_lenses"]["default"]["single_family_host"])
+        before = self.ledger_snapshot()
+        for providers in ({"codex": ["gpt-6.1-sol"], "antigravity": ["gemini-4-neon"]},
+                          {"codex": ["gpt-6.1-sol", "gpt-6.2-astra"]}, {"claude": ["opus", "sonnet"]}):
+            os.environ["MOCK_PASEO_PROVIDERS"] = json.dumps(providers)
+            self.reject("enter-review", "--slice", "main-fix", "--reviewer-model", WORKER,
+                        "--single-family-host", contains="single-family-host")
+            self.assertEqual(before, self.ledger_snapshot())
 
     def test_online_models_json_flag_is_removed(self) -> None:
         self.gear1_ready()
@@ -1219,23 +1226,28 @@ class PaseoBackendTest(FlowTestBase):
     def test_single_family_host_rejects_empty_unparseable_and_foreign_family(self) -> None:
         self.gear1_ready()
         self.implement("main-fix", "fix/answer")
-        args = ("enter-review", "--slice", "main-fix", "--reviewer-model", "claude/sonnet", "--single-family-host")
-        os.environ["MOCK_PASEO_PROVIDERS"] = "{}"
-        self.reject(*args, contains="0 online model families")
-        os.environ["MOCK_PASEO_PROVIDERS"] = json.dumps({"claude": []})
-        self.reject(*args, contains="no usable model list")
-        os.environ["MOCK_PASEO_PROVIDERS"] = json.dumps({"codex": ["gpt-6.1-sol"]})
-        self.reject(*args, contains="not the sole online family")
-        os.environ["MOCK_PASEO_PROVIDERS"] = json.dumps({"claude": ["opus"]})
-        os.environ["MOCK_PASEO_MODE"] = "garbage"
-        self.reject(*args, contains="cannot verify")
-        os.environ["MOCK_PASEO_MODE"] = "daemon-down"
-        self.reject(*args, contains="cannot verify")
+        args = ("enter-review", "--slice", "main-fix", "--reviewer-model", WORKER, "--single-family-host")
+        ctx = flow.Ctx(self.run_dir, self.paseo_home)
+        for providers, mode in (({}, "ok"), ({"codex": []}, "ok"), ({"antigravity": ["gemini-4-neon"]}, "ok"),
+                                ({"codex": ["gpt-6.1-sol"]}, "garbage"), ({}, "daemon-down")):
+            os.environ["MOCK_PASEO_PROVIDERS"] = json.dumps(providers)
+            os.environ["MOCK_PASEO_MODE"] = mode
+            self.reject(*args, contains="single-family-host")
+            if mode != "ok" or providers == {"codex": []}:
+                with self.assertRaises(flow.FlowError):
+                    flow.online_model_specs(ctx)
+            else:
+                self.assertEqual(flow.online_model_specs(ctx), [REVIEWER] if providers else [])
         self.assertEqual(self.slice("main-fix")["state"], "IMPLEMENTING")
+
+    def assert_bad_catalog(self, args, needle):
+        with self.assertRaisesRegex(flow.FlowError, needle):
+            flow.online_model_specs(flow.Ctx(self.run_dir, self.paseo_home))
+        self.reject(*args, contains="single-family-host")
 
     def test_single_family_host_rejects_any_broken_online_provider(self) -> None:
         self.gear1_ready()
-        self.implement("main-fix", "fix/answer", worker=REVIEWER)
+        self.implement("main-fix", "fix/answer", worker=WORKER)
         args = ("enter-review", "--slice", "main-fix", "--reviewer-model", "codex/gpt-6.2-astra", "--single-family-host")
         broken = [
             ({"codex": ["gpt-6.1-sol"], "antigravity": [{"error": "model listing failed"}]}, "malformed model entry"),
@@ -1248,7 +1260,7 @@ class PaseoBackendTest(FlowTestBase):
         for providers, needle in broken:
             with self.subTest(providers=providers):
                 os.environ["MOCK_PASEO_PROVIDERS"] = json.dumps(providers)
-                self.reject(*args, contains=needle)
+                self.assert_bad_catalog(args, needle)
         os.environ["MOCK_PASEO_PROVIDERS"] = json.dumps({"codex": ["gpt-6.1-sol"]})
         for listing, needle in (
             ('[{"provider": "codex", "status": "available", "enabled": "Enabled"}, "junk"]', "malformed provider entry"),
@@ -1258,16 +1270,18 @@ class PaseoBackendTest(FlowTestBase):
         ):
             with self.subTest(listing=listing):
                 os.environ["MOCK_PASEO_PROVIDER_LS"] = listing
-                self.reject(*args, contains=needle)
+                self.assert_bad_catalog(args, needle)
         del os.environ["MOCK_PASEO_PROVIDER_LS"]
         self.assertEqual(self.slice("main-fix")["state"], "IMPLEMENTING")
         os.environ["MOCK_PASEO_PROVIDERS"] = json.dumps({"codex": ["gpt-6.1-sol", "gpt-6.2-astra"]})
-        self.flow(*args)
-        self.assertEqual(self.slice("main-fix")["state"], "IN_REVIEW")
+        self.assertEqual(flow.online_model_specs(flow.Ctx(self.run_dir, self.paseo_home)),
+                         [WORKER, "codex/gpt-6.2-astra"])
+        self.reject(*args, contains="single-family-host")
+        self.assertEqual(self.slice("main-fix")["state"], "IMPLEMENTING")
 
     def test_provider_listing_entries_are_strictly_validated(self) -> None:
         self.gear1_ready()
-        self.implement("main-fix", "fix/answer", worker=REVIEWER)
+        self.implement("main-fix", "fix/answer", worker=WORKER)
         args = ("enter-review", "--slice", "main-fix", "--reviewer-model", "codex/gpt-6.2-astra", "--single-family-host")
         os.environ["MOCK_PASEO_PROVIDERS"] = json.dumps({"codex": ["gpt-6.1-sol", "gpt-6.2-astra"]})
         codex = {"provider": "codex", "status": "available", "enabled": "Enabled"}
@@ -1289,11 +1303,10 @@ class PaseoBackendTest(FlowTestBase):
         for entry, needle in bad:
             with self.subTest(entry=entry):
                 os.environ["MOCK_PASEO_PROVIDER_LS"] = json.dumps([codex, entry])
-                err = self.reject(*args, contains=needle)
-                self.assertIn("REJECTED", err)
+                self.assert_bad_catalog(args, needle)
         self.assertEqual(self.slice("main-fix")["state"], "IMPLEMENTING")
         os.environ["MOCK_PASEO_PROVIDER_LS"] = json.dumps([{"provider": "codex", "status": "available"}])
-        self.reject(*args, contains="lacks an explicit enabled flag")
+        self.assert_bad_catalog(args, "lacks an explicit enabled flag")
         # Real Paseo listings: unconfigured plugins report status error/unavailable or are disabled -> skipped.
         os.environ["MOCK_PASEO_PROVIDER_LS"] = json.dumps([
             codex,
@@ -1303,8 +1316,10 @@ class PaseoBackendTest(FlowTestBase):
             {"provider": "antigravity", "status": "available", "enabled": False},
             {"provider": "opencode", "status": "UNAVAILABLE", "enabled": True},
         ])
-        self.flow(*args)
-        self.assertEqual(self.slice("main-fix")["state"], "IN_REVIEW")
+        self.assertEqual(flow.online_model_specs(flow.Ctx(self.run_dir, self.paseo_home)),
+                         [WORKER, "codex/gpt-6.2-astra"])
+        self.reject(*args, contains="single-family-host")
+        self.assertEqual(self.slice("main-fix")["state"], "IMPLEMENTING")
         probed = [c["argv"][2] for c in self.calls() if c["argv"][:2] == ["provider", "models"]]
         self.assertEqual(set(probed), {"codex"})
 
@@ -1325,7 +1340,7 @@ class CoordinatorDiscoveryTest(FlowTestBase):
                 self.reject("align", "--slices", "a", contains=ready)
                 self.reject("record-redteam", "--model", models["paseo_eng_reviewer_gemini"],
                             "--summary", "same family", contains="heterogeneous")
-                self.flow("record-redteam", "--model", models["paseo_eng_redteam_claude"],
+                self.flow("record-redteam", "--model", models["paseo_eng_redteam_codex"],
                           "--summary", "index invalidated on each write")
                 self.assertEqual(self.state()["state"], ready)
 
@@ -1439,15 +1454,19 @@ class GearTwoFlowTest(FlowTestBase):
     def test_redteam_and_prereview_family_gates(self) -> None:
         self.flow("init", "--repo", str(self.repo))
         self.flow("triage", "--symptom", "s", "--root", "r", "--gear", "2")
-        self.flow("record-explore", "--author-models", "claude/opus,codex/gpt-6.1-sol", "--summary", "e")
-        self.flow("record-redteam", "--model", "claude-sonnet-5-5", "--summary", "partial")
-        self.assertEqual(self.state()["state"], "EXPLORED")
-        self.flow("record-redteam", "--model", "antigravity/gemini-4-neon-xhigh", "--summary", "full")
+        self.reject("record-explore", "--author-models", "claude/opus," + WORKER, "--summary", "forbidden")
+        self.flow("record-explore", "--author-models", WORKER + "," + REVIEWER, "--summary", "mixed")
+        for model in (WORKER, REVIEWER):
+            self.reject("record-redteam", "--model", model, "--summary", "partial")
+            self.assertEqual(self.state()["state"], "EXPLORED")
+        self.flow("triage", "--symptom", "s", "--root", "r", "--gear", "2", "--re-triage")
+        self.flow("record-explore", "--author-models", WORKER, "--summary", "single author")
+        self.flow("record-redteam", "--model", REVIEWER, "--summary", "full")
         self.assertEqual(self.state()["state"], "FALSIFIED")
         self.flow("align", "--slices", "a")
         self.reject("record-prereview", "--reviewer-a-model", REVIEWER, "--reviewer-b-model", REVIEWER_B,
                     "--planned-worker-models", WORKER, "--blockers", "1", contains="blocker")
-        self.reject("record-prereview", "--reviewer-a-model", "claude-sonnet-5-5", "--reviewer-b-model", REVIEWER_B,
+        self.reject("record-prereview", "--reviewer-a-model", WORKER, "--reviewer-b-model", REVIEWER_B,
                     "--planned-worker-models", WORKER, "--blockers", "0", contains="HARD GATE")
         self.reject("isolate", "--slice", "a", "--branch", "feat/a", contains="EXECUTION_READY")
         self.flow("record-prereview", "--reviewer-a-model", REVIEWER, "--reviewer-b-model", REVIEWER_B,
@@ -1456,20 +1475,20 @@ class GearTwoFlowTest(FlowTestBase):
     def test_redteam_same_single_family_rejected(self) -> None:
         self.flow("init", "--repo", str(self.repo))
         self.flow("triage", "--symptom", "s", "--root", "r", "--gear", "2")
-        self.flow("record-explore", "--author-models", "claude/opus", "--summary", "e")
-        self.reject("record-redteam", "--model", "antigravity/claude-opus-5-5-high", "--summary", "x", contains="heterogeneous")
+        self.flow("record-explore", "--author-models", WORKER, "--summary", "e")
+        self.reject("record-redteam", "--model", "codex/gpt-6.2-astra", "--summary", "x", contains="heterogeneous")
         os.environ["MOCK_PASEO_PROVIDERS"] = json.dumps({"claude": ["opus"], "codex": ["gpt-6.1-sol"]})
-        self.reject("record-redteam", "--model", "claude/sonnet", "--summary", "x", "--single-family-host",
+        self.reject("record-redteam", "--model", WORKER, "--summary", "x", "--single-family-host",
                     contains="REJECTED")
-        os.environ["MOCK_PASEO_PROVIDERS"] = json.dumps({"claude": ["opus", "sonnet"]})
-        self.flow("record-redteam", "--model", "claude/sonnet", "--summary", "x", "--single-family-host")
-        self.assertEqual(self.state()["state"], "FALSIFIED")
+        os.environ["MOCK_PASEO_PROVIDERS"] = json.dumps({"codex": ["gpt-6.1-sol", "gpt-6.2-astra"]})
+        self.reject("record-redteam", "--model", WORKER, "--summary", "x", "--single-family-host")
+        self.assertEqual(self.state()["state"], "EXPLORED")
 
     def test_probe_is_evidence_only(self) -> None:
         self.flow("init", "--repo", str(self.repo))
         self.flow("triage", "--symptom", "s", "--root", "r", "--gear", "2")
         self.reject("isolate", "--slice", "p1", "--branch", "probe/p1", "--kind", "probe")
-        self.flow("record-explore", "--author-models", REVIEWER_B, "--summary", "e")
+        self.flow("record-explore", "--author-models", WORKER, "--summary", "e")
         self.reject("isolate", "--slice", "p1", "--branch", "spike/p1", "--kind", "spike")
         self.flow("isolate", "--slice", "p1", "--branch", "probe/p1", "--kind", "probe")
         self.flow("assign-worker", "--slice", "p1", "--model", WORKER)
@@ -1493,9 +1512,9 @@ class GearTwoFlowTest(FlowTestBase):
         self.assertEqual(st["overrides"][0]["reason"], "user said run directly")
         self.flow("assign-worker", "--slice", "a", "--model", WORKER)
         self.commit(self.wt("a"), "app.py", "x\n")
-        self.reject("enter-review", "--slice", "a", "--reviewer-model", "claude/sonnet", "--lens", "A",
+        self.reject("enter-review", "--slice", "a", "--reviewer-model", WORKER, "--lens", "A",
                     "--user-override", "please")
-        self.reject("enter-review", "--slice", "a", "--reviewer-model", "claude/sonnet", "--lens", "A")
+        self.reject("enter-review", "--slice", "a", "--reviewer-model", WORKER, "--lens", "A")
         self.reject("integrate", "--slice", "a", "--user-override", "please")
 
     def test_dirty_main_requires_into_worktree_and_cherry_picks(self) -> None:
@@ -1695,15 +1714,15 @@ class PostReviewHardeningTest(FlowTestBase):
 
     def test_gear2_worker_family_bound_to_prereview_credentials(self) -> None:
         self.gear2_ready(slices="a")
-        self.assertEqual(self.state()["prereview_reviewer_families"], ["google", "openai"])
+        self.assertEqual(self.state()["prereview_reviewer_families"], ["google"])
         self.flow("isolate", "--slice", "a", "--branch", "feat/a")
-        for model in (REVIEWER, "codex/gpt-6.2-astra", REVIEWER_B, "gemini-4-carbon-high"):
-            self.reject("assign-worker", "--slice", "a", "--model", model, contains="pre-reviewer families")
-        self.reject("assign-worker", "--slice", "a", "--model", "gpt-6.1-sol", "--provider", "codex")
+        for model in (REVIEWER, REVIEWER_B, "antigravity/gemini-4-hydrogen"):
+            self.reject("assign-worker", "--slice", "a", "--model", model, contains="HARD GATE")
+        self.reject("assign-worker", "--slice", "a", "--model", "gemini-4-neon", "--provider", "antigravity")
         self.assertEqual(self.slice("a")["state"], "ISOLATED")
         self.flow("assign-worker", "--slice", "a", "--model", WORKER)
-        self.reject("assign-worker", "--slice", "a", "--model", REVIEWER, contains="pre-reviewer families")
-        self.assertEqual(self.slice("a")["worker_family"], "anthropic")
+        self.reject("assign-worker", "--slice", "a", "--model", REVIEWER, contains="HARD GATE")
+        self.assertEqual(self.slice("a")["worker_family"], "openai")
         self.flow("triage", "--symptom", "s", "--root", "r", "--gear", "2", "--re-triage")
         st = self.state()
         for key in ("prereview", "prereview_reviewer_families", "prereview_single_family"):
@@ -1711,38 +1730,20 @@ class PostReviewHardeningTest(FlowTestBase):
 
     def test_prereview_single_family_exemption_is_verified(self) -> None:
         self.flow("init", "--repo", str(self.repo))
-        self.flow("triage", "--symptom", "s", "--root", "r", "--gear", "2")
+        self.flow("triage", "--symptom", "s", "--root", "r", "--gear", "2",
+                  "--risk", "ordinary", "--risk-reason", "documentation")
         self.flow("align", "--slices", "a", "--user-override", "user said run directly")
         self.flow("align", "--slices", "a,b")
-        args = ("record-prereview", "--reviewer-a-model", "claude/sonnet", "--reviewer-b-model", "claude-haiku-5",
+        args = ("record-prereview", "--reviewer-a-model", WORKER, "--reviewer-b-model", WORKER,
                 "--planned-worker-models", WORKER, "--blockers", "0")
-        self.reject(*args, contains="HARD GATE")
-        os.environ["MOCK_PASEO_PROVIDERS"] = json.dumps({"claude": ["opus"], "codex": ["gpt-6.1-sol"]})
-        self.reject(*args, "--single-family-host", contains="REJECTED")
-        os.environ["MOCK_PASEO_PROVIDERS"] = json.dumps({"claude": ["opus", "sonnet", "haiku"]})
-        self.flow(*args, "--single-family-host")
-        st = self.state()
-        self.assertEqual((st["prereview_reviewer_families"], st["prereview_single_family"]), (["anthropic"], True))
-        self.flow("isolate", "--slice", "a", "--branch", "feat/a")
-
-        def probes():
-            return sum(1 for c in self.calls() if c["argv"][:2] == ["provider", "ls"])
-
-        # Codex comes back online after the pre-review: the cached exemption must be re-probed and refused.
-        os.environ["MOCK_PASEO_PROVIDERS"] = json.dumps({"claude": ["opus"], "codex": ["gpt-6.1-sol"]})
-        n = probes()
-        self.reject("assign-worker", "--slice", "a", "--model", WORKER, contains="REJECTED")
-        self.assertEqual(probes(), n + 1)
-        self.assertEqual((self.slice("a")["state"], self.slice("a")["worker_model"]), ("ISOLATED", None))
-        os.environ["MOCK_PASEO_PROVIDERS"] = json.dumps({"claude": ["opus"], "antigravity": [{"error": "down"}]})
-        self.reject("assign-worker", "--slice", "a", "--model", WORKER, contains="REJECTED")
-        os.environ["MOCK_PASEO_PROVIDERS"] = json.dumps({"claude": ["opus", "sonnet"]})
-        self.flow("assign-worker", "--slice", "a", "--model", WORKER)
-        self.assertEqual(probes(), n + 3)
-        # Mid-flight relay to another same-family worker is re-probed as well.
-        os.environ["MOCK_PASEO_PROVIDERS"] = json.dumps({"claude": ["opus"], "codex": ["gpt-6.1-sol"]})
-        self.reject("assign-worker", "--slice", "a", "--model", "claude/sonnet", contains="REJECTED")
-        self.assertEqual(self.slice("a")["worker_model"], WORKER)
+        before = self.ledger_snapshot()
+        self.reject(*args)
+        for providers in ({"codex": ["gpt-6.1-sol"]}, {"codex": ["gpt-6.1-sol"], "antigravity": []}):
+            os.environ["MOCK_PASEO_PROVIDERS"] = json.dumps(providers)
+            self.reject(*args, "--single-family-host", contains="single-family-host")
+        flow.quota_snapshot.return_value["google"]["state"] = "exhausted"
+        self.reject(*args, "--disclosure", "override cannot stand in for a design review")
+        self.assertEqual(self.ledger_snapshot(), before)
 
     def _dirty_main_integrated_into_worktree(self):
         (self.repo / "README.md").write_text("user wip\n")
@@ -1893,8 +1894,8 @@ class PostReviewHardeningTest(FlowTestBase):
                                "--user-override", "please"),
                               ("integrate", "--slice", "a", "--user-override", "please")):
             blocked(*parser_reject)
-        blocked("enter-review", "--slice", "a", "--reviewer-model", "claude/sonnet", "--lens", "A", contains="HARD GATE #2")
-        blocked("enter-review", "--slice", "a", "--reviewer-model", "antigravity/claude-opus-5-5-high", "--lens", "B",
+        blocked("enter-review", "--slice", "a", "--reviewer-model", WORKER, "--lens", "A", contains="HARD GATE #2")
+        blocked("enter-review", "--slice", "a", "--reviewer-model", "codex/gpt-6.2-astra", "--lens", "B",
                 contains="HARD GATE #2")
         blocked("integrate", "--slice", "a", contains="HARD GATE #5")
         self.flow("enter-review", "--slice", "a", "--reviewer-model", REVIEWER, "--lens", "A")
@@ -1911,7 +1912,7 @@ class PostReviewHardeningTest(FlowTestBase):
         self.flow("isolate", "--slice", "a", "--branch", "spike/a", "--kind", "spike")
         self.flow("assign-worker", "--slice", "a", "--model", WORKER)
         self.commit(self.wt("a"), "bench.txt", "numbers\n")
-        blocked("enter-review", "--slice", "a", "--reviewer-model", "claude/sonnet", "--lens", "audit",
+        blocked("enter-review", "--slice", "a", "--reviewer-model", WORKER, "--lens", "audit",
                 contains="HARD GATE #2")
         self.flow("enter-review", "--slice", "a", "--reviewer-model", REVIEWER, "--lens", "audit")
         self.flow("record-review", "--slice", "a", "--verdict", "PASS", "--blockers", "0", "--lens", "audit")
