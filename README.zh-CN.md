@@ -236,6 +236,8 @@ python3 scripts/install.py --lang zh-CN --skills repo-hardening,oss-showcase,rel
 
 在 [Paseo 角色配置](skills/paseo-engineering/references/child-ledger.md#role-selection) 中维护默认模型、推理强度和模式，保留各机器的覆盖设置。每批用 `list_profiles` 读取生效角色及关联用量，按服务商核对一次模型目录。无需试发推理请求、另起轮询服务或另建持久缓存。跨族检查优先使用守护进程的常规读数，每次降级及其重试都要重新刷新。
 
+先判断模型能否胜任角色，再看额度。仅部分池耗尽时，Paseo 按目录核实四个生效的 Worker 和 Reviewer 角色，用确切的 provider/model 确定合格额度池。例如，若这两个职责的 Gemini 池均已耗尽，Codex 有能力和额度承担两项职责，就可由不同 Codex 会话接手，无需用完角色之外的 Gemini CLI 型号余额。反向同理。合格池额度不明不能作为降级依据。[Gemini CLI 登记](skills/paseo-engineering/references/child-ledger.md#registration)单独核验原生会话，ACP 仅表示传输方式。
+
 默认由 Gemini 或 Codex/OpenAI 任一族实施，另一族审查。缺少额度报告不影响身份和资格可确认的跨族工作。风险与档位分开判断，使用 `triage --risk ordinary --risk-reason "<依据>"` 或将风险标为 `--risk high`。重大架构、安全和并发变更同样适用额度降级。策略开启时，确认 Gemini 所有适用额度池耗尽且 Codex 有余量，可由不同 Codex 会话实施和审查。反之可由不同 Gemini 会话承担。允许同一型号，双审 A/B 必须使用不同独立会话。设计人不得自证，参与过实现的会话不得换人后再审。风险或身份不明、数据缺失、只有一家在线或超时均不能据此降级。两族耗尽或无法确认合格配对时等待。
 
 每次降级派单前向用户披露原因、风险、额度池、来源、证据时间、过期或重置时间以及会话和模型。用 `--disclosure "<披露内容>"` 传入[对应检查点](skills/paseo-engineering/SKILL.md#dispatch-policy)，写进台账和最终报告。重试或条件变化时重新核验，额度恢复后回归跨族。
