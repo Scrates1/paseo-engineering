@@ -86,6 +86,17 @@ class EvidenceTests(unittest.TestCase):
         reports.append(reports[1])
         self.assertEqual(evidence.quota(client)["google"]["state"], "unknown")
 
+    def test_refresh_cannot_replace_a_depleted_pool_with_a_sibling_or_older_sample(self):
+        cached = [self.entry("codex", ("weekly", 0)),
+                  self.entry("antigravity", ("gemini-weekly", 40), ("3p-weekly", 30))]
+        prior = dict(self.entry("codex", ("weekly", 50)),
+                     fetchedAt=(self.now - timedelta(seconds=1)).isoformat())
+        for latest in ([cached[1]], [prior, cached[1]]):
+            client = SimpleNamespace(_review_catalog={"codex": {"gpt-test"}, "antigravity": {"gemini-test", "o9"}})
+            client.read = lambda *args: latest if "--refresh" in args else cached
+            with self.assertRaises(flow.FlowError):
+                flow.quota_snapshot(SimpleNamespace(dispatch_client=client), {})
+
     def test_only_fresh_explicit_scoped_reports(self):
         e = self.entry("codex", ("weekly", 0))
         project = lambda: evidence._summary([("codex", "")], [e], self.now, 120)["state"]

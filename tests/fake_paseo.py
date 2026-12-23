@@ -53,7 +53,14 @@ elif args[:2] == ["provider", "models"]:
     assert args[3:] == ["--json"]
     result = [{"id": m} for m in {"codex": ["gpt-6.1-sol", "gpt-6.2-astra"],
                                   "antigravity": ["gemini-4-neon", "gemini-4-carbon"]}[args[2]]]
+    if "thinking" in state:
+        for model in result:
+            model["thinkingOptionIds"] = state["thinking"]
+elif args == ["usage", "--json"]:
+    result = state.get("cached_reports", state.get("reports", []))
 elif args == ["usage", "--refresh", "--json"]:
+    if state.get("refresh_fails"):
+        sys.exit("refresh failure")
     result = state.get("reports", [])
 elif args[0] == "inspect":
     assert args[2:] == ["--json"]

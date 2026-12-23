@@ -107,9 +107,17 @@ def _stored(home, agent_id):
     return _read(candidates[0])
 
 
+def _dispatch_rows(client):
+    # Only the dispatch client is shared within one transition. Cleanup always
+    # uses its own client and fresh listings before destructive operations.
+    if not hasattr(client, "_dispatch_rows"):
+        client._dispatch_rows = client.listing()
+    return client._dispatch_rows
+
+
 def _coordinator(client, agent_id):
     _require(client.st["coordinator_id"] == agent_id, "not this coordinator")
-    rows = [r for r in client.listing() if r.get("id") == agent_id]
+    rows = [r for r in _dispatch_rows(client) if r.get("id") == agent_id]
     _require(len(rows) == 1, "coordinator missing or ambiguous")
     return rows[0], client.read("inspect", agent_id)
 
@@ -121,6 +129,7 @@ def _catalog(client):
     providers = client.read("provider", "ls")
     _require(isinstance(providers, list), "unknown providers")
     by_provider = {}
+    thinking = {}
     for entry in providers:
         source = entry["provider"]
         if source not in SOURCES or str(entry.get("enabled")).lower() in ("disabled", "false"):
@@ -132,6 +141,8 @@ def _catalog(client):
         models = client.read("provider", "models", source)
         _require(isinstance(models, list) and models, "unverified model catalog")
         by_provider[source] = {m["id"] for m in models}
+        thinking.update({(source, m["id"]): m["thinkingOptionIds"] for m in models if "thinkingOptionIds" in m})
+    client._review_thinking = thinking
     client._review_catalog = by_provider
     return by_provider
 
@@ -142,7 +153,7 @@ def identity(client, agent_id, record):
         if record is None:
             row, detail = _coordinator(client, agent_id)
         else:
-            row = client.lookup(agent_id, record)
+            row = client.lookup(agent_id, record, _dispatch_rows(client))
             detail = client.inspect(row)
         provider, model = detail["Provider"], detail["Model"]
         full = provider + "/" + model
@@ -156,6 +167,12 @@ def identity(client, agent_id, record):
                  and row["workspaceId"] and row["workspaceId"] == stored["workspaceId"]
                  and Path(stored["cwd"]).resolve() == Path(detail["Cwd"]).expanduser().resolve()
                  and model in _catalog(client).get(provider, set()), "agent registration or model drift")
+        option = stored["runtimeInfo"].get("thinkingOptionId")
+        choices = getattr(client, "_review_thinking", {})
+        if option is not None and (provider, model) in choices:
+            allowed = choices[provider, model]
+            _require(isinstance(option, str) and option and isinstance(allowed, list) and option in allowed,
+                     "unavailable thinking option")
         return dict(session=_native(stored, provider, model), model=full, family=group, agent_id=agent_id)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
         raise ValueError("cannot verify live provider, model and native session") from exc
@@ -167,7 +184,7 @@ def _utc(stamp):
     return date.astimezone(timezone.utc)
 
 
-def _window(w, now):
+def _window(w):
     pct = w["remainingPct"]
     used = w.get("usedPct")
     disabled = w.get("disabled", False)
@@ -179,20 +196,19 @@ def _window(w, now):
              (used is None or (type(used) in (int, float) and math.isclose(used + pct, 100))),
              "invalid consumption")
     reset = w.get("resetsAt")
-    _require((reset is None and pct > 0) or _utc(reset) > now, "unknown or obsolete reset")
+    _require(reset is not None or pct > 0, "missing reset for exhausted window")
     return dict(id=w["id"], remainingPct=pct, resetsAt=reset)
 
 
-def _pool(entry, prefix, now, ttl):
+def _observation(entry, prefix, now, ttl):
     fetched, success = _utc(entry["fetchedAt"]), _utc(entry["successfulAt"])
-    _require(0 <= (now - fetched).total_seconds() <= ttl and fetched <= success <= now,
-             "stale, failed or future quota observation")
+    _require(fetched <= success <= now, "failed or future quota observation")
     report = entry["report"]
     if report["status"] == "error":
         error = report["error"]
         pool = prefix.rstrip("-") or entry["sourceId"]
         _require(error["code"] == "quota_exhausted" and error["pool"] == pool
-                 and not report.get("windows") and _utc(error["resetsAt"]) > now,
+                 and not report.get("windows") and error["resetsAt"],
                  "unrecognized or unscoped quota error")
         return dict(source=entry["sourceId"], pool=pool, fetchedAt=entry["fetchedAt"],
                     maxAgeSeconds=ttl, resetsAt=error["resetsAt"], state="exhausted", error=error["code"])
@@ -206,12 +222,30 @@ def _pool(entry, prefix, now, ttl):
             continue
         _require(name not in windows and name[len(prefix):] in ("5h", "weekly", "daily", "monthly", "primary", "secondary"),
                  "unmapped usage window")
-        windows[name] = _window(w, now)
+        windows[name] = _window(w)
     active = [w for w in windows.values() if w]
     _require(active, "no active quota windows")
     state = "exhausted" if min(w["remainingPct"] for w in active) == 0 else "available"
     return dict(source=entry["sourceId"], pool=prefix.rstrip("-") or entry["sourceId"],
                 fetchedAt=entry["fetchedAt"], maxAgeSeconds=ttl, windows=active, state=state)
+
+
+def _pool(entry, prefix, now, ttl):
+    observation = _observation(entry, prefix, now, ttl)
+    resets = [w["resetsAt"] for w in observation.get("windows", [])]
+    if "resetsAt" in observation:
+        resets.append(observation["resetsAt"])
+    deadlines = [_utc(reset) for reset in resets if reset is not None]
+    if (now - _utc(observation["fetchedAt"])).total_seconds() > ttl or any(t <= now for t in deadlines):
+        # An expired observation only requests a refresh. It can never authorize fallback.
+        return dict(source=observation["source"], state="unknown", expired=True,
+                    previous=observation["state"], fetchedAt=observation["fetchedAt"])
+    return observation
+
+
+def confirms_pool(previous, current):
+    return (current.get("state") in ("available", "exhausted")
+            and _utc(current["fetchedAt"]) >= _utc(previous["fetchedAt"]))
 
 
 def _agy_openai(model):
@@ -249,13 +283,13 @@ def _summary(routes, entries, now, ttl):
                 state="available" if providers else ("exhausted" if exhausted else "unknown"))
 
 
-def quota(client):
-    """Read fresh account reports, projected without private account details or raw CLI errors."""
+def quota(client, *, refresh=True):
+    """Project daemon reports without exposing account details or raw CLI errors."""
     unknown = {k: dict(state="unknown", pools=[], providers=[]) for k in ("openai", "google")}
     try:
         ttl = policy()["max_age_seconds"]
         catalog = _catalog(client)
-        entries = client.read("usage", "--refresh")
+        entries = client.read("usage", "--refresh") if refresh else client.read("usage")
         now = datetime.now(timezone.utc)
         if not isinstance(entries, list):
             return unknown

@@ -765,7 +765,8 @@ def maybe_hit_cap(st: Dict[str, Any], sl: Dict[str, Any], rounds: int, what: str
 def agent_client(ctx, st):
     def call(home, args):
         try:
-            return run_paseo(Ctx(ctx.run_dir, home), args, timeout=30)
+            timeout = 2 if args == ["usage", "--json"] else 30
+            return run_paseo(Ctx(ctx.run_dir, home), args, timeout=timeout)
         except (FlowError, subprocess.TimeoutExpired):
             # CLI errors can include JSON and message content.
             raise agent_archive.Hold(f"paseo {args[0]} failed or timed out") from None
@@ -828,13 +829,35 @@ def actor(ctx, st, aid, role, model, *, sl=None):
     return actual
 
 
-def quota_snapshot(ctx, st):
-    if not hasattr(ctx, "quota"):
-        try:
-            ctx.quota = evidence.quota(dispatch_client(ctx, st))
-        except (ValueError, agent_archive.Hold):
-            # An unreadable report can never prove exhaustion. Identity is checked separately.
-            ctx.quota = {group: {"state": "unknown"} for group in ("google", "openai")}
+def read_quota(ctx, st, *, refresh):
+    try:
+        return evidence.quota(dispatch_client(ctx, st), refresh=refresh)
+    except (ValueError, agent_archive.Hold):
+        # A missing report alone never blocks an otherwise valid cross-family pair.
+        return {group: {"state": "unknown"} for group in ("google", "openai")}
+
+
+def check_exhausted_pools(cached, fresh):
+    """An inconclusive refresh cannot clear known depletion, even if a sibling route is available."""
+    for family, group in cached.items():
+        routes = {p["source"]: p for p in fresh.get(family, {}).get("pools", [])}
+        for pool in group.get("pools", []):
+            if pool["state"] == "exhausted" or pool.get("previous") == "exhausted":
+                confirmed = routes.get(pool["source"], {})
+                if not evidence.confirms_pool(pool, confirmed):
+                    raise FlowError("cannot confirm current status of a previously exhausted pool")
+
+
+def quota_snapshot(ctx, st, *, refresh=False):
+    """At most one cached read and one forced read in this command's private context."""
+    if not hasattr(ctx, "quota") and not refresh:
+        ctx.quota = read_quota(ctx, st, refresh=False)
+        refresh = any(pool["state"] == "exhausted" or pool.get("expired")
+                      for group in ctx.quota.values() for pool in group.get("pools", []))
+    if refresh and not getattr(ctx, "refreshed", False):
+        fresh = read_quota(ctx, st, refresh=True)
+        check_exhausted_pools(getattr(ctx, "quota", {}), fresh)
+        ctx.quota, ctx.refreshed = fresh, True
     return ctx.quota
 
 
@@ -866,9 +889,11 @@ def pool_exhausted(quota, person):
 
 def authorize(ctx, st, a, candidates, counterparts, *, worker=False, planned=False, repeat=False):
     """Fresh evidence per command. A previous decision is an audit receipt, never permission."""
-    quota = quota_snapshot(ctx, st)
     actors = {p["family"] for p in candidates}
     others = {p["family"] for p in counterparts}
+    same = bool(actors.intersection(others))
+    disclosed_worker = worker and a.disclosure is not None
+    quota = quota_snapshot(ctx, st, refresh=same or disclosed_worker)
     active = candidates + counterparts if planned else candidates
     if any(pool_exhausted(quota, person) for person in active):
         raise FlowError("dispatch pool exhausted; wait for recovery or use an eligible route")
@@ -876,7 +901,9 @@ def authorize(ctx, st, a, candidates, counterparts, *, worker=False, planned=Fal
     opposite = "openai" if family == "google" else "google"
     # A worker still needs a future review pair even if pre-review has already finished.
     exhausted = quota.get(opposite, {}).get("state") == "exhausted"
-    if not actors.intersection(others) and not (worker and exhausted):
+    if disclosed_worker and not exhausted and quota.get(opposite, {}).get("state") != "available":
+        raise FlowError("cannot establish fallback or recovery for the requested worker")
+    if not same and not (worker and exhausted):
         return False
     paired = candidates if worker else candidates + counterparts
     live = quota.get(family, {})
@@ -926,7 +953,7 @@ def check_worker(ctx, st, sl):
     return owners
 
 
-def check_lenses(ctx, st, sl, a, *, merged=False):
+def check_lenses(ctx, st, sl, a, *, merged=False, newcomer=None):
     owners = authors_of(sl) if merged else check_worker(ctx, st, sl)
     lenses = sl.get("review_identities", {})
     expected = set(sl["active_lenses"]) | set(sl["lens_passes"])
@@ -942,7 +969,11 @@ def check_lenses(ctx, st, sl, a, *, merged=False):
                 raise FlowError("unverifiable merged approval")
         else:
             confirm_actor(ctx, st, reviewer, "Reviewer", sl=sl)
-            authorize(ctx, st, a, [reviewer], owners, repeat=True)
+    if not merged:
+        # Plan the entire set before consulting usage, including already passed
+        # lenses. No lens may approve on an earlier snapshot than its peer.
+        reviewers = list(lenses.values()) + ([newcomer] if newcomer else [])
+        return authorize(ctx, st, a, reviewers, owners, repeat=newcomer is None)
 
 
 def cmd_register_agent(ctx, st, a):
@@ -2114,14 +2145,14 @@ def cmd_enter_review(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str
     if not sl.get("worker_family"):
         raise FlowError("assign-worker must be recorded before review")
     reviewer = non_empty(a.reviewer_model, "--reviewer-model")
-    owners = check_worker(ctx, st, sl)
     person = actor(ctx, st, a.reviewer_agent_id, "Reviewer", reviewer, sl=sl)
     rev_fam = person["family"]
-    if not fresh:
-        check_lenses(ctx, st, sl, a)
     if sl.setdefault("lens_history", {}).setdefault(person["session"], lens) != lens:
         raise FlowError("independent sessions required for distinct review lenses")
-    fallback = authorize(ctx, st, a, [person], owners)
+    if fresh:
+        fallback = authorize(ctx, st, a, [person], check_worker(ctx, st, sl))
+    else:
+        fallback = check_lenses(ctx, st, sl, a, newcomer=person)
     verify_main(st)
     wt = Path(sl["worktree"])
     if not wt.is_dir():

@@ -1,5 +1,6 @@
 """Exercise the production CLI against temporary repositories and isolated fake Paseo accounts."""
 import json
+import subprocess
 import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
@@ -83,6 +84,149 @@ class ReviewFixture(ArchiveFixture):
         self.command("verify-integration", "--cmd", self.success)
         self.assertEqual(self.ledger()["state"], "COMPLETED")
         self.assertFalse(self.wt("fix").exists())
+
+
+class UsageReadTests(ReviewFixture):
+    cached = ["usage", "--json"]
+    fresh = ["usage", "--refresh", "--json"]
+
+    def split_reports(self, cached, fresh, *, fail=False, **options):
+        self.usage(*cached, **options)
+        rows = json.loads(self.data.read_bytes())["reports"]
+        self.usage(*fresh)
+        self.write(**json.loads(self.data.read_bytes()), cached_reports=rows, refresh_fails=fail)
+
+    def check_calls(self, expected, *args, rejected=False):
+        before = len(self.calls("usage"))
+        if rejected:
+            self.refused(*args)
+        else:
+            self.command(*args)
+        self.assertEqual(self.calls("usage")[before:], expected)
+
+    def assign(self, worker=WORKER):
+        self.begin()
+        self.command(*self.isolate)
+        aid = self.registered("Worker", worker)
+        return ("assign-worker", "--slice", "fix", "--model", worker, "--agent-id", aid)
+
+    def test_normal_cross_family_uses_one_cached_read_per_command(self):
+        assign = self.assign()
+        self.split_reports((50, 50), (0, 0))
+        self.check_calls([self.cached], *assign)
+        self.commit(self.wt("fix"), "change", "ready")
+        cross = self.registered("Reviewer", REVIEWER)
+        self.check_calls([self.cached], *self.enter_args(cross, REVIEWER))
+        self.check_calls([self.cached], "record-review", "--slice", "fix", "--verdict", "PASS", "--blockers", "0")
+        self.check_calls([self.cached], "integrate", "--slice", "fix")
+        self.assertFalse(self.ledger().get("degradations"))
+
+    def test_cached_exhaustion_needs_positive_route_recovery(self):
+        assign = self.assign()
+        both = [self.cached, self.fresh]
+        for cached, fresh, options in (
+                ((0, 50), (0, 50), {}), ((0, 50), (None, 50), {}), ((0, 50), (50, 50), {"fail": True}),
+                ((50, 0), (50, None), {}), ((0, 50), (None, None), {"stale": True}),
+                ((0, 50), (None, None), {"expired": True}), ((50, 50), (0, 50), {"stale": True})):
+            self.split_reports(cached, fresh, **options)
+            self.check_calls(both, *assign, rejected=True)
+        self.split_reports((0, 50), (50, 50))
+        self.check_calls(both, *assign)
+
+    def test_unknown_cross_family_can_continue_without_exhaustion(self):
+        assign = self.assign()
+        self.split_reports((None, None), (None, None), fail=True)
+        self.check_calls([self.cached], *assign)
+        self.split_reports((50, 50), (None, None), stale=True, fail=True)
+        self.check_calls([self.cached, self.fresh], *assign)
+
+    def test_only_cached_usage_has_a_short_timeout(self):
+        assign = self.assign()
+        original = flow.run_paseo
+        seen = []
+
+        def slow(ctx, args, timeout=None):
+            seen.append((args, timeout))
+            if args[0] == "usage":
+                raise subprocess.TimeoutExpired("usage", timeout)
+            return original(ctx, args, timeout=timeout)
+
+        with patch.object(flow, "run_paseo", slow):
+            self.command(*assign)
+            self.refused(*assign, *DISCLOSED)
+        self.assertIn((self.cached, 2), seen)
+        self.assertIn((self.fresh, 30), seen)
+        self.assertTrue(all(timeout == 30 for args, timeout in seen if args != self.cached))
+
+    def test_explicit_thinking_option_uses_existing_catalog(self):
+        assign = self.assign()
+        row = self.rows()[0]
+        path = self.metadata_path(row)
+        stored = json.loads(path.read_bytes())
+        stored["runtimeInfo"]["thinkingOptionId"] = "high"
+        flow.write_private(path, json.dumps(stored))
+        self.write(rows=self.rows(), thinking=["low"])
+        self.refused(*assign)
+        self.write(rows=self.rows(), thinking=["high", "low"])
+        self.command(*assign)
+        # A provider that omits optional catalog metadata is still supported.
+        self.write(rows=self.rows())
+        self.command(*assign)
+
+    def test_second_lens_never_changes_an_earlier_decision_silently(self):
+        self.begin("2")
+        self.split_reports((50, 50), (50, 0))
+        author, opponent = self.prepare_design()
+        self.finish(author)
+        self.finish(opponent)
+        self.command("align", "--slices", "fix", "--verify-cmd", self.success, "--auto-authorized")
+        self.pre_review()
+        self.implement_as(WORKER, disclosure=())
+        self.assertEqual(self.calls("usage"), [self.cached] * 3)
+        for first, second in (("A", "B"), ("B", "A")):
+            cross = self.registered("Reviewer", REVIEWER)
+            same = self.registered("Reviewer", WORKER)
+            self.check_calls([self.cached], *self.enter_args(cross, REVIEWER, lens=first))
+            self.passed(first)
+            before = len(self.calls())
+            self.check_calls([self.fresh], *self.enter_args(same, lens=second), *DISCLOSED, rejected=True)
+            calls = self.calls()[before:]
+            self.assertEqual(calls.count(["ls", "--global", "--all", "--json"]), 1)
+            self.assertEqual(calls.count(["provider", "ls", "--json"]), 1)
+            self.assertEqual(len([c for c in calls if c[:2] == ["provider", "models"]]), 2)
+            self.assertCountEqual([c[1] for c in calls if c[0] == "inspect"],
+                                  [cross, same, self.slice("fix")["worker_agent_id"]])
+            self.command("reopen-review", "--slice", "fix", "--reason", "quota changed")
+
+    def forced_path(self, model, survivor):
+        assign = self.assign(model)
+        both_available = (50, 50)
+        self.split_reports(survivor, (None, None), fail=True)
+        self.check_calls([self.fresh], *assign, *DISCLOSED, rejected=True)
+        self.split_reports(both_available, survivor)
+        self.check_calls([self.fresh], *assign, *DISCLOSED)
+        self.commit(self.wt("fix"), "change", "ready")
+        same = self.registered("Reviewer", model)
+        enter = self.enter_args(same, model) + DISCLOSED
+        self.split_reports(survivor, both_available)
+        self.check_calls([self.fresh], *enter, rejected=True)
+        self.split_reports(both_available, survivor)
+        self.check_calls([self.fresh], *enter)
+        passed = ("record-review", "--slice", "fix", "--verdict", "PASS", "--blockers", "0")
+        self.split_reports(survivor, (None, None), fail=True)
+        self.check_calls([self.fresh], *passed, rejected=True)
+        self.split_reports(both_available, survivor)
+        self.check_calls([self.fresh], *passed)
+        self.split_reports(survivor, both_available)
+        self.check_calls([self.fresh], "integrate", "--slice", "fix", rejected=True)
+        self.split_reports(both_available, survivor)
+        self.check_calls([self.fresh], "integrate", "--slice", "fix")
+
+    def test_codex_only_forces_one_read_each_time(self):
+        self.forced_path(WORKER, (50, 0))
+
+    def test_gemini_only_forces_one_read_each_time(self):
+        self.forced_path(REVIEWER, (0, 50))
 
 
 class ReviewPolicyTests(ReviewFixture):
@@ -169,6 +313,7 @@ class ReviewPolicyTests(ReviewFixture):
         self.command(*self.enter_args(b, model, lens="B"), *notice)
         self.passed("B")
         self.complete()
+        self.assertTrue(all(call == ["usage", "--refresh", "--json"] for call in self.calls("usage")))
         receipts = self.ledger()["degradations"]
         self.assertEqual([r["command"] for r in receipts], [
             "record-redteam", "record-prereview", "assign-worker", "enter-review", "enter-review"])
