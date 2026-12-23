@@ -1,0 +1,95 @@
+"""Offline contract tests for the provider registry and usage adapters."""
+import json
+import tempfile
+import unittest
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+from test_flow import flow
+
+evidence = flow.evidence
+
+
+class EvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.now = datetime.now(timezone.utc)
+        self.future = (self.now + timedelta(hours=1)).isoformat()
+        self.stamp = self.now.isoformat()
+
+    def entry(self, source, *windows):
+        rows = [dict(id=name, remainingPct=pct, resetsAt=self.future) for name, pct in windows]
+        return dict(sourceId=source, fetchedAt=self.stamp, successfulAt=self.stamp,
+                    report=dict(status="available", windows=rows))
+
+    def test_deny_ambiguous_forwarders_and_unknowns(self):
+        for route in ("claude/opus", "openai/claude", "antigravity/gemini-claude", "google/gemma-3",
+                      "codex/gpt-anthropic", "openrouter/anthropic/haiku", "codex/auto",
+                      "antigravity/gemini-pro-orchestrator", "proxy/gpt-9", "gemini/gemini-gpt",
+                      "antigravity/gemini-fallback", "codex/gpt-codex-sonnet", "gpt-9"):
+            with self.subTest(route=route), self.assertRaises(ValueError):
+                evidence.family(route)
+
+    def test_capabilities_are_versioned_and_not_extensible_by_accident(self):
+        base = evidence.policy()
+        self.assertEqual(base["version"], 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "review-policy.json"
+            with self.assertRaises(ValueError):
+                evidence.policy(path)
+            for patch in (dict(version=True), dict(version=2), dict(max_age_seconds=0), dict(max_age_seconds=301),
+                          dict(ordinary_fallback="yes"), dict(allow_high_risk=True)):
+                flow.write_private(path, json.dumps(dict(base, **patch)))
+                with self.assertRaises(ValueError):
+                    evidence.policy(path)
+            flow.write_private(path, '{"version":1,' + json.dumps(base)[1:])
+            with self.assertRaises(ValueError):
+                evidence.policy(path)
+
+    def test_underlying_session_is_independent_of_model_and_plugin_encoding(self):
+        session = str(uuid.uuid4())
+        keys = set()
+        for field, leaf in (("sessionId", "gemini-a"), ("conversationId", "gemini-b")):
+            payload = {"version": 1, "data": {field: session}}
+            spec = dict(provider="antigravity", sessionId="plugin:" + json.dumps(payload))
+            doc = dict(provider="antigravity", config=dict(model=leaf), runtimeInfo=dict(spec, model=leaf),
+                       persistence=dict(spec, metadata={"pluginProviderPersistence": payload}))
+            keys.add(evidence._native(doc, "antigravity", leaf))
+            payload["data"][field] = str(uuid.uuid4())
+            with self.assertRaises(ValueError):
+                evidence._native(doc, "antigravity", leaf)
+        self.assertEqual(len(keys), 1)
+
+    def test_all_eligible_pools_are_counted(self):
+        client = SimpleNamespace(_review_catalog={"codex": {"gpt-test"}, "antigravity": {"gemini-test", "o9"}})
+        reports = [self.entry("codex", ("weekly", 0)),
+                   self.entry("antigravity", ("gemini-weekly", 40), ("3p-weekly", 10))]
+        client.read = lambda *args: reports
+        live = evidence.quota(client)
+        self.assertEqual(live["openai"]["providers"], ["antigravity"])
+        self.assertEqual(live["google"]["state"], "available")
+        reports[1]["report"]["windows"][1]["remainingPct"] = 0
+        self.assertEqual(evidence.quota(client)["openai"]["state"], "exhausted")
+        reports[1]["report"]["windows"].pop()
+        self.assertEqual(evidence.quota(client)["openai"]["state"], "unknown")
+        reports.append(reports[1])
+        self.assertEqual(evidence.quota(client)["google"]["state"], "unknown")
+
+    def test_only_fresh_explicit_scoped_reports(self):
+        e = self.entry("codex", ("weekly", 0))
+        project = lambda: evidence._summary([("codex", "")], [e], self.now, 120)["state"]
+        self.assertEqual(project(), "exhausted")
+        for bad in (None, False, -1, "0", float("inf"), float("nan")):
+            e["report"]["windows"][0]["remainingPct"] = bad
+            self.assertEqual(project(), "unknown")
+        e["report"] = dict(status="error", error=dict(code="quota_exhausted", pool="codex", resetsAt=self.future))
+        self.assertEqual(project(), "exhausted")
+        for patch in (dict(code="rate_limit"), dict(code="timeout"), dict(code="offline"), dict(pool="one-model"),
+                      dict(resetsAt=self.stamp), dict(resetsAt=None)):
+            old = e["report"]["error"]
+            e["report"]["error"] = dict(old, **patch)
+            self.assertEqual(project(), "unknown")
+            e["report"]["error"] = old
+        e["successfulAt"] = self.future
+        self.assertEqual(project(), "unknown")

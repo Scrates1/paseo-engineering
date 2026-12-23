@@ -13,6 +13,20 @@
       "config": "tests/specs/ArchiveLiveness.cfg",
       "mode": "liveness",
       "minDistinctStates": 100
+    },
+    {
+      "label": "Review",
+      "spec": "tests/specs/Review.tla",
+      "config": "tests/specs/Review.cfg",
+      "mode": "safety",
+      "minDistinctStates": 60
+    },
+    {
+      "label": "ReviewLiveness",
+      "spec": "tests/specs/Review.tla",
+      "config": "tests/specs/ReviewLiveness.cfg",
+      "mode": "liveness",
+      "minDistinctStates": 60
     }
   ],
   "brokenMutations": [
@@ -87,6 +101,46 @@
       "expectedExitCode": 12,
       "expectedStatus": "invariant",
       "expectedProperty": "CheckoutProtected"
+    },
+    {
+      "label": "ReviewBrokenRisk",
+      "spec": "tests/specs/Review.tla",
+      "config": "tests/specs/ReviewBrokenRisk.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "RiskBound"
+    },
+    {
+      "label": "ReviewBrokenEvidence",
+      "spec": "tests/specs/Review.tla",
+      "config": "tests/specs/ReviewBrokenEvidence.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "FreshEvidence"
+    },
+    {
+      "label": "ReviewBrokenIdentity",
+      "spec": "tests/specs/Review.tla",
+      "config": "tests/specs/ReviewBrokenIdentity.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "Independent"
+    },
+    {
+      "label": "ReviewBrokenRenewal",
+      "spec": "tests/specs/Review.tla",
+      "config": "tests/specs/ReviewBrokenRenewal.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "Rechecked"
+    },
+    {
+      "label": "ReviewBrokenApproval",
+      "spec": "tests/specs/Review.tla",
+      "config": "tests/specs/ReviewBrokenApproval.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "Approved"
     }
   ],
   "traces": [
@@ -109,6 +163,19 @@
         "Drift",
         "Restore",
         "Cleanup"
+      ]
+    },
+    {
+      "label": "Review recovery on a pinned commit",
+      "spec": "tests/specs/Review.tla",
+      "config": "tests/specs/Review.cfg",
+      "producerCmd": "python -B tests/trace_review.py",
+      "requiredActions": [
+        "Open",
+        "Pass",
+        "Recover",
+        "Reopen",
+        "Merge"
       ]
     }
   ]

@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""Local, read-only Paseo evidence. Never trust a model alias or inspect a transcript."""
+
+import hashlib
+import json
+import math
+import re
+import stat
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+POLICY = Path(__file__).resolve().parents[1] / "review-policy.json"
+SOURCES = {"antigravity", "codex", "openai", "gemini", "google"}
+
+
+def _require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def _unique(pairs):
+    obj = dict(pairs)
+    _require(len(obj) == len(pairs), "duplicate field")
+    return obj
+
+
+def _read(path):
+    try:
+        before = path.lstat()
+        _require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1, "unsafe evidence file")
+        with path.open("rb") as stream:
+            data = stream.read()
+        after = path.lstat()
+        _require((before.st_dev, before.st_ino, before.st_mtime_ns, before.st_size) ==
+                 (after.st_dev, after.st_ino, after.st_mtime_ns, len(data)), "evidence changed")
+        obj = json.loads(data, object_pairs_hook=_unique)
+        _require(isinstance(obj, dict), "expected an object")
+        return obj
+    except (OSError, RecursionError, ValueError) as exc:
+        raise ValueError("missing, invalid or unstable evidence file") from exc
+
+
+def policy(path=None):
+    """The only editable switches. High risk, session separation and family allowlist are hard gates."""
+    d = _read(POLICY if path is None else Path(path))
+    _require(set(d) == {"version", "ordinary_fallback", "max_age_seconds"}
+             and type(d["version"]) is int and d["version"] == 1
+             and type(d["ordinary_fallback"]) is bool
+             and type(d["max_age_seconds"]) is int and 1 <= d["max_age_seconds"] <= 300,
+             "unsupported review-policy.json")
+    return d
+
+
+def family(model):
+    """Narrower than historical ledger recognition. No arbitrary forwards or auto routers."""
+    _require(isinstance(model, str) and re.fullmatch(r"[a-z]+/[a-z0-9][a-z0-9._-]*", model)
+             and not re.search("claude|anthropic|opus|sonnet|haiku|fallback|orchestrator|auto", model),
+             "unverified or prohibited route")
+    provider, leaf = model.split("/")
+    if provider in ("google", "gemini", "antigravity") and re.fullmatch(r"gemini(-[a-z0-9._-]+)?", leaf):
+        _require(not re.search("gpt|codex", leaf), "ambiguous model")
+        return "google"
+    if provider in ("openai", "codex", "antigravity") and re.fullmatch(
+            r"(gpt|chatgpt|codex|o[0-9]+)(-[a-z0-9._-]+)?", leaf) and "gemini" not in leaf:
+        return "openai"
+    raise ValueError("no approved provider/model mapping")
+
+
+def _uuid(value):
+    _require(isinstance(value, str) and len(value) == 36, "unknown session")
+    canonical = str(uuid.UUID(value))
+    _require(canonical == value.lower() and uuid.UUID(value).int, "invalid session")
+    return canonical
+
+
+def _native(agent, provider, model):
+    rt, persistence = agent["runtimeInfo"], agent["persistence"]
+    meta = persistence.get("metadata", {})
+    raw = rt["sessionId"]
+    _require(rt["provider"] == persistence["provider"] == agent["provider"] == provider
+             and rt["model"] == agent["config"]["model"] == model
+             and persistence["sessionId"] == raw and isinstance(raw, str)
+             and meta.get("model", model) == model and meta.get("provider", provider) == provider,
+             "runtime and persisted identity disagree")
+    if provider == "antigravity":
+        _require(raw.startswith("plugin:"), "missing provider persistence")
+        wrapped = json.loads(raw[7:], object_pairs_hook=_unique)
+        _require(wrapped == meta["pluginProviderPersistence"] and wrapped["version"] == 1,
+                 "inconsistent plugin persistence")
+        data = wrapped["data"]
+        native = {_uuid(data[k]) for k in ("conversationId", "sessionId") if k in data}
+        _require(len(native) == 1, "ambiguous provider session")
+        raw = native.pop()
+    elif provider == "codex":
+        _require(meta["threadId"] == raw, "thread and session disagree")
+    return hashlib.sha256(_uuid(raw).encode("ascii")).hexdigest()
+
+
+def _stored(home, agent_id):
+    base = Path(home) / "agents"
+    _require(not base.is_symlink() and base.is_dir(), "missing local agent registry")
+    candidates = list(base.glob("*/" + _uuid(agent_id) + ".json"))
+    _require(len(candidates) == 1 and not candidates[0].parent.is_symlink()
+             and candidates[0].resolve().parent.parent == base.resolve(), "ambiguous agent record")
+    return _read(candidates[0])
+
+
+def _coordinator(client, agent_id):
+    _require(client.st["coordinator_id"] == agent_id, "not this coordinator")
+    rows = [r for r in client.listing() if r.get("id") == agent_id]
+    _require(len(rows) == 1, "coordinator missing or ambiguous")
+    return rows[0], client.read("inspect", agent_id)
+
+
+def _catalog(client):
+    """Cache only within a single CLI transition. Never carry evidence across retries."""
+    if hasattr(client, "_review_catalog"):
+        return client._review_catalog
+    providers = client.read("provider", "ls")
+    _require(isinstance(providers, list), "unknown providers")
+    by_provider = {}
+    for entry in providers:
+        source = entry["provider"]
+        if source not in SOURCES or str(entry.get("enabled")).lower() in ("disabled", "false"):
+            continue
+        _require(source not in by_provider, "ambiguous provider inventory")
+        by_provider[source] = set()
+        if entry["status"] != "available" or str(entry.get("enabled")).lower() not in ("enabled", "true"):
+            continue
+        models = client.read("provider", "models", source)
+        _require(isinstance(models, list) and models, "unverified model catalog")
+        by_provider[source] = {m["id"] for m in models}
+    client._review_catalog = by_provider
+    return by_provider
+
+
+def identity(client, agent_id, record):
+    """Resolve a registered child or the ledger coordinator against the same local service."""
+    try:
+        if record is None:
+            row, detail = _coordinator(client, agent_id)
+        else:
+            row = client.lookup(agent_id, record)
+            detail = client.inspect(row)
+        provider, model = detail["Provider"], detail["Model"]
+        full = provider + "/" + model
+        group = family(full)
+        stored = _stored(client.service["home"], agent_id)
+        _require(stored["id"] == detail["Id"] == row["id"] == agent_id and row["provider"] == full
+                 and row["archivedAt"] is None and detail["ArchivedAt"] is None
+                 and row["updatedAt"] == detail["UpdatedAt"]
+                 and stored.get("updatedAt", row["updatedAt"]) == row["updatedAt"]
+                 and (record is None or row.get("labels") == stored.get("labels"))
+                 and row["workspaceId"] and row["workspaceId"] == stored["workspaceId"]
+                 and Path(stored["cwd"]).resolve() == Path(detail["Cwd"]).expanduser().resolve()
+                 and model in _catalog(client).get(provider, set()), "agent registration or model drift")
+        return dict(session=_native(stored, provider, model), model=full, family=group, agent_id=agent_id)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
+        raise ValueError("cannot verify live provider, model and native session") from exc
+
+
+def _utc(stamp):
+    date = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    _require(date.tzinfo is not None, "missing timezone")
+    return date.astimezone(timezone.utc)
+
+
+def _window(w, now):
+    pct = w["remainingPct"]
+    used = w.get("usedPct")
+    if pct is None and used is None and (w.get("disabled") is True or w.get("label", "").endswith(" · Disabled")):
+        return None
+    _require(type(pct) in (int, float) and 0 <= pct <= 100 and
+             (used is None or (type(used) in (int, float) and math.isclose(used + pct, 100))),
+             "invalid consumption")
+    reset = w.get("resetsAt")
+    _require((reset is None and pct > 0) or _utc(reset) > now, "unknown or obsolete reset")
+    return dict(id=w["id"], remainingPct=pct, resetsAt=reset)
+
+
+def _pool(entry, prefix, now, ttl):
+    fetched, success = _utc(entry["fetchedAt"]), _utc(entry["successfulAt"])
+    _require(0 <= (now - fetched).total_seconds() <= ttl and fetched <= success <= now,
+             "stale, failed or future quota observation")
+    report = entry["report"]
+    if report["status"] == "error":
+        error = report["error"]
+        pool = prefix.rstrip("-") or entry["sourceId"]
+        _require(error["code"] == "quota_exhausted" and error["pool"] == pool
+                 and not report.get("windows") and _utc(error["resetsAt"]) > now,
+                 "unrecognized or unscoped quota error")
+        return dict(source=entry["sourceId"], pool=pool, fetchedAt=entry["fetchedAt"],
+                    maxAgeSeconds=ttl, resetsAt=error["resetsAt"], state="exhausted", error=error["code"])
+    _require(report["status"] == "available" and not entry.get("error") and not report.get("error"),
+             "missing authoritative usage")
+    windows = {}
+    for w in report["windows"]:
+        name = w["id"]
+        if prefix and not name.startswith(prefix):
+            _require(name.startswith("3p-" if prefix == "gemini-" else "gemini-"), "unknown account pool")
+            continue
+        _require(name not in windows and name[len(prefix):] in ("5h", "weekly", "daily", "monthly", "primary", "secondary"),
+                 "unmapped usage window")
+        windows[name] = _window(w, now)
+    active = [w for w in windows.values() if w]
+    _require(active, "no active quota windows")
+    state = "exhausted" if min(w["remainingPct"] for w in active) == 0 else "available"
+    return dict(source=entry["sourceId"], pool=prefix.rstrip("-") or entry["sourceId"],
+                fetchedAt=entry["fetchedAt"], maxAgeSeconds=ttl, windows=active, state=state)
+
+
+def _agy_openai(model):
+    try:
+        return family("antigravity/" + model) == "openai"
+    except ValueError:
+        return False
+
+
+def _routes(catalog):
+    routes = {"openai": [], "google": []}
+    for provider, models in catalog.items():
+        if provider != "antigravity":
+            group = "openai" if provider in ("codex", "openai") else "google"
+            routes[group].append((provider, ""))
+            continue
+        routes["google"].append((provider, "gemini-"))
+        if any(_agy_openai(m) for m in models):
+            routes["openai"].append((provider, "3p-"))
+    return routes
+
+
+def _summary(routes, entries, now, ttl):
+    pools = []
+    for source, prefix in routes:
+        matches = [r for r in entries if r.get("sourceId") == source]
+        try:
+            _require(len(matches) == 1, "missing or ambiguous account mapping")
+            pools.append(_pool(matches[0], prefix, now, ttl))
+        except (TypeError, ValueError, AttributeError, KeyError, OverflowError):
+            pools.append(dict(source=source, state="unknown"))
+    providers = [p["source"] for p in pools if p["state"] == "available"]
+    exhausted = pools and all(p["state"] == "exhausted" for p in pools)
+    return dict(pools=pools, providers=providers,
+                state="available" if providers else ("exhausted" if exhausted else "unknown"))
+
+
+def quota(client):
+    """Read fresh account reports, projected without private account details or raw CLI errors."""
+    unknown = {k: dict(state="unknown", pools=[], providers=[]) for k in ("openai", "google")}
+    try:
+        ttl = policy()["max_age_seconds"]
+        catalog = _catalog(client)
+        entries = client.read("usage", "--refresh")
+        now = datetime.now(timezone.utc)
+        if not isinstance(entries, list):
+            return unknown
+        return {k: _summary(routes, entries, now, ttl) for k, routes in _routes(catalog).items()}
+    except (OSError, TypeError, KeyError, ValueError, AttributeError, OverflowError):
+        return unknown
