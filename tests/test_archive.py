@@ -7,13 +7,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 import test_flow
-from test_flow import flow
+from test_flow import flow, WORKER, REVIEWER
 
 PARENT = "12345678-1234-1234-1234-123456789abc"
 UPDATED = "2026-12-16T01:00:00.123Z"
 
 
-class ArchiveTests(test_flow.FlowTestBase):
+class ArchiveFixture(test_flow.FlowTestBase):
+    use_actor_doubles = False
     mock_source = Path(__file__).with_name("fake_paseo.py").read_text(encoding="utf-8")
 
     def setUp(self):
@@ -62,7 +63,23 @@ class ArchiveTests(test_flow.FlowTestBase):
         calls = [json.loads(line) for line in self.log.read_text().splitlines()]
         return [c for c in calls if not cmd or c[0] == cmd]
 
-    def child(self, role, sid=None, external=False):
+    def metadata_path(self, row):
+        return self.home / "agents" / "fixture" / (row["id"] + ".json")
+
+    def metadata(self, row, session):
+        provider, model = row["provider"].split("/")
+        metadata = dict(threadId=session)
+        if provider == "antigravity":
+            wrapped = {"version": 1, "data": {"sessionId": session}}
+            metadata = dict(pluginProviderPersistence=wrapped)
+            session = "plugin:" + json.dumps(wrapped)
+        data = dict(id=row["id"], provider=provider, workspaceId=row["workspaceId"],
+                    cwd=row["cwd"], config=dict(model=model), labels=row["labels"],
+                    runtimeInfo=dict(provider=provider, model=model, sessionId=session),
+                    persistence=dict(provider=provider, sessionId=session, metadata=metadata))
+        flow.write_private(self.metadata_path(row), json.dumps(data))
+
+    def child(self, role, sid=None, external=False, model=None, session=None):
         st = self.ledger()
         sl = st["slices"][sid] if sid else {}
         labels = {"paseo.parent-agent-id": PARENT, "paseo.parent-server-id": "local",
@@ -74,7 +91,11 @@ class ArchiveTests(test_flow.FlowTestBase):
         row = dict(id=str(uuid.uuid4()), labels=labels, status="idle", archivedAt=None, updatedAt=UPDATED,
                    workspaceId=sl.get("workspace_id") or "wks_main", cwd=sl.get("worktree", str(self.repo)),
                    backgroundWork={"count": 0}, title="[Worker] unreliable title")
-        self.write(rows=self.rows() + [row])
+        row["provider"] = model or (REVIEWER if role in ("Reviewer", "Red-Team") else WORKER)
+        self.metadata(row, session or str(uuid.uuid4()))
+        state = json.loads(self.data.read_bytes())
+        state["rows"].append(row)
+        self.write(**state)
         return row
 
     def register(self, row, sid=None, expected=0, role=None):
@@ -91,7 +112,7 @@ class ArchiveTests(test_flow.FlowTestBase):
         self.checkout = self.wt(sid)
         worker = self.child("Worker", sid)
         self.register(worker, sid)
-        self.command("assign-worker", "--slice", sid, "--model", "openai/gpt", "--agent-id", worker["id"])
+        self.command("assign-worker", "--slice", sid, "--model", WORKER, "--agent-id", worker["id"])
         return worker
 
     def reviewed(self, backend="paseo"):
@@ -100,12 +121,34 @@ class ArchiveTests(test_flow.FlowTestBase):
         self.commit(self.checkout, "change", "reviewed")
         r = self.child("Reviewer", "fix", external=True)
         self.register(r, "fix")
-        self.command("enter-review", "--slice", "fix", "--reviewer-model", "anthropic/claude",
+        self.command("enter-review", "--slice", "fix", "--reviewer-model", REVIEWER,
                      "--reviewer-agent-id", r["id"])
         self.command("record-review", "--slice", "fix", "--verdict", "PASS", "--blockers", "0")
         self.command("integrate", "--slice", "fix")
         return w, r
 
+    def prepare_design(self, *, author_model=WORKER, opponent_model=REVIEWER, disclosure=()):
+        author = self.child("Explorer", model=author_model)
+        self.register(author)
+        self.command("record-explore", "--author-models", author_model, "--author-agent-ids", author["id"],
+                     "--summary", "options")
+        challenger = self.child("Red-Team", model=opponent_model)
+        self.register(challenger)
+        self.command("record-redteam", "--model", opponent_model, "--agent-id", challenger["id"],
+                     "--summary", "risks", *disclosure)
+        return author, challenger
+
+    def pre_review(self, *, model=REVIEWER, worker=WORKER, disclosure=()):
+        a, b = (self.child("Reviewer", model=model) for _ in range(2))
+        self.register(a)
+        self.register(b)
+        self.command("record-prereview", "--reviewer-a-model", model, "--reviewer-b-model", model,
+                     "--reviewer-a-agent-id", a["id"], "--reviewer-b-agent-id", b["id"],
+                     "--planned-worker-models", worker, "--blockers", "0", *disclosure)
+        return a, b
+
+
+class ArchiveTests(ArchiveFixture):
     def test_legacy_no_discovery_and_read_only_status(self):
         self.command("status", expected=2)
         self.assertFalse(self.run_dir.exists())
@@ -115,7 +158,7 @@ class ArchiveTests(test_flow.FlowTestBase):
             del st[key]
         flow.write_private(self.state_file, json.dumps(st))
         self.command(*self.isolate)
-        self.command("assign-worker", "--slice", "fix", "--agent-id", str(uuid.uuid4()), "--model", "openai/gpt")
+        self.command("assign-worker", "--slice", "fix", "--agent-id", str(uuid.uuid4()), "--model", WORKER, expected=2)
         self.command("discard-slice", "--slice", "fix", "--reason", "abandoned")
         self.command("status")
         self.command("retry-cleanup")
@@ -300,7 +343,7 @@ class ArchiveTests(test_flow.FlowTestBase):
         w = self.managed()
         r = self.child("Reviewer")
         self.register(r)
-        self.command("assign-worker", "--slice", "fix", "--model", "openai/gpt", "--agent-id", r["id"], expected=2)
+        self.command("assign-worker", "--slice", "fix", "--model", WORKER, "--agent-id", r["id"], expected=2)
         for mode in ("fail", "noop"):
             self.write(rows=[w, r], mode=mode)
             if mode == "fail":
@@ -314,7 +357,7 @@ class ArchiveTests(test_flow.FlowTestBase):
         self.assertNotIn("archived_at", self.ledger()["agents"][r["id"]])
         self.command(*self.isolate)
         self.register(w, "fix", expected=2)
-        self.command("assign-worker", "--slice", "fix", "--model", "openai/gpt", "--agent-id", w["id"], expected=2)
+        self.command("assign-worker", "--slice", "fix", "--model", WORKER, "--agent-id", w["id"], expected=2)
 
     def test_rejection_and_reviewer_reuse(self):
         self.ready()
@@ -324,14 +367,14 @@ class ArchiveTests(test_flow.FlowTestBase):
         enter = ("enter-review", "--slice", "fix", "--reviewer-agent-id", reviewer["id"], "--reviewer-model")
         record = ("record-review", "--slice", "fix", "--verdict")
         self.commit(self.checkout, "change", "first")
-        self.command(*enter, "openai/gpt", expected=2)
-        self.command(*enter, "anthropic/claude")
+        self.command(*enter, WORKER, expected=2)
+        self.command(*enter, REVIEWER)
         self.command(*record, "BLOCKING", "--blockers", "1", "--counterexample", "empty")
         self.command("retry-cleanup", "--confirm-update", worker["id"], UPDATED)
         self.finish(reviewer, expected=2)
-        self.command("assign-worker", "--slice", "fix", "--agent-id", worker["id"], "--model", "openai/gpt")
+        self.command("assign-worker", "--slice", "fix", "--agent-id", worker["id"], "--model", WORKER)
         self.commit(self.checkout, "change", "second")
-        self.command(*enter, "anthropic/claude")
+        self.command(*enter, REVIEWER)
         self.command(*record, "PASS", "--blockers", "0")
         self.command("integrate", "--slice", "fix")
         self.assertEqual(self.calls("archive"), [])
@@ -343,17 +386,19 @@ class ArchiveTests(test_flow.FlowTestBase):
         scout = self.child("Triage")
         self.register(scout)
         self.command("triage", "--gear", "3", "--symptom", "X", "--root", "Y")
-        self.command("record-explore", "--author-models", "openai/gpt", "--summary", "options")
-        self.command("record-redteam", "--model", "anthropic/claude", "--summary", "risks")
+        author, challenger = self.prepare_design()
         self.command("align", "--slices", "fix", "--auto-authorized", "--spike-hypothesis", "test",
                      "--spike-samples", "inputs", "--go-criteria", "no failures")
         self.command(*self.isolate, "--kind", "spike")
         self.checkout = self.run_dir / "worktrees" / "fix"
         worker = self.child("Worker", "fix")
         self.register(worker, "fix")
-        self.command("assign-worker", "--slice", "fix", "--agent-id", worker["id"], "--model", "openai/gpt")
+        self.command("assign-worker", "--slice", "fix", "--agent-id", worker["id"], "--model", WORKER)
         self.commit(self.checkout, "change", "spike")
-        self.command("enter-review", "--slice", "fix", "--reviewer-model", "anthropic/claude", "--lens", "audit")
+        reviewer = self.child("Reviewer", "fix")
+        self.register(reviewer, "fix")
+        self.command("enter-review", "--slice", "fix", "--reviewer-model", REVIEWER, "--lens", "audit",
+                     "--reviewer-agent-id", reviewer["id"])
         self.command("record-review", "--slice", "fix", "--verdict", "PASS", "--blockers", "0", "--lens", "audit")
         self.assertEqual(self.calls("archive"), [])
         kill = ("decide-spike", "--slice", "fix", "--decision", "kill", "--summary", "failed")
@@ -362,10 +407,12 @@ class ArchiveTests(test_flow.FlowTestBase):
         self.assertIn("finish-agent", self.command(*kill, expected=2))
         self.assertFalse(self.calls("archive"))
         self.assertNotIn("pending_cleanup", self.ledger())
-        self.finish(explorer)
+        for row in (author, challenger, explorer):
+            self.finish(row)
         self.command(*kill)
         self.assertEqual(self.ledger()["state"], "DISCARDED")
-        self.assertCountEqual([c[1] for c in self.calls("archive")], [worker["id"], scout["id"], explorer["id"]])
+        self.assertCountEqual([c[1] for c in self.calls("archive")],
+                              [row["id"] for row in (worker, scout, explorer, author, challenger, reviewer)])
 
     def test_task_and_epoch_isolation(self):
         self.ready()
@@ -419,14 +466,16 @@ class ArchiveTests(test_flow.FlowTestBase):
         self.command("isolate", "--slice", "fix", "--branch", "fix", "--backend", "paseo")
         child = self.child("Worker", "fix")
         self.register(child, "fix", role="Reviewer", expected=2)
-        self.command("assign-worker", "--slice", "fix", "--model", "openai/gpt", "--agent-id", child["id"])
-        self.register(child, "fix", expected=2)
+        before = self.ledger_snapshot()
+        self.command("assign-worker", "--slice", "fix", "--model", WORKER, "--agent-id", child["id"], expected=2)
+        self.assertEqual(before, self.ledger_snapshot())
+        self.register(child, "fix", role="Reviewer", expected=2)
         self.assertFalse(self.ledger().get("agents"))
         self.command("discard-slice", "--slice", "fix", "--reason", "end", expected=2)
         self.assertTrue(self.wt("fix").exists())
         self.assertIn("unarchived", self.ledger()["pending_cleanup"]["hold"])
         self.assertIn("unarchived", self.command("status"))
-        self.assertIn(child["id"], json.loads(self.command("status", "--json"))["unregistered_ids"])
+        self.assertNotIn(child["id"], json.loads(self.command("status", "--json")).get("agents", {}))
         self.write(rows=[dict(child, workspaceId="other", cwd=str(self.wt("fix") / "subdir"))])
         self.command("retry-cleanup", expected=2)
         self.assertEqual(len(self.calls("workspace")), 1)
@@ -511,7 +560,7 @@ class ArchiveTests(test_flow.FlowTestBase):
             self.ready()
             self.command("isolate", "--slice", "fix", "--branch", "fix", "--backend", "auto")
             self.assertEqual(self.slice("fix")["backend"], "git")
-            self.command("assign-worker", "--slice", "fix", "--model", "openai/gpt", "--agent-id", "opaque-id")
+            self.command("assign-worker", "--slice", "fix", "--model", WORKER, "--agent-id", "opaque-id", expected=2)
             self.command("discard-slice", "--slice", "fix", "--reason", "end")
         self.assertFalse(self.wt("fix").exists())
         self.assertFalse(self.calls())
@@ -657,9 +706,12 @@ class ArchiveTests(test_flow.FlowTestBase):
                               [row["id"] for row in [worker, reviewer, *scouts]])
 
     def test_dispute_discard_requires_evidence_even_for_an_external_scout(self):
-        self.gear2_ready("fix")
-        self.command(*self.isolate)
-        self.command("assign-worker", "--slice", "fix", "--model", "claude/opus")
+        self.command(*self.init)
+        self.command("triage", "--gear", "2", "--symptom", "X", "--root", "Y")
+        self.prepare_design()
+        self.command("align", "--slices", "fix")
+        self.pre_review()
+        self.managed(backend="git")
         scout = self.child("Red-Team", "fix", external=True)
         self.register(scout, "fix")
         for _ in range(2):

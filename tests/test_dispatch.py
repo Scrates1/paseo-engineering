@@ -143,7 +143,7 @@ sys.exit(int(os.environ['EXIT']))
         bucket = week if window == "weekly" else short
         bucket["remaining_fraction"] = "raw"
         raw = json.dumps(doc).replace('"raw"', token)
-        return self.run_command("plan agy/claude agy/gpt", raw, parse_float=Decimal)
+        return self.run_command("plan agy/gpt agy/gpt", raw, parse_float=Decimal)
 
     def test_exact_tier_edges_in_both_windows(self):
         for window in ("weekly", "5h"):
@@ -176,12 +176,12 @@ sys.exit(int(os.environ['EXIT']))
                 self.assertEqual(self.run_command("wait fake", wait, 1), {"status": "unknown"})
 
     def test_minimum_calls_serial_and_refresh(self):
-        self.assertEqual(self.run_command("plan claude codex non-agy", {}), {"routes": ["native"] * 3})
+        self.assertEqual(self.run_command("plan codex codex non-agy", {}), {"routes": ["native"] * 3})
         self.assertEqual(self.calls.read_text(), "")
         doc = usage()
         doc["private"] = "private" * 10000
         short = doc["command"]["data"]["groups"][0]["buckets"][0]
-        args = "plan agy/gpt agy/gemini agy/claude codex"
+        args = "plan agy/gpt agy/gemini agy/gpt codex"
         for left, first, second in ((.2, "serial", "queue"), (.1, "reserve", "queue"),
                                     (0, "cooldown", "cooldown"), (1, "normal", "normal")):
             short["remaining_fraction"] = left
@@ -200,13 +200,19 @@ sys.exit(int(os.environ['EXIT']))
         self.assertEqual(self.run_command(args, doc)["routes"], ["normal"])
         self.assertEqual(self.calls.read_text().splitlines(), ["agy usage --json"] * 3)
 
+    def test_reject_suspended_routes_before_looking_up_usage(self):
+        for name in ("agy/claude", "claude", "anthropic", "proxy/claude", "agy/sonnet"):
+            with self.subTest(name=name):
+                self.assertEqual(self.run_command("plan codex " + name, usage(), 2), {"problem": "arguments"})
+        self.assertEqual(self.calls.read_text(), "")
+
     def test_usage_failure_never_disables_native(self):
         doc = usage()
         rows = doc["command"]["data"]["groups"]
         for bad in ("{", [], '{"private":' + "9" * 10000 + "}", dict(doc, status="ERROR"), dict(doc, error="private"),
                     dict(doc, timedOut=True), dict(doc, command={"name": "private"}),
                     '{"status":"private","status":"SUCCESS",' + json.dumps(doc)[1:]):
-            self.assertEqual(self.run_command("plan agy/gemini claude non-agy", bad, 1)["routes"],
+            self.assertEqual(self.run_command("plan agy/gemini codex non-agy", bad, 1)["routes"],
                              ["unknown", "native", "native"])
         rows.pop()
         self.run_command("plan agy/gpt", doc, 1)

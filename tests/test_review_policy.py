@@ -1,0 +1,274 @@
+"""Exercise the production CLI against temporary repositories and isolated fake Paseo accounts."""
+import json
+import uuid
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
+
+from test_archive import ArchiveFixture, PARENT, UPDATED
+from test_flow import flow, WORKER, REVIEWER
+
+DISCLOSED = ("--disclosure", "Ordinary change. Other family pool exhausted. Separate sessions disclosed.")
+
+
+class ReviewFixture(ArchiveFixture):
+    def usage(self, codex=50, gemini=0, *, stale=False, expired=False):
+        now = datetime.now(timezone.utc)
+        stamp = (now - timedelta(minutes=10) if stale else now).isoformat()
+        reset = now + timedelta(hours=-1 if expired else 2)
+        reports = []
+        for source, window, remaining in (("codex", "weekly", codex), ("antigravity", "gemini-weekly", gemini)):
+            if remaining is None:
+                continue
+            data = dict(id=window, remainingPct=remaining, usedPct=100 - remaining, resetsAt=reset.isoformat())
+            reports.append(dict(sourceId=source, fetchedAt=stamp, successfulAt=stamp,
+                                report=dict(status="available", windows=[data])))
+        self.write(rows=self.rows(), reports=reports)
+
+    def survivor(self, model):
+        self.usage(50 if model == WORKER else 0, 0 if model == WORKER else 50)
+
+    def begin(self, gear="1", risk="ordinary", slices="fix"):
+        self.command(*self.init)
+        self.command("triage", "--gear", gear, "--slices", slices, "--symptom", "incorrect summary",
+                     "--root", "summary formatting", "--risk", risk, "--risk-reason",
+                     "output only" if risk == "ordinary" else "security or unclassified")
+
+    def registered(self, role, model, sid="fix", *, session=None):
+        row = self.child(role, sid, model=model, session=session)
+        self.register(row, sid)
+        return row["id"]
+
+    def implement_as(self, model, *, sid="fix", disclosure=DISCLOSED):
+        self.command("isolate", "--slice", sid, "--branch", sid, "--backend", "git")
+        worker = self.registered("Worker", model, sid)
+        self.command("assign-worker", "--slice", sid, "--model", model, "--agent-id", worker, *disclosure)
+        self.commit(self.wt(sid), "change", sid)
+        return worker
+
+    def gear1(self, model=WORKER):
+        self.begin()
+        self.survivor(model)
+        self.implement_as(model)
+        return "fix", self.registered("Reviewer", model), model
+
+    @staticmethod
+    def enter_args(reviewer, model=WORKER, *, lens="default", sid="fix"):
+        return ("enter-review", "--slice", sid, "--reviewer-model", model,
+                "--reviewer-agent-id", reviewer, "--lens", lens)
+
+    def passed(self, lens="default"):
+        self.command("record-review", "--slice", "fix", "--lens", lens, "--verdict", "PASS", "--blockers", "0")
+
+    def refused(self, *args):
+        before = self.ledger_snapshot()
+        self.command(*args, expected=2)
+        self.assertEqual(self.ledger_snapshot(), before)
+
+    def complete(self):
+        approved = self.slice("fix")["approved_head_sha"]
+        self.assertEqual(approved, self.git(self.wt("fix"), "rev-parse", "HEAD"))
+        self.command("integrate", "--slice", "fix")
+        self.assertEqual(self.ledger()["state"], "MERGED_PENDING_VERIFY")
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), approved)
+        self.command("verify-integration", "--cmd", self.success)
+        self.assertEqual(self.ledger()["state"], "COMPLETED")
+        self.assertFalse(self.wt("fix").exists())
+
+
+class ReviewPolicyTests(ReviewFixture):
+    def gear_one_path(self, model):
+        _, reviewer, _ = self.gear1(model)
+        self.assertNotEqual(reviewer, self.slice("fix")["worker_agent_id"])
+        args = self.enter_args(reviewer, model)
+        self.refused(*args)
+        self.refused(*args, "--single-family-host", *DISCLOSED)
+        self.command(*args, *DISCLOSED)
+        self.passed()
+        evidence = json.dumps(self.ledger()["degradations"])
+        for item in (reviewer, model, self.slice("fix")["worker_agent_id"], DISCLOSED[1], "ordinary", "fetchedAt",
+                     "resetsAt", "weekly", "exhausted"):
+            self.assertIn(item, evidence)
+        self.complete()
+
+    def test_codex_only_gear_one(self):
+        self.gear_one_path(WORKER)
+
+    def test_gemini_only_gear_one(self):
+        self.gear_one_path(REVIEWER)
+
+    def gear_two_path(self, model):
+        self.begin("2")
+        self.survivor(model)
+        author, opponent = self.prepare_design(author_model=model, opponent_model=model, disclosure=DISCLOSED)
+        self.finish(author)
+        self.finish(opponent)
+        self.command("align", "--slices", "fix", "--verify-cmd", self.success, "--auto-authorized")
+        same = self.registered("Reviewer", model, None)
+        self.refused("record-prereview", "--reviewer-a-model", model, "--reviewer-b-model", model,
+                     "--reviewer-a-agent-id", same, "--reviewer-b-agent-id", same,
+                     "--planned-worker-models", model, "--blockers", "0", *DISCLOSED)
+        self.pre_review(model=model, worker=model, disclosure=DISCLOSED)
+        self.command(*self.isolate)
+        worker = self.registered("Worker", model)
+        assign = ("assign-worker", "--slice", "fix", "--model", model, "--agent-id", worker, *DISCLOSED)
+        self.usage(50, 50)
+        self.refused(*assign)
+        self.usage(None, None)
+        self.refused(*assign)
+        self.survivor(model)
+        self.command(*assign)
+        self.commit(self.wt("fix"), "change", "new work")
+        a, b = (self.registered("Reviewer", model) for _ in range(2))
+        self.command(*self.enter_args(a, model, lens="A"), *DISCLOSED)
+        self.refused(*self.enter_args(a, model, lens="B"), *DISCLOSED)
+        self.passed("A")
+        self.refused(*self.enter_args(a, model, lens="B"), *DISCLOSED)
+        self.refused("integrate", "--slice", "fix")
+        self.command(*self.enter_args(b, model, lens="B"), *DISCLOSED)
+        self.passed("B")
+        self.complete()
+
+    def test_codex_only_gear_two(self):
+        self.gear_two_path(WORKER)
+
+    def test_gemini_only_gear_two(self):
+        self.gear_two_path(REVIEWER)
+
+    def test_default_design_author_must_be_the_live_coordinator(self):
+        self.begin("2")
+        cmd = ("record-explore", "--author-models", WORKER, "--summary", "coordinator design")
+        self.refused(*cmd)
+        row = dict(id=PARENT, labels={}, provider=WORKER, updatedAt=UPDATED, archivedAt=None,
+                   cwd=str(self.repo), workspaceId="wks_main", status="running")
+        self.write(rows=[row])
+        native = str(uuid.uuid4())
+        self.metadata(row, native)
+        self.refused("record-explore", "--author-models", REVIEWER, "--summary", "wrong model")
+        self.command(*cmd)
+        self.assertEqual(self.ledger()["explore"]["authors"][0]["agent_id"], PARENT)
+        self.usage()
+        alias = self.registered("Red-Team", WORKER, None, session=native)
+        self.refused("record-redteam", "--agent-id", alias, "--model", WORKER, "--summary", "alias", *DISCLOSED)
+
+    def test_disabled_missing_or_bad_policy_never_grants_fallback(self):
+        _, reviewer, _ = self.gear1()
+        path = self.tmp / "policy.json"
+        with patch.object(flow.evidence, "POLICY", path):
+            for document in (None, "{}", '{"version":2,"ordinary_fallback":true,"max_age_seconds":120}',
+                             '{"version":1,"ordinary_fallback":false,"max_age_seconds":120}'):
+                if document:
+                    flow.write_private(path, document)
+                self.refused(*self.enter_args(reviewer), *DISCLOSED)
+            self.usage(None, None)
+            cross = self.registered("Reviewer", REVIEWER)
+            self.command(*self.enter_args(cross, REVIEWER))
+            self.passed()
+
+    def test_author_alias_cannot_falsify_its_own_design(self):
+        self.begin("2")
+        self.survivor(WORKER)
+        native = str(uuid.uuid4())
+        author = self.registered("Explorer", WORKER, None, session=native)
+        self.command("record-explore", "--author-models", WORKER, "--author-agent-ids", author, "--summary", "design")
+        challenger = self.registered("Red-Team", "codex/gpt-6.2-astra", None, session=native)
+        self.refused("record-redteam", "--model", "codex/gpt-6.2-astra", "--agent-id", challenger, "--summary",
+                     "changed model, same provider thread", *DISCLOSED)
+        self.assertEqual(self.ledger()["state"], "EXPLORED")
+
+    def test_replacement_and_cross_slice_do_not_forget_original_worker(self):
+        self.begin(slices="fix,other")
+        self.survivor(WORKER)
+        original = self.implement_as(WORKER)
+        old = next(r for r in self.rows() if r["id"] == original)
+        native = json.loads(self.metadata_path(old).read_bytes())["runtimeInfo"]["sessionId"]
+        replacement = self.registered("Worker", WORKER)
+        self.command("assign-worker", "--slice", "fix", "--model", WORKER, "--agent-id", replacement, *DISCLOSED)
+        self.implement_as(WORKER, sid="other")
+        for sid in ("fix", "other"):
+            alias = self.registered("Reviewer", "codex/gpt-6.2-astra", sid, session=native)
+            self.refused(*self.enter_args(alias, "codex/gpt-6.2-astra", sid=sid), *DISCLOSED)
+
+    def test_missing_registration_identity_and_forbidden_model(self):
+        self.begin()
+        self.command(*self.isolate)
+        args = ("assign-worker", "--slice", "fix", "--model", WORKER)
+        self.refused(*args)
+        self.refused(*args, "--agent-id", str(uuid.uuid4()))
+        worker = self.child("Worker", "fix")
+        self.refused(*args, "--agent-id", worker["id"])
+        self.register(worker, "fix")
+        meta = self.metadata_path(worker)
+        raw = meta.read_bytes()
+        meta.unlink()
+        self.refused(*args, "--agent-id", worker["id"])
+        flow.write_private(meta, raw.decode("utf-8"))
+        self.command(*args, "--agent-id", worker["id"])
+        self.commit(self.wt("fix"), "change", "submitted")
+        reviewer = self.registered("Reviewer", REVIEWER)
+        for model in ("claude/opus", "antigravity/claude-opus-5-5", "proxy/anthropic/claude", "codex/gpt-claude",
+                      "antigravity/auto", "google/gemma-3"):
+            self.refused(*self.enter_args(reviewer, model))
+        self.refused("enter-review", "--slice", "fix", "--reviewer-model", REVIEWER)
+        self.command(*self.enter_args(reviewer, REVIEWER))
+        other = next(r for r in self.rows() if r["id"] == reviewer)
+        self.metadata(other, str(uuid.uuid4()))
+        self.refused("record-review", "--slice", "fix", "--verdict", "PASS", "--blockers", "0")
+
+    def test_retry_must_refresh_quota_and_reset_approval(self):
+        _, reviewer, _ = self.gear1()
+        args = self.enter_args(reviewer) + DISCLOSED
+        for c, g, opts in ((50, 50, {}), (0, 0, {}), (None, 0, {}), (50, None, {}),
+                           (50, 0, {"stale": True}), (50, 0, {"expired": True})):
+            self.usage(c, g, **opts)
+            self.refused(*args)
+        self.usage()
+        self.command(*args)
+        self.usage(50, 50)
+        self.refused("record-review", "--slice", "fix", "--verdict", "PASS", "--blockers", "0")
+        self.usage()
+        self.passed()
+        self.usage(50, 50)
+        self.refused("integrate", "--slice", "fix")
+        self.command("reopen-review", "--slice", "fix", "--reason", "restored quota")
+        self.assertIsNone(self.slice("fix")["approved_head_sha"])
+        self.refused(*args)
+        cross = self.registered("Reviewer", REVIEWER)
+        self.command(*self.enter_args(cross, REVIEWER))
+        self.passed()
+        self.complete()
+
+    def test_unknown_reports_preserve_cross_family_review(self):
+        self.begin(risk="high")
+        self.usage(None, None)
+        self.implement_as(WORKER, disclosure=())
+        same = self.registered("Reviewer", WORKER)
+        self.refused(*self.enter_args(same), *DISCLOSED)
+        cross = self.registered("Reviewer", REVIEWER)
+        self.command(*self.enter_args(cross, REVIEWER))
+        self.passed()
+        self.complete()
+
+    def test_retriage_revokes_prior_authority(self):
+        self.gear1()
+        self.command("triage", "--gear", "1", "--re-triage", "--slices", "new", "--symptom", "race",
+                     "--root", "unsafe shared state", "--risk", "high", "--risk-reason", "concurrency")
+        self.assertEqual(self.slice("fix")["state"], "SUPERSEDED")
+        self.refused("integrate", "--slice", "fix")
+        self.assertEqual(self.ledger()["risk"]["level"], "high")
+        self.command("isolate", "--slice", "new", "--branch", "new", "--backend", "git")
+        actor = self.registered("Worker", WORKER, "new")
+        self.refused("assign-worker", "--slice", "new", "--model", WORKER, "--agent-id", actor, *DISCLOSED)
+
+    def test_missing_risk_or_legacy_marker_bars_exception(self):
+        self.ready()
+        self.usage()
+        self.command(*self.isolate)
+        actor = self.registered("Worker", WORKER)
+        args = ("assign-worker", "--slice", "fix", "--model", WORKER, "--agent-id", actor)
+        self.refused(*args, *DISCLOSED)
+        legacy = self.ledger()
+        legacy.pop("dispatch_policy")
+        legacy.update(risk={"level": "ordinary", "reason": "legacy risk"}, prereview_single_family=True)
+        flow.write_private(self.state_file, json.dumps(legacy))
+        self.refused(*args, *DISCLOSED)
+        self.assertEqual(self.ledger()["slices"]["fix"]["state"], "ISOLATED")

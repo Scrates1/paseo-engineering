@@ -47,12 +47,22 @@ elif args == ["ls", "--global", "--all", "--json"]:
         store(data, json.dumps(state))
     result = [dict(r, cwd="~" + r["cwd"][len(str(home)):]) if (r.get("cwd") or "").startswith(str(home) + os.sep)
               else r for r in result]
+elif args == ["provider", "ls", "--json"]:
+    result = [dict(provider=p, enabled="Enabled", status="available") for p in ("codex", "antigravity")]
+elif args[:2] == ["provider", "models"]:
+    assert args[3:] == ["--json"]
+    result = [{"id": m} for m in {"codex": ["gpt-6.1-sol", "gpt-6.2-astra"],
+                                  "antigravity": ["gemini-4-neon", "gemini-4-carbon"]}[args[2]]]
+elif args == ["usage", "--refresh", "--json"]:
+    result = state.get("reports", [])
 elif args[0] == "inspect":
     assert args[2:] == ["--json"]
     row = next(r for r in rows if r["id"] == args[1])
-    result = dict(Id=args[1], ParentAgentId=os.environ["PASEO_AGENT_ID"],
+    result = dict(Id=args[1], ParentAgentId=row["labels"].get("paseo.parent-agent-id"),
                   Cwd=row["cwd"], UpdatedAt=row["updatedAt"], ArchivedAt=row["archivedAt"],
                   Status=row.get("status"), PendingPermissions=[])
+    if "provider" in row:
+        result["Provider"], result["Model"] = row["provider"].split("/")
     result.update(state.get("detail", {}))
 elif args[0] == "archive":
     assert args[2:] == ["--json"]

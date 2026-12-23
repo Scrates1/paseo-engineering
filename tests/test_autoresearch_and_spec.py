@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from policy_fixtures import actor_args, synthetic_actors
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -313,7 +315,8 @@ class FlowGate6AutoresearchIntegrationTest(unittest.TestCase):
             base_sha = commit_all(repo, "baseline with harness")
 
             def run_flow(*args: str) -> int:
-                return flow.main(["--run-dir", str(run_dir), "--paseo-home", str(paseo_home)] + list(args))
+                with synthetic_actors(flow):
+                    return flow.main(["--run-dir", str(run_dir), "--paseo-home", str(paseo_home), *actor_args(args)])
 
             self.assertEqual(run_flow("init", "--repo", str(repo)), 0)
             self.assertEqual(
@@ -324,7 +327,7 @@ class FlowGate6AutoresearchIntegrationTest(unittest.TestCase):
                 run_flow("isolate", "--slice", "opt", "--branch", "feat/opt", "--backend", "git"),
                 0,
             )
-            self.assertEqual(run_flow("assign-worker", "--slice", "opt", "--model", "anthropic/claude-opus-4-6"), 0)
+            self.assertEqual(run_flow("assign-worker", "--slice", "opt", "--model", "antigravity/gemini-4-neon"), 0)
 
             st = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
             wt = Path(st["slices"]["opt"]["worktree"])
@@ -416,8 +419,7 @@ class FlowGate6AutoresearchIntegrationTest(unittest.TestCase):
                     0,
                 )
 
-            # Single-family-host flag is live-probed only if providers exist; use mock single-family env or distinct family:
-            # worker is anthropic, reviewer is openai -> distinct family, no --single-family-host needed!
+            # A cross-family reviewer may now inspect the exact locked and verified HEAD.
             self.assertEqual(
                 run_flow("enter-review", "--slice", "opt", "--reviewer-model", "openai/gpt-5.4"),
                 0,
