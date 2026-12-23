@@ -169,7 +169,10 @@ def _utc(stamp):
 def _window(w, now):
     pct = w["remainingPct"]
     used = w.get("usedPct")
-    if pct is None and used is None and (w.get("disabled") is True or w.get("label", "").endswith(" · Disabled")):
+    disabled = w.get("disabled", False)
+    _require(type(disabled) is bool, "invalid quota window status")
+    if disabled or w.get("label", "").casefold().endswith("disabled"):
+        _require(pct is None and used is None, "disabled quota window contains conflicting data")
         return None
     _require(type(pct) in (int, float) and 0 <= pct <= 100 and
              (used is None or (type(used) in (int, float) and math.isclose(used + pct, 100))),

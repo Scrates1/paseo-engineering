@@ -13,6 +13,15 @@ evidence = flow.evidence
 
 
 class EvidenceTests(unittest.TestCase):
+    def test_disabled_windows_cannot_supply_quota_evidence(self):
+        report = self.entry("antigravity", ("gemini-weekly", 75), ("gemini-5h", 0))
+        windows = report["report"]["windows"]
+        for mark in (dict(disabled=True), dict(label="Gemini · 5h · Disabled")):
+            for remaining in (0, 80, None):
+                windows[1] = dict(mark, id="gemini-5h", remainingPct=remaining, resetsAt=self.future)
+                group = evidence._summary([("antigravity", "gemini-")], [report], self.now, 120)
+                self.assertEqual(group["state"], "available" if remaining is None else "unknown")
+
     def setUp(self):
         self.now = datetime.now(timezone.utc)
         self.future = (self.now + timedelta(hours=1)).isoformat()

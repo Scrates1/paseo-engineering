@@ -910,6 +910,10 @@ def check_worker(ctx, st, sl):
     current = confirm_actor(ctx, st, sl.get("worker_identity"), "Worker", sl=sl)
     if current not in owners or current["agent_id"] != sl["worker_agent_id"]:
         raise FlowError("worker assignment changed")
+    for previous in owners:
+        registration = st.get("agents", {}).get(previous["agent_id"])
+        if previous != current and registration and registration.get("dispatch") == sl["dispatch_id"]:
+            confirm_actor(ctx, st, previous, "Worker", sl=sl)
     return owners
 
 
@@ -1398,6 +1402,23 @@ def bind_verification(st, a):
         raise FlowError("verification plan already fixed; justify corrections at verify-integration")
 
 
+def require_discovery_receipt(st):
+    """Archived scouts need historical proof. A pre-policy family flag is not a receipt."""
+    if st.get("gear") not in (2, 3):
+        return
+    entries = st.get("redteam", {}).get("entries", [])
+    if not entries and st.get("overrides"):
+        return  # Explicit routing skip. authorize() forbids fallback for the entire run.
+    authors = st.get("explore", {}).get("authors", [])
+    people = st.get("participants", {})
+    challenge = entries[-1].get("identity") if entries else None
+    if (not authors or not challenge or any(item.get("single_family_host") for item in entries)
+            or people.get(challenge["agent_id"]) != dict(challenge, role="Red-Team")
+            or any(people.get(person["agent_id"]) != dict(person, role="Explorer") for person in authors)
+            or challenge["session"] in {person["session"] for person in authors}):
+        raise FlowError("unverified historical discovery; re-triage and register independent sessions")
+
+
 def cmd_align(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
     if a.verify_cmd is not None or a.verify_entry or a.slices is None:
         rerouted = st["gear"] == 1 and st.get("review_budget") and a.slices is None
@@ -1411,6 +1432,8 @@ def cmd_align(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
     if a.user_override is not None:
         override = non_empty(a.user_override, "--user-override")
     normal = {2: ("FALSIFIED", "ALIGNED"), 3: ("PREMORTEM_DONE",)}
+    if st["state"] in normal.get(st["gear"], ()):
+        require_discovery_receipt(st)
     relaxed = {2: ("TRIAGED", "EXPLORED", "FALSIFIED"), 3: ("TRIAGED", "RECON_DONE", "PREMORTEM_DONE")}
     try:
         require_gear_state(st, normal, "align")
@@ -1446,6 +1469,7 @@ def cmd_align(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
 
 def cmd_record_prereview(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
     require_gear_state(st, {2: ("ALIGNED",)}, "record-prereview")
+    require_discovery_receipt(st)
     m1 = non_empty(a.reviewer_a_model, "--reviewer-a-model")
     m2 = non_empty(a.reviewer_b_model, "--reviewer-b-model")
     planned = parse_csv(a.planned_worker_models)
@@ -1674,6 +1698,8 @@ def cmd_isolate(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
     if a.user_override is not None:
         override = non_empty(a.user_override, "--user-override")
     _check_isolation_route(st, sid, kind, override)
+    if kind != "probe":
+        require_discovery_receipt(st)
 
     prev = st["slices"].get(sid)
     if kind == "production" and gear == 2:
@@ -1797,7 +1823,11 @@ def cmd_assign_worker(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> st
     if provider and "/" in model and model.split("/", 1)[0] != provider:
         raise FlowError("provider conflicts with worker model")
     full = f"{provider}/{model}" if provider and "/" not in model else model
-    if sl["author_families"]:
+    if sl["kind"] != "probe":
+        require_discovery_receipt(st)
+    if sl.get("worker_identity"):
+        check_worker(ctx, st, sl)
+    elif sl["author_families"]:
         authors_of(sl)  # Reassignment cannot cover up unidentified historical authors.
     owner = actor(ctx, st, a.agent_id, "Worker", full, sl=sl)
     fam = owner["family"]

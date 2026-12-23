@@ -11,6 +11,15 @@ DISCLOSED = ("--disclosure", "Ordinary change. Other family pool exhausted. Sepa
 
 
 class ReviewFixture(ArchiveFixture):
+    def setUp(self):
+        super().setUp()
+        # A deployment that opts out of fallback must still test both feature states.
+        settings = self.tmp / "enabled-policy.json"
+        flow.write_private(settings, json.dumps(dict(version=1, ordinary_fallback=True, max_age_seconds=120)))
+        replacement = patch.object(flow.evidence, "POLICY", settings)
+        replacement.start()
+        self.addCleanup(replacement.stop)
+
     def usage(self, codex=50, gemini=0, *, stale=False, expired=False):
         now = datetime.now(timezone.utc)
         stamp = (now - timedelta(minutes=10) if stale else now).isoformat()
@@ -76,6 +85,36 @@ class ReviewFixture(ArchiveFixture):
 
 
 class ReviewPolicyTests(ReviewFixture):
+    def test_reassignment_requires_stable_departing_worker(self):
+        _, _, model = self.gear1()
+        worker = self.slice("fix")["worker_agent_id"]
+        old = next(row for row in self.rows() if row["id"] == worker)
+        self.metadata(old, str(uuid.uuid4()))
+        new = self.registered("Worker", model)
+        self.refused("assign-worker", "--slice", "fix", "--model", model, "--agent-id", new, *DISCLOSED)
+
+    def test_historical_challenge_cannot_be_inherited(self):
+        self.begin("2")
+        old = self.ledger()
+        old.pop("dispatch_policy")
+        old["explore"] = dict(models=[WORKER], families=["openai"])
+        old["redteam"] = {"entries": [dict(model=WORKER, family="openai", single_family_host=True)]}
+        for gear, state in ((2, "FALSIFIED"), (3, "PREMORTEM_DONE"), (3, "EXECUTION_READY"),
+                            (2, "ALIGNED"), (2, "EXECUTION_READY")):
+            old.update(gear=gear, state=state, aligned_slices=["fix"])
+            flow.write_private(self.state_file, json.dumps(old))
+            if state == "EXECUTION_READY":
+                self.refused(*self.isolate, "--kind", "spike" if gear == 3 else "production")
+            elif state == "ALIGNED":
+                a, b = (self.registered("Reviewer", REVIEWER, None) for _ in range(2))
+                self.refused("record-prereview", "--reviewer-a-model", REVIEWER, "--reviewer-b-model", REVIEWER,
+                             "--reviewer-a-agent-id", a, "--reviewer-b-agent-id", b,
+                             "--planned-worker-models", WORKER, "--blockers", "0")
+            else:
+                self.refused("align", "--slices", "fix", "--spike-hypothesis", "h", "--spike-samples", "s",
+                             "--go-criteria", "g")
+            self.assertEqual(self.ledger()["state"], state)
+
     def gear_one_path(self, model):
         _, reviewer, _ = self.gear1(model)
         self.assertNotEqual(reviewer, self.slice("fix")["worker_agent_id"])
