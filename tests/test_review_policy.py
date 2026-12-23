@@ -177,6 +177,39 @@ class RoleProjectionTests(ReviewFixture):
                         self.assertNotIn("degradations", self.st)
                         self.assertEqual(self.reads.count(("usage", "--refresh")), 1)
 
+    def test_exhausted_reviewers_are_decisive_before_incomplete_worker_evidence(self):
+        direct = "gemini/gemini-3.8-flash"
+        for worker, budgets, other in ((WORKER, (50, 0, None, 0), 2), (direct, (None, 0, 50, 0), 0)):
+            profiles = active_profiles()
+            profiles[1].update(provider="antigravity", model="gpt-lite")
+            profiles[2].update(provider="gemini", model="gemini-3.8-flash")
+            for issue in ("unknown", "missing", "conflict", "duplicate", "malformed"):
+                rows = [dict(row) for row in profiles]
+                if issue == "missing":
+                    rows.pop(other)
+                elif issue == "conflict":
+                    rows[other]["model"] = "auto"
+                elif issue == "duplicate":
+                    rows.append(rows[other])
+                elif issue == "malformed":
+                    rows[other] = None
+                for notice in (False, True):
+                    self.projection(profiles=rows, budgets=budgets)
+                    with self.subTest(worker=worker, issue=issue, notice=notice):
+                        with self.assertRaisesRegex(flow.FlowError, "eligible review"):
+                            self.dispatch(worker, command="assign-worker", notice=notice)
+                        self.assertNotIn("degradations", self.st)
+            # The opposite reviewer now uses the unreported route. An ordinary
+            # cross-family assignment is possible, but fallback still needs proof.
+            profiles[other + 1].update(provider=profiles[other]["provider"], model=profiles[other]["model"])
+            self.projection(profiles=profiles, budgets=budgets)
+            self.assertFalse(self.dispatch(worker, command="assign-worker", notice=False))
+            with self.assertRaises(flow.FlowError):
+                self.dispatch(worker, command="assign-worker")
+            with self.assertRaises(flow.FlowError):
+                self.dispatch(worker, worker)
+            self.assertNotIn("degradations", self.st)
+
     def test_surviving_nonrole_route_is_not_a_verified_role_pair(self):
         for budgets, weak in (((0, 0, 0, 50), "antigravity/gpt-lite"), ((0, 0, 50, 0), "gemini/gemini-3.8-flash"),
                               ((None, 0, 0, 50), "antigravity/gpt-lite"), ((0, None, 50, 0), "gemini/gemini-3.8-flash")):
