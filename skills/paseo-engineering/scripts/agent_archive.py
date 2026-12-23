@@ -220,6 +220,11 @@ class LocalAgents:
                     (not sl["workspace_id"] or row["workspaceId"] == sl["workspace_id"]),
                     "worker outside assigned worktree or workspace")
         record.update(cwd=row["cwd"], workspaceId=row["workspaceId"], registered_update=row["updatedAt"])
+        # Registration tracks even incomplete launches for safe cleanup. Pin
+        # any known route now and require actual runtime proof at each use.
+        route = row.get("provider")
+        if isinstance(route, str) and "/" in route:
+            record["registered_model"] = route
         self.st.setdefault("agents", {})[agent_id] = record
 
     def check_idle(self, row):
