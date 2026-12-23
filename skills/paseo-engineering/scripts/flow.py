@@ -889,15 +889,21 @@ def pool_exhausted(quota, person):
 
 
 def role_projection(ctx, st, quota, family, opposite, *, required):
-    group = quota.get(opposite, {})
-    if group.get("state") == "exhausted" or not any(p["state"] == "exhausted" for p in group.get("pools", [])):
+    # When the opposite family is fully depleted, a split on our own
+    # side may still leave only non-role capacity. Never infer a pair from it.
+    full = quota.get(opposite, {}).get("state") == "exhausted"
+    group = quota.get(family if full else opposite, {})
+    states = {p["state"] for p in group.get("pools", [])}
+    if (full and len(states) < 2) or (not full and "exhausted" not in states):
         return None
     if not getattr(ctx, "refreshed", False):
         raise FlowError("role-based fallback requires fresh quota evidence")
     try:
         return evidence.role_eligibility(dispatch_client(ctx, st), quota, family, opposite)
+    except evidence.NoEligiblePair as exc:
+        raise FlowError(str(exc)) from None
     except (agent_archive.Hold, ValueError, KeyError, TypeError, AttributeError):
-        if required:
+        if required or full:
             raise FlowError("cannot establish eligible worker and reviewer pools") from None
         return None  # Missing profiles alone cannot disqualify ordinary cross-family work.
 

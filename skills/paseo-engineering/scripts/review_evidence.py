@@ -207,6 +207,10 @@ def _verified_role(client, rows, key, quota):
                        pool=pool, state=routes[0]["state"])
 
 
+class NoEligiblePair(ValueError):
+    """All four roles are verified, but the proposed family cannot staff this dispatch."""
+
+
 def role_eligibility(client, quota, surviving, opposite):
     """Resolve only a split family. The unmodified raw pools still govern every actual dispatch."""
     rows = _profiles(client)
@@ -216,9 +220,13 @@ def role_eligibility(client, quota, surviving, opposite):
             group, details = _verified_role(client, rows, f"paseo_eng_{role}_{suffix}", quota)
             _require(role not in roles[group], "missing role in one family")
             roles[group][role] = details
-    if any(r["state"] == "available" for r in roles[opposite].values()):
+    if roles[opposite]["reviewer"]["state"] == "available":
         return None
-    _require(all(r["state"] == "available" for r in roles[surviving].values()), "cannot staff both roles")
+    # An available opposite Worker cannot review this Worker. It still
+    # prevents fallback, so the Coordinator must consider reversing the pair.
+    if (roles[opposite]["worker"]["state"] == "available"
+            or any(r["state"] != "available" for r in roles[surviving].values())):
+        raise NoEligiblePair("no eligible review pair for the proposed family")
     return dict(reason="all configured worker and reviewer pools exhausted in the opposite family", roles=roles)
 
 
