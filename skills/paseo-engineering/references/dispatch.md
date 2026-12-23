@@ -13,7 +13,7 @@ python3 -B scripts/dispatch.py plan agy/gemini agy/gpt codex
 python3 -B scripts/dispatch.py plan agy/gpt agy/gpt
 ```
 
-AGY Gemini uses `gemini`. AGY GPT shares `3p` with Claude. The quota label and legacy routes grant no dispatch permission. Apply [family restrictions](../SKILL.md) first. Codex and other verified `non-agy` routes return `native` even on AGY failure. Skip plan for native-only rounds. Hold unknown routes. Use actual provider/model identities for Gatekeeper commands.
+AGY Gemini uses `gemini`. AGY GPT shares `3p` with Claude. The quota label and legacy routes grant no dispatch permission. Apply the [dispatch policy](../SKILL.md#dispatch-policy) first. A plan or reservation cannot establish family exhaustion or eligible sessions. Codex and other verified `non-agy` routes return `native` even on AGY failure. Skip plan for native-only rounds. Hold unknown routes. Use actual provider/model identities for Gatekeeper commands.
 
 Read `routes` in argument order. One `agy usage --json` call (20 s bound) covers both groups. Each active window shows remaining fraction and UTC reset. Use the smaller active fraction. Explicitly disabled windows contribute nothing. With weekly active, `week_elapsed` measures progress through the seven days ending at reset. If consumption leads this by over 10 percentage points (`ahead`), cap normal and steady at serial.
 

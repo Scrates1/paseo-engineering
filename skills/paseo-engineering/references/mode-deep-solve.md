@@ -2,7 +2,7 @@
 
 Use for subtle root causes, multi-path architectural trade-offs, cross-module or upstream dependency changes, recurring regressions, or strict performance/precision targets. Apply the active domain lenses.
 
-## Part 1: Discovery, Cross-Model Falsification & Alignment
+## Part 1: Discovery, Independent Falsification & Alignment
 
 ### Step 1 · Ground the Problem
 
@@ -10,15 +10,15 @@ The Coordinator follows [§3](../SKILL.md) with `--gear 2`. On escalation resume
 
 ### Step 2 · Compare Three Designs
 
-The Coordinator compares all three perspectives using verified findings, including any [Explorer] evidence. For authorized work, record the actual design authors with `record-explore --author-models <csv> --summary <text>` (`TRIAGED` → `EXPLORED`).
+The Coordinator compares all three perspectives using verified findings, including any [Explorer] evidence. For authorized work, record the actual design authors with `record-explore --author-models <csv> --author-agent-ids <csv> --summary <text>` (`TRIAGED` → `EXPLORED`).
 
 - **Paradigm A · Incremental / Local**: Smallest blast radius using existing hooks; lowest risk, bounded ceiling.
 - **Paradigm B · Structural / Model**: Reshape data structures, indexes, state machines, or abstractions to eliminate an entire failure class.
 - **Paradigm C · Boundary-Shift / Elimination**: Step outside the local module—eliminate invalid states or wasted work upstream in producers, internal dependency libraries (decompiling or cloning upstream source as needed), build pipelines, or protocols.
 
-### Step 3 · Cross-Model Red-Team Falsification (Paseo `[Red-Team]` Read-Only Session)
+### Step 3 · Independent Red-Team Falsification (Paseo `[Red-Team]` Read-Only Session)
 
-For advice alone, stop with the recommendation. Once the Coordinator has decided and the user has authorized implementation, follow [Registration](child-ledger.md#registration) for the Red-Team. Give an independent read-only Red-Team from the other family the designs and live sources. Record its evidence with `record-redteam --model <provider/model> --summary <text>` (`EXPLORED` → `FALSIFIED`).
+For advice alone, stop with the recommendation. Once the Coordinator has decided and the user has authorized implementation, follow [Registration](child-ledger.md#registration) for the Red-Team. Give an independent read-only Red-Team selected under the [dispatch policy](../SKILL.md#dispatch-policy) the designs and live sources. Record its evidence with `record-redteam --model <provider/model> --agent-id <uuid> --summary <text>` (`EXPLORED` → `FALSIFIED`).
 
 1. **Premise & Duplication Audit**: Do assumed invariants hold in current code? Does `main`/`develop` already implement part of this or conflict with it?
 2. **Bypass & Counterexample Hunt**: Search repo-wide for unguarded entry points, lock-order inversions, cache invalidation gaps, exception/degradation swallowing, or missing-dependency (`Phantom` / unresolved symbol) traps.
@@ -32,7 +32,7 @@ For advice alone, stop with the recommendation. Once the Coordinator has decided
 
 ---
 
-## Part 2: Isolated Worktree Implementation & Cross-Model Dual-Review Loop
+## Part 2: Isolated Worktree Implementation & Independent Dual-Review Loop
 
 Part 2 is driven by the Gatekeeper (`scripts/flow.py`; see Section 4 of `SKILL.md`). `<skill-dir>` is the installed skill directory; every command below accepts `--task-id <task-id>` (or `--run-dir <dir>`) and rejects out-of-order calls.
 
@@ -44,21 +44,21 @@ Before implementation and each repair, the coordinator and worker check the orig
 
 ### Stage 1 · Dual-Lens Pre-Review (2 Paseo `[Reviewer]` Read-Only Sessions)
 
-Draft a falsifiable implementation spec (scope, acceptance tests, non-goals, allowed degradation, invariants and counterexamples) and spawn two read-only Paseo pre-review sessions. Both must differ in family from all planned and actual Workers.
+Draft a falsifiable implementation spec (scope, acceptance tests, non-goals, allowed degradation, invariants and counterexamples) and spawn two read-only Paseo pre-review sessions. Register distinct task-level Reviewer sessions after alignment. Apply the dispatch policy to all planned and actual Workers. Disclose any fallback before assigning work and include `--disclosure "<notice>"` at its checkpoint.
 
 - **`[Reviewer-Pre-A]` (Semantics & Invariants)**: Behavioral equivalence, state lifecycle, concurrency safety, exception/degradation conservation, compatibility.
 - **`[Reviewer-Pre-B]` (Verifiability & Isolation)**: Counterexample test effectiveness, worktree/package-cache zero-pollution plan, fairness of empirical comparisons.
-- **Entry Gate**: Fold all evidence-backed `BLOCKING` items into the revised spec, then record it with `record-prereview --reviewer-a-model <m1> --reviewer-b-model <m2> --planned-worker-models <csv> --blockers <n>`. The Gatekeeper moves `ALIGNED` → `EXECUTION_READY` only when `blockers == 0` and **both** reviewers belong to model families distinct from every planned `[Worker]` family.
+- **Entry Gate**: Fold all evidence-backed `BLOCKING` items into the revised spec, then record it with `record-prereview --reviewer-a-model <m1> --reviewer-a-agent-id <id1> --reviewer-b-model <m2> --reviewer-b-agent-id <id2> --planned-worker-models <csv> --blockers <n>`. The Gatekeeper moves `ALIGNED` → `EXECUTION_READY` only when `blockers == 0` and **both** reviewers independently qualify against every planned `[Worker]`.
 
 ### Stage 2 · Isolated Worktree Implementation (Paseo `[Worker]` Sessions)
 
-Follow [§4.3 steps 1–3](../SKILL.md#43-the-five-steps) for each aligned production slice. Run at most two concurrent writers by default. Bind each Worker to the managed workspace and checkout. Assignment rechecks both pre-review family exclusions.
+Follow [§4.3 steps 1–3](../SKILL.md#43-the-five-steps) for each aligned production slice. Run at most two concurrent writers by default. Bind each Worker to the managed workspace and checkout. Assignment rechecks both pre-reviewers against the actual Worker.
 
 Include automated counterexamples for every trap from Step 3 and Stage 1 alongside standard regressions.
 
-### Stage 3 · Cross-Model Dual Post-Review, Data Audit & Conflict-Free Serial Integration
+### Stage 3 · Independent Dual Post-Review, Data Audit & Conflict-Free Serial Integration
 
-- **Mandatory Cross-Model Post-Review (Dual Lens on One Commit)**. Follow [§4.3 step 4](../SKILL.md#43-the-five-steps) with two read-only sessions from families distinct from the Worker. Bind both to the workspace and checkout. Register each before opening its lens with `enter-review`. Use `--lens A` and `--lens B` on the same `wt_head_sha`.
+- **Mandatory Independent Post-Review (Dual Lens on One Commit)**. Follow [§4.3 step 4](../SKILL.md#43-the-five-steps) with two distinct read-only sessions eligible under the dispatch policy. Bind both to the workspace and checkout. Register each before opening its lens with `enter-review --slice <id> --reviewer-model <provider/model> --reviewer-agent-id <uuid>`. Use `--lens A` and `--lens B` on the same `wt_head_sha`.
   - **`[Reviewer-Post-A]` (`--lens A`)**: Line-by-line diff audit for semantic equivalence, lock ordering, and edge-case degradation;
   - **`[Reviewer-Post-B]` (`--lens B`)**: Audit of counterexample test coverage, archive entry-level purity, and zero main-checkout/cache pollution.
   - Apply Section 4’s grading and evidence rules to both lenses. Open both lenses and collect both reports before recording a rejection. Include all findings and evidence links for A and B in required `--summary`. Mark a confirmed repeat of a prior failure with `--recurrence` and re-diagnose immediately. Record verdicts with `record-review --slice <slice> --verdict PASS|BLOCKING --blockers <n> --lens A|B [--counterexample <text>]`. Both lenses must pass on the same HEAD for `REVIEW_PASSED`. The first recorded rejection closes both lenses and counts once for that HEAD.
@@ -70,7 +70,7 @@ Include automated counterexamples for every trap from Step 3 and Stage 1 alongsi
 
 New runs freeze a shared budget of four distinct rejected production HEADs per initial Gear 2 production slice, including upgrades. Each open production review reserves one slot until PASS or rejection. Reassignment, discard, rebase, renaming, splitting and re-triage cannot replenish it. Verification failures and inner experiments spend no review slots. Never resubmit a rejected HEAD.
 
-At the second rejection, stop on the clean rejected HEAD. The coordinator may authorize rounds three and four once if an independent cross-family reviewer (either original reviewer is eligible) documents successful replay of all historical counterexamples, unchanged scope and acceptance, no major regression, declining residual risk, remaining resources and a specific next fix. Otherwise re-triage or discard. Use the following arguments with `flow.py`:
+At the second rejection, stop on the clean rejected HEAD. The coordinator may authorize rounds three and four once if an independent eligible reviewer (either original reviewer is eligible) documents successful replay of all historical counterexamples, unchanged scope and acceptance, no major regression, declining residual risk, remaining resources and a specific next fix. Otherwise re-triage or discard. Use the following arguments with `flow.py`:
 
 ```sh
 resolve-dispute --slice "$id" --action extend --reason "$decision" \
@@ -80,6 +80,6 @@ resolve-dispute --slice "$id" --action extend --reason "$decision" \
   --risk-reduced --budget-ok --next-step "$fix"
 ```
 
-The independent report flags are lines two and three. Supply a readable local report containing the full commit SHA. The ledger records its absolute path and SHA-256. Keep the file outside the worktree. The gate checks supplied model families, known worker IDs, SHA and required fields. The coordinator verifies identity, report provenance and substantive evidence.
+The independent report flags are lines two and three. Supply a readable local report containing the full commit SHA. The ledger records its absolute path and SHA-256. Keep the file outside the worktree. Register a slice Reviewer for extensions and a task Reviewer for command equivalence. The gate checks eligibility against the implementation history, the commit SHA and required fields. Include the disclosure for each fallback. The coordinator verifies identity, report provenance and substantive evidence.
 
 Extension returns to CHANGES_REQUESTED with blockers intact. Commit a fix and obtain both PASS verdicts. A third rejection permits another fix within budget. At four, on recurrence or when exhausted, only re-triage or discard. Exhaustion bars further production review in this run.

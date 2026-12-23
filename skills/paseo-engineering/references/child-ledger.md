@@ -23,7 +23,9 @@ The Coordinator records each direct **local** child immediately after creation, 
    python3 <skill-dir>/scripts/flow.py --task-id <task> register-agent --role Reviewer --slice <id> --agent-id <uuid> --server-id <local-server>
    ```
 
-Pass the registered IDs to `assign-worker --agent-id` and `enter-review --reviewer-agent-id`.
+Create a new session with a readiness-only prompt. Register immediately, even if the provider has not attached its native session yet. Wait for verifiable metadata before assigning work. The daemon ID must agree with the service, task, epoch, role, slice, workspace, checkout, provider/model and underlying runtime session. Never substitute a manually supplied ID, a label change or the same session behind another model. Keep private provider records local.
+
+Pass the actual design author IDs in model order to `record-explore --author-agent-ids` (the default single author is the Coordinator). Supply the registered Red-Team ID to `record-redteam --agent-id`. After alignment register two different task Reviewers for `record-prereview --reviewer-a-agent-id <a> --reviewer-b-agent-id <b>`. Register Workers and post-reviewers against each slice and pass the IDs to `assign-worker --agent-id` and `enter-review --reviewer-agent-id`. Follow the [dispatch policy](../SKILL.md#dispatch-policy) before every substantive turn, including retries and the notice before any quota fallback. Never disclose account identifiers, credentials or raw reports.
 
 ## Release checkpoints
 

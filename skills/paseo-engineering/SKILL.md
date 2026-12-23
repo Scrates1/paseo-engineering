@@ -1,10 +1,10 @@
 ---
 name: paseo-engineering
 description: >-
-  Read first for fixes, performance, stateful concurrency, architecture, core features and research. Coordinate read-only root-cause triage, isolated Paseo worktrees, cross-family falsification and review, and gated integration via scripts/flow.py. Delegated agents execute only their assigned role.
+  Read first for fixes, performance, stateful concurrency, architecture, core features and research. Coordinate read-only root-cause triage, isolated Paseo worktrees, independent falsification and review, and gated integration via scripts/flow.py. Delegated agents execute only their assigned role.
 ---
 
-# Paseo Cross-Model Root-Cause Triage & Isolated Engineering Workflow
+# Paseo Root-Cause Triage & Isolated Engineering Workflow
 
 Always communicate and report in the user's language.
 
@@ -22,7 +22,7 @@ The Coordinator may work alone or delegate independent read-only checks to [Expl
 
 For advice alone, report findings and stop. Begin the implementation workflow only after a concrete decision and implementation authorization. A request to research and then implement covers that later work. Apply the gear's gates in order. Never count self-critique as independent review or skip required `align`. If evidence overturns the decision, halt implementation and reassess in the original primary session.
 
-## 2. Six Specialized Roles & Cross-Model-Family Rule
+## 2. Six Specialized Roles & Review Eligibility
 
 The Coordinator owns briefs, dispatch, snapshots, ledger, gates, serial integration, verification and reporting. Stay read-only except for workflow operations, conflict-free merges and §1 copy edits. Never write production code or resolve conflicts by hand.
 
@@ -36,13 +36,16 @@ The Coordinator owns briefs, dispatch, snapshots, ledger, gates, serial integrat
 
 Only Workers may write among children. No artifact-producing builds in main. Prefer native read-only sandboxes. Otherwise enforce read-only prompts and compare main and target HEADs before and after.
 
-**Dispatch and handoff across all gears**
+### Dispatch policy
 
-- Until the user explicitly restores Claude/Anthropic, exclude the entire family from multi-agent work. Check the actual provider/model via Paseo MCP or `paseo provider ls` and `paseo provider models <provider>` before every turn, including native, AGY, forwarded routes, fallback, follow-ups and retries. Profile IDs, aliases and quota groups cannot establish eligibility. Preserve standalone manual use, model recognition and historical ledgers.
-- For multi-agent dispatch use only Gemini and Codex/OpenAI. Keep one family independent for Red-Team when assigning design work. In `record-explore` list every actual design author by provider/model. Evidence checks alone confer no authorship. Red-Team must differ in family from every design author, and Reviewers from every relevant Worker (including planned Workers at pre-review). If identity is uncertain or a pair unavailable, queue and report. Never allow same-family review, use `--single-family-host` or silently downgrade.
-- On Windows and Linux no quota query, extra service or reservation lock is required by default. Respect user preferences and preserve roles, lenses, models and reasoning effort.
+Use [review-policy.json](review-policy.json) beside this skill as the only settings file. The installer and `scripts/flow.py` share `scripts/review_evidence.py` for validation. Missing, contradictory or unsupported settings, historical ledgers, `--single-family-host` and `--user-override` never authorize same-family dispatch. Never change the policy to approve the current task.
+
+- Use only Gemini and Codex/OpenAI for multi-agent work. Exclude Claude/Anthropic everywhere, including native, AGY, forwarded and aliased routes, automatic fallback, follow-ups and retries. Preserve historical name parsing and standalone manual use. Check the actual provider/model via Paseo MCP or `paseo provider ls` and `paseo provider models <provider>` before each turn. A profile name, model string or quota group alone proves nothing.
+- Default to cross-family review in either direction. Reserve a different family from every design author for Red-Team and from every planned or actual Worker for Reviewers. A missing quota report alone does not prevent a verified cross-family pair. Stop all attempts on known depleted pools, including model switches. When both families are exhausted or no eligible pair can be verified, queue and report.
+- Classify risk separately from gear. Major architecture, security and concurrency changes always require cross-family review, as does uncertain risk. Only for an explicitly justified ordinary task with `ordinary_fallback` enabled, a fresh verified report exhausting the relevant pools of one family and confirming capacity in the other permits independent sessions of the remaining family. Gemini exhausted allows Codex/Codex. Codex exhausted allows Gemini/Gemini. The exact model may match. Missing providers, one offline route, timeouts, network faults, rate limits, old screenshots, a failed model or unknown usage cannot justify fallback.
+- Require distinct underlying sessions, even across aliases, models, reassignment and slices. Record every actual design author in `record-explore` with aligned model and agent lists. Evidence checks alone confer no authorship. No author may challenge their own design. No implementation participant, including a previous Worker, may review their task. A/B use two independent sessions at each dual review. The same eligible reviewer may revisit their own lens. Keep all role counts, isolation, testing, review limits, approval and integration gates.
+- Before **each** fallback dispatch, including renewals, check `paseo usage --refresh --json` and disclose to the user the reason, source, pool, observation and reset or expiry, risk, and relevant agent IDs and models. Redact private details. Include the notice in the applicable command with `--disclosure "<notice>"`, retain it in the ledger and repeat the facts in the final report. Apply this to `record-redteam`, `record-prereview`, `assign-worker`, `enter-review`, extension and equivalence reports. Record the exact sessions before sending substantive work. Recheck before every retry, handoff and decision. Resume cross-family pairing on recovery. Stop on changed identity, stale evidence or increased risk and reassess. Use `reopen-review --slice <id> --reason <text>` to invalidate stale review approval before fresh review and `triage ... --re-triage` to change risk.
 - Read [AGY advice](references/dispatch.md) or [Linux Watchdog](references/watchdog.md) only on explicit opt-in. Only Linux shared mode requires a fresh ticket before registration or dispatch for each AGY turn, including follow-ups. Never bypass a failed reservation. All approvals and family rules still apply.
-- When using a quota check, unknown data never authorizes dispatch. On known exhaustion, stop attempts across the pool, including model switches. Record reset evidence and reconcile the original turn before waiting for recovery or choosing an eligible alternative. Recheck family and registration constraints.
 - Search first and expand as needed. Keep histories and long logs local. Share the card, pinned SHAs, change summary, commands, results and paths to lenses and raw evidence.
 
 ## 3. Stage 00 · Mandatory Read-Only Essence Triage & Three-Gear Routing
@@ -53,16 +56,16 @@ Initialize once under the actual Coordinator for tracked work. **Before creating
 
 ```bash
 python3 <skill-dir>/scripts/flow.py --task-id <task-id> init --repo <repo-root>
-python3 <skill-dir>/scripts/flow.py --task-id <task-id> triage --symptom <X> --root <Y> --gear <1|2|3> [--lenses <csv>] [--slices <csv>] [--summary <text>]
+python3 <skill-dir>/scripts/flow.py --task-id <task-id> triage --symptom <X> --root <Y> --gear <1|2|3> --risk <ordinary|high|unknown> --risk-reason <basis> [--lenses <csv>] [--slices <csv>] [--summary <text>]
 ```
 
 Register the **Essence Triage & Dispatch Card** before production edits. Trace symptom X to broken invariant Y. Both fields must be nonempty. Equal sites require `--same-site-justified <reason>`. Fix Y without null shortcuts, swallowed errors or symptom patches. Sweep for siblings and split independent causes by gear and dependencies. Attach applicable [bug and precision](references/lens-bug-precision.md), [performance](references/lens-performance.md) and [architecture](references/lens-refactor-arch.md) lenses.
 
-Choose by cause and uncertainty, never diff size.
+Choose gear by cause and uncertainty, never diff size. Risk defaults to `unknown`. Give a nonempty reason for `ordinary` or `high` on every classification.
 
-- **Gear 1** addresses one unambiguous omission. From `EXECUTION_READY` go directly to one isolated Worker and one cross-family Reviewer without pre-review or human stops.
+- **Gear 1** addresses one unambiguous omission. From `EXECUTION_READY` go directly to one isolated Worker and one independent Reviewer without pre-review or human stops.
 - **Gear 2** handles design trade-offs, cross-module or upstream changes and strict performance or precision targets. Read [Deep Solve](references/mode-deep-solve.md) for three paradigms, falsification, one alignment stop, verification binding, dual pre-review, isolated implementation, dual review and data audit.
-- **Gear 3** explores unproven directions. Read [Explore & Spike](references/mode-explore-spike.md) for internal and external evidence, pre-mortem, two human stops (Spike Contract and Go/Pivot/Kill), an isolated PoC and mandatory cross-family raw data audit. Go requires fresh Gear 2 production slices.
+- **Gear 3** explores unproven directions. Read [Explore & Spike](references/mode-explore-spike.md) for internal and external evidence, pre-mortem, two human stops (Spike Contract and Go/Pivot/Kill), an isolated PoC and mandatory independent raw data audit. Go requires fresh Gear 2 production slices.
 
 On hidden coupling, refuted causes or expanding scope, run `triage ... --re-triage`. This invalidates discovery, falsification, pre-review and alignment. Non-integrated slices become `SUPERSEDED` and can only be discarded.
 
@@ -71,9 +74,9 @@ On hidden coupling, refuted causes or expanding scope, run `triage ... --re-tria
 Evaluate both conditions per slice at triage. Discrete stateless work uses the standard gates.
 
 - For concurrent or stateful protocols attach `formal-spec-guard` with subsecond TLA+ safety/liveness, exact-property broken mutations and PID-isolated `everystate conform` traces.
-- For multi-cycle quantitative optimization use two Gear 2 slices. Build and calibrate Probe and Full benchmarks in `harness-bootstrap` and pass cross-family review. In `core-opt` run `lock-harness --require-full-verify` (add `--require-formal-spec` when both apply) to pin the SHA-256 manifest of `bench/`, `specs/` and `autoresearch.json`.
+- For multi-cycle quantitative optimization use two Gear 2 slices. Build and calibrate Probe and Full benchmarks in `harness-bootstrap` and pass independent review under §2. In `core-opt` run `lock-harness --require-full-verify` (add `--require-formal-spec` when both apply) to pin the SHA-256 manifest of `bench/`, `specs/` and `autoresearch.json`.
   - One Worker runs `autoresearch-loop` with `record-cycle` (1..max_cycles) outside outer round counts, without inner reviewers. Use `with-bench-lock -- <cmd>` for host exclusion.
-  - Review entry and integration require byte-identical locked paths and a passing clean-HEAD full receipt including formal pass when required. Finish with cross-family review.
+  - Review entry and integration require byte-identical locked paths and a passing clean-HEAD full receipt including formal pass when required. Finish with independent review under §2.
 
 **Release & Showcase Three-Skill Handoff** applies to every `release-engineering` Mode B or C run or rerun, even without a showcase request. Proactively load `oss-showcase` §7 and [Perspective Allocation Across Existing Roles](references/release-handoff.md). Use no new profile, no state-machine changes and zero nested subagent dispatching.
 
@@ -102,13 +105,13 @@ Use all steps for production. Gear 3 uses steps 1–3 and step 4's audit lens fo
 2. **Dispatch**
    - Before work, confirm inputs and test entry points. Give Workers and Reviewers the same card covering role, root cause, anti-band-aid rule, behavior, files, code size limit, original mandatory tests, commands, inputs, dependencies, non-goals and allowed degradation. Bind the [Gear 2 verification plan](references/mode-deep-solve.md#verification-plan) at alignment.
    - Bind each slice role to both workspace and directory via Paseo MCP or a label-capable CLI (`--workspace <workspaceId> --cwd <abs-worktree-path>`). On Windows run `Set-Location -LiteralPath '<worktree>'` per shell call. Across hosts verify reachable workspaces and models and track `{serverId, agentId, workspaceId, cwd}`.
-   - With `paseo run`, supply the required prompt and repeat `--label <key=value>` for every applicable [creation label](references/child-ledger.md#registration).
-   - Register first, then run `assign-worker --slice <id> --model <provider/model> [--agent-id <id>]` to bind `worker_family` and enter `IMPLEMENTING`.
+   - With `paseo run`, use a readiness-only prompt for a new session and repeat `--label <key=value>` for every applicable [creation label](references/child-ledger.md#registration).
+   - Register first, then run `assign-worker --slice <id> --model <provider/model> --agent-id <id>` to bind `worker_family` and enter `IMPLEMENTING`. Send the implementation brief only after assignment.
 3. **Test the hypothesis and commit**
    - The Worker first verifies the causal chain with a minimal test or probe. If evidence refutes it or changing `Y` breaks caller contracts, stop immediately and return evidence for re-triage.
    - Commit the root fix, in-scope sibling fixes and automated counterexample/regression tests locally on the slice branch. Leave no untracked build residue. Log failed build/test rounds with `record-verify-fail --slice <id> --summary <text>` (Gear 1 escalates after two).
-4. **Cross-model review**
-   - After registration and before requesting review, run `enter-review --slice <id> --reviewer-model <provider/model> [--reviewer-agent-id <id>] [--lens default|A|B|audit]`. Require empty `git -C <wt> status --porcelain`, `git -C <wt> rev-list --count <SLICE_BASE>..HEAD > 0` and a fresh HEAD. Never resubmit rejected production HEADs. Pin `wt_head_sha` across all lenses.
+4. **Independent review under §2**
+   - After registration and before requesting review, run `enter-review --slice <id> --reviewer-model <provider/model> --reviewer-agent-id <id> [--lens default|A|B|audit]`. Require empty `git -C <wt> status --porcelain`, `git -C <wt> rev-list --count <SLICE_BASE>..HEAD > 0` and a fresh HEAD. Never resubmit rejected production HEADs. Pin `wt_head_sha` across all lenses.
    - Ask neutral questions. Reuse the original session per slice and lens for re-review. Check prior blockers and the delta first. Always inspect original files, the full `git diff <SLICE_BASE>...HEAD` and raw test logs directly.
    - Each `BLOCKING` requires a constructible counterexample, the contract breach, introduced regression or mandatory safety/correctness violation, and impact regardless of rarity. Record unrelated work as `OUT_OF_SCOPE` and discretionary improvements as `OPTIONAL`.
    - The Coordinator adjudicates against raw evidence. Only for a technical blocker dispute consult one independent third reviewer once on that question. Document refutations in `--summary` or a run artifact. Never force a pass or merge unresolved blockers.
@@ -118,7 +121,7 @@ Use all steps for production. Gear 3 uses steps 1–3 and step 4's audit lens fo
    - For verification failures, spike/probe caps and legacy ledgers without `review_policy` use `resolve-dispute --slice <id> --action re-triage|discard|user-escalate --reason <text>`. Only a real user ruling in `AWAITING_USER_RULING` permits `reset-rounds --slice <id> --reason <text>`. On new Gear 2 production slices this grants only another verification attempt.
 5. **Integrate or discard**
    - Serialize `integrate --slice <id> [--into-worktree <clean-wt>]` for production only. Require passing tests and lenses, `REVIEW_PASSED`, zero blockers and both worktree and branch at `approved_head_sha`. For dirty main use a clean delivery worktree or consult the user.
-   - Prefer `--ff-only`, otherwise dry-run `merge --no-commit --no-ff`. Abort conflicts to `NEEDS_REBASE`. The original Worker rebases onto the new target tip, resolves and retests. Run `mark-rebased --slice <id> --new-slice-base <sha>` to clear approval, return to `IMPLEMENTING` and repeat full cross-family review.
+   - Prefer `--ff-only`, otherwise dry-run `merge --no-commit --no-ff`. Abort conflicts to `NEEDS_REBASE`. The original Worker rebases onto the new target tip, resolves and retests. Run `mark-rebased --slice <id> --new-slice-base <sha>` to clear approval, return to `IMPLEMENTING` and repeat full independent review under §2.
    - Integration refreshes the main snapshot. Once all aligned slices are `INTEGRATED` (`MERGED_PENDING_VERIFY`), run `verify-integration --cmd "<full command>"` on the merged tree. Only exit 0 and integrity checks permit child reconciliation, `paseo workspace archive <workspaceId>` or `git worktree remove`, directory absence checks, temporary branch deletion and `COMPLETED`.
    - For missed targets, abandonment or spike closure save evidence and reviews first. Use `discard-slice --slice <id> --reason <text>` or `decide-spike` to retire the workspace and branch.
 

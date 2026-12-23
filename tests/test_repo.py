@@ -61,7 +61,7 @@ EXPECTED_SKILL_MD_FILES = {
 
 EXPECTED_SKILL_SCRIPTS = {
     "paseo-engineering": {
-        "flow.py", "agent_archive.py", "agy_quota.py", "dispatch.py",
+        "flow.py", "agent_archive.py", "review_evidence.py", "agy_quota.py", "dispatch.py",
         "watch_local.py", "watch_quota.py", "watch_timeline.py", "watchdog.py",
     },
     "autoresearch-loop": {"autoresearch_tool.py"},
@@ -349,15 +349,98 @@ class RepoValidationTest(unittest.TestCase):
                 self.assertIn("user_custom", profile_ids)
                 self.assertIn("paseo_auto_dev_worker", profile_ids)
                 self.assertEqual(len(profile_ids), 10)
+                self.assertFalse(set(profile_ids) & install.RETIRED_PROFILES)
+                self.assertEqual(0, install.main(["--lang", lang, "--home", str(home), "--check"]))
                 profiles_by_id = {p["id"]: p for p in updated["daemon"]["agentProfiles"]}
-                self.assertEqual(profiles_by_id["paseo_eng_redteam_claude"]["model"], "gpt-6.3-astra")
-                self.assertEqual(profiles_by_id["paseo_eng_worker_claude"]["model"], "gemini-4-carbon")
+                self.assertEqual(profiles_by_id["paseo_eng_redteam_codex"]["model"], "gpt-6.3-astra")
+                self.assertEqual(profiles_by_id["paseo_eng_worker_gemini"]["model"], "gemini-4-carbon")
                 self.assertEqual(profiles_by_id["paseo_eng_coordinator"]["model"], "gemini-4-carbon")
                 self.assertEqual(profiles_by_id["paseo_eng_coordinator"]["thinkingOptionId"], "high")
                 self.assertEqual(profiles_by_id["paseo_eng_reviewer_gemini"]["model"], "gemini-4-neon")
                 self.assertEqual(profiles_by_id["paseo_eng_reviewer_gemini"]["thinkingOptionId"], "xhigh")
                 if os.name != "nt":
                     self.assertEqual(cfg.stat().st_mode & 0o777, 0o600)
+
+    def test_policy_references_and_dispatch_contract(self) -> None:
+        skill = REPO_ROOT / "skills" / "paseo-engineering"
+        self.assertEqual(install.review_policy(skill), json.loads((skill / "review-policy.json").read_text()))
+        for suffix, markers in (
+            ("", ("cross-family", "exhausted", "same model", "architecture", "security", "concurrency")),
+            (".zh-CN", ("跨族", "耗尽", "型号可相同", "重大架构", "安全", "并发")),
+        ):
+            prompt = json.loads((REPO_ROOT / f"profiles{suffix}.json").read_text(encoding="utf-8"))["append_system_prompt"]
+            for marker in ("review-policy.json", "flow.py", "Gemini", "Codex/OpenAI", "Claude/Anthropic", *markers):
+                self.assertIn(marker, prompt)
+            self.assertNotIn("Never permit same-family review", prompt)
+            self.assertNotIn("ordinary_fallback", prompt)
+            self.assertIn("review-policy.json", (REPO_ROOT / f"README{suffix}.md").read_text(encoding="utf-8"))
+        guide = (skill / "SKILL.md").read_text(encoding="utf-8")
+        for marker in ("review-policy.json", "--risk", "--risk-reason", "--disclosure", "reopen-review"):
+            self.assertIn(marker, guide)
+        for marker in ("Never allow same-family review", "[--agent-id", "[--reviewer-agent-id"):
+            self.assertNotIn(marker, guide)
+
+    def test_fleet_preserves_managed_entries_roles_and_other_prompt(self) -> None:
+        for lang in ("zh-CN", "en"):
+            with self.subTest(lang=lang), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp).resolve()
+                paseo = home / ".paseo"
+                state = paseo / "shared-config"
+                state.mkdir(parents=True)
+                skill = "paseo-engineering"
+                all_roots = (paseo, home / ".agents", home / ".codex", home / ".gemini/config")
+                entries = [root / "skills" / skill for root in all_roots]
+                release = state / "releases" / ("a" * 64) / "skills" / skill
+                install.copy_skill_tree(REPO_ROOT / "skills" / skill, release, False)
+                for entry in entries:
+                    install.link_or_copy(release, entry, os.name == "nt", False)
+                original = [(e.is_symlink(), e.resolve(), e.lstat().st_mtime_ns) for e in entries]
+                record = {"version": 2, "skills": [skill], "managed_profile_ids": ["paseo_eng_worker_gemini"]}
+                (state / "installed.json").write_text(json.dumps(record))
+                cfg = paseo / "config.json"
+                shared = "<!-- paseo-shared:start -->\nKeep this shared text.\n<!-- paseo-shared:end -->"
+                old = f"{install.BLOCK_START}outdated rules{install.BLOCK_END}"
+                profiles = [{"id": "paseo_eng_worker_gemini", "model": "gemini-custom", "thinkingOptionId": "low"},
+                            {"id": "personal-role", "custom": [1, 2]}]
+                daemon = {"agentProfiles": profiles, "appendSystemPrompt": f"Personal note.\n{old}\n{shared}"}
+                cfg.write_text(json.dumps({"daemon": daemon}))
+                args = ["--lang", lang, "--home", str(home), "--no-reload", "--skills", skill]
+                before = cfg.read_bytes()
+                self.assertEqual(0, install.main(args + ["--prompt-only", "--dry-run"]))
+                self.assertEqual(before, cfg.read_bytes())
+                self.assertEqual(0, install.main(args + ["--prompt-only"]))
+                installed = cfg.read_bytes()
+                self.assertEqual(0, install.main(args))
+                self.assertEqual(installed, cfg.read_bytes())
+                self.assertEqual(0, install.main(args + ["--check"]))
+                self.assertEqual(original, [(e.is_symlink(), e.resolve(), e.lstat().st_mtime_ns) for e in entries])
+                result = json.loads(installed)["daemon"]
+                self.assertEqual(result["agentProfiles"], profiles)
+                self.assertNotIn(old, result["appendSystemPrompt"])
+                for text in ("Personal note.", shared, "review-policy.json"):
+                    self.assertIn(text, result["appendSystemPrompt"])
+                stale = installed.replace(b"Keep this shared text.", b"old/paseo-engineering/SKILL.md")
+                cfg.write_bytes(stale)
+                self.assertEqual(1, install.main(args + ["--check"]))
+                self.assertEqual(stale, cfg.read_bytes())
+                cfg.write_bytes(installed)
+                for invalid in ("{}", '{"version":99}', "null"):
+                    (release / "review-policy.json").write_text(invalid)
+                    self.assertEqual(1, install.main(args + ["--check"]))
+                    self.assertEqual(1, install.main(args + ["--prompt-only"]))
+                    self.assertEqual(installed, cfg.read_bytes())
+                (state / "installed.json").write_text('{"skills": null}')
+                self.assertEqual(1, install.main(args))
+                self.assertEqual(installed, cfg.read_bytes())
+
+    def test_engineering_prompt_dedup_and_nested_block_protection(self) -> None:
+        old = f"{install.BLOCK_START}old{install.BLOCK_END}"
+        new = f"{install.BLOCK_START}new{install.BLOCK_END}"
+        self.assertEqual(install.upsert_system_prompt(old + "keep" + old, new), new + "keep")
+        with self.assertRaises(ValueError):
+            install.upsert_system_prompt(old.replace("old", "<!-- paseo-shared:start -->"), new)
+        with self.assertRaises(ValueError):
+            install.upsert_system_prompt(f"<!-- paseo-shared:start -->{old}<!-- paseo-shared:end -->", new)
 
     def test_installer_overlapping_paseo_home_does_not_self_symlink(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -748,7 +831,7 @@ class RepoValidationTest(unittest.TestCase):
             "paseo_eng_coordinator": ("gemini-4-carbon", "high"),
             "paseo_eng_triage": ("gemini-4-carbon", "high"),
             "paseo_eng_explorer": ("gemini-4-carbon", "high"),
-            "paseo_eng_worker_claude": ("gemini-4-carbon", "high"),
+            "paseo_eng_worker_gemini": ("gemini-4-carbon", "high"),
             "paseo_eng_reviewer_gemini": ("gemini-4-neon", "xhigh"),
         }
         manifests = [
@@ -766,7 +849,7 @@ class RepoValidationTest(unittest.TestCase):
                 self.assertEqual(raw, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
                 codex = {p["id"]: (p["model"], p["thinkingOptionId"]) for p in data[key] if p["provider"] == "codex"}
                 self.assertEqual(codex, {
-                    "paseo_eng_redteam_claude": ("gpt-6.3-astra", "xhigh"),
+                    "paseo_eng_redteam_codex": ("gpt-6.3-astra", "xhigh"),
                     "paseo_eng_worker_codex": ("gpt-6.3-astra", "high"),
                     "paseo_eng_reviewer_codex": ("gpt-6.3-astra", "xhigh"),
                 })
