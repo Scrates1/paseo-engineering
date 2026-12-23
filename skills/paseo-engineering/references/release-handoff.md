@@ -4,7 +4,7 @@ Apply to new and rerun pre-releases, stable releases and forward hotfixes under 
 
 ## Perspective Allocation Across Existing Roles
 
-Use the [standard dispatch and review rules](../SKILL.md#43-the-five-steps). Keep the existing profiles and `flow.py` state machine. Only the Coordinator dispatches.
+Use the [standard dispatch and review rules](../SKILL.md#43-the-five-steps). Apply the [dispatch policy](../SKILL.md#dispatch-policy) at each stage, including cross-family review for major architecture, security or concurrency changes. Keep the existing profiles and `flow.py` state machine. Only the Coordinator dispatches.
 
 ### Worker
 
@@ -48,11 +48,11 @@ Run real installation and applicable channel checks. Skip nonexistent `.zip.sha2
 
 ### Red-Team
 
-Feature, minor, major and flagship releases also require a read-only cross-family Red-Team. Read the final rendered notes without codebase context. Can a newcomer understand the value in three seconds? Challenge the visual hierarchy, install entry points, pre-release boundaries and bilingual editorial parity.
+Feature, minor, major and flagship releases also require a read-only independent Red-Team. Read the final rendered notes without codebase context. Can a newcomer understand the value in three seconds? Challenge the visual hierarchy, install entry points, pre-release boundaries and bilingual editorial parity.
 
 ### Reviewer
 
-Every release, including routine patches and hotfixes, requires independent cross-family review after the Worker. Audit the final preview, worktree diff, raw installation and verification logs and reviewed `sha256`. Check each item's factual and semantic parity across locales, including install commands, version/tag, pre-release limits and applicable links. Matching counts alone never suffice.
+Every release, including routine patches and hotfixes, requires independent review after the Worker. Audit the final preview, worktree diff, raw installation and verification logs and reviewed `sha256`. Check each item's factual and semantic parity across locales, including install commands, version/tag, pre-release limits and applicable links. Matching counts alone never suffice.
 
 ## Publication gate
 

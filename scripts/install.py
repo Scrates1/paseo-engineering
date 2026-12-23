@@ -8,6 +8,7 @@ import datetime
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -26,6 +27,7 @@ SKILL_NAMES = (
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BLOCK_START = "<!-- paseo-engineering:start -->"
 BLOCK_END = "<!-- paseo-engineering:end -->"
+RETIRED_PROFILES = {"paseo_eng_redteam_claude", "paseo_eng_worker_claude"}
 BLOCK_RE = re.compile(
     re.escape(BLOCK_START) + r".*?" + re.escape(BLOCK_END),
     re.DOTALL,
@@ -111,8 +113,16 @@ def link_or_copy(src: Path, dst: Path, copy_mode: bool, dry_run: bool) -> None:
 def upsert_system_prompt(existing: str | None, managed_block: str) -> str:
     if not existing or not existing.strip():
         return managed_block
-    if BLOCK_RE.search(existing):
-        return BLOCK_RE.sub(lambda _: managed_block, existing, count=1)
+    for shared in re.findall(r"<!-- paseo-shared:start -->(.*?)<!-- paseo-shared:end -->", existing, re.S):
+        if BLOCK_START in shared or BLOCK_END in shared:
+            raise ValueError("Engineering marker inside Fleet prompt")
+    matches = list(BLOCK_RE.finditer(existing))
+    if any("<!-- paseo-shared:" in m.group() or m.group().count(BLOCK_START) != 1 for m in matches):
+        raise ValueError("Refusing to replace overlapping managed prompt blocks")
+    if matches:
+        if existing.count(BLOCK_START) != len(matches) or existing.count(BLOCK_END) != len(matches):
+            raise ValueError("Ambiguous engineering prompt markers")
+        return BLOCK_RE.sub(lambda m: managed_block if m.start() == matches[0].start() else "", existing)
     # Clean up any malformed/unclosed marker remnants before prepending
     cleaned = existing.replace(BLOCK_START, "").replace(BLOCK_END, "").strip()
     if not cleaned:
@@ -127,6 +137,9 @@ def upsert_profiles(existing: list[dict] | None, managed: list[dict]) -> list[di
     merged: list[dict] = []
     for item in current:
         pid = item.get("id") if isinstance(item, dict) else None
+        if pid in RETIRED_PROFILES:
+            # Standalone upgrade only. Fleet owns its own ID migrations.
+            continue
         if pid in managed_by_id:
             if pid not in seen:
                 merged.append(managed_by_id[pid])
@@ -159,13 +172,16 @@ def write_file_atomic_mode(path: Path, content: str, mode: int) -> None:
         raise
 
 
-def update_paseo_config(paseo_home: Path, skill_md_path: Path, lang: str, dry_run: bool) -> tuple[bool, bool]:
+def update_paseo_config(paseo_home: Path, skill_md_path: Path, lang: str, dry_run: bool,
+                        prompt_only: bool = False) -> tuple[bool, bool]:
     """Update Paseo config.json non-destructively; returns (updated, ok)."""
     cfg_path = paseo_home / "config.json"
     if cfg_path.is_symlink():
         print(f"Error: {cfg_path} is a symlink; refusing to modify symlinked config.json.", file=sys.stderr)
         return False, False
     if not cfg_path.exists():
+        if prompt_only:
+            raise ValueError("A prompt-only update requires an existing Paseo configuration")
         print(f"Paseo config not found at {cfg_path}; skipping config.json update (skill files still installed).")
         return False, True
     if not cfg_path.is_file():
@@ -222,19 +238,20 @@ def update_paseo_config(paseo_home: Path, skill_md_path: Path, lang: str, dry_ru
     managed_block = tpl["appendSystemPromptTemplate"].replace("{{SKILL_PATH}}", str(skill_md_path))
     managed_profiles = tpl["agentProfiles"]
 
-    if dry_run:
-        print(f"[dry-run] Non-destructively upsert prompt block & {len(managed_profiles)} profiles in {cfg_path} (lang={lang})")
-        return False, True
-
     daemon = data.get("daemon")
     if daemon is None:
         daemon = {}
         data["daemon"] = daemon
     daemon["appendSystemPrompt"] = upsert_system_prompt(daemon.get("appendSystemPrompt"), managed_block)
-    daemon["agentProfiles"] = upsert_profiles(daemon.get("agentProfiles"), managed_profiles)
+    if not prompt_only:
+        daemon["agentProfiles"] = upsert_profiles(daemon.get("agentProfiles"), managed_profiles)
 
+    if dry_run:
+        action = "prompt only" if prompt_only else f"prompt and {len(managed_profiles)} profiles"
+        print(f"[dry-run] Update engineering {action} in {cfg_path} (lang={lang})")
+        return False, True
     serialized = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    if serialized == original_raw_text:
+    if data == json.loads(original_raw_text):
         (paseo_home / "runs").mkdir(parents=True, exist_ok=True)
         print(f"Paseo config at {cfg_path} is already up to date; skipping backup and rewrite.")
         return False, True
@@ -249,6 +266,8 @@ def update_paseo_config(paseo_home: Path, skill_md_path: Path, lang: str, dry_ru
         bak_idx += 1
 
     write_file_atomic_mode(bak_path, original_raw_text, st_mode)
+    if cfg_path.is_symlink() or cfg_path.read_text(encoding="utf-8") != original_raw_text:
+        raise ValueError("Paseo configuration changed, preserving concurrent edits")
     write_file_atomic_mode(cfg_path, serialized, st_mode)
     (paseo_home / "runs").mkdir(parents=True, exist_ok=True)
     print(f"Updated {cfg_path} (backup saved to {bak_path})")
@@ -282,6 +301,117 @@ def try_reload_paseo(user_home: Path, paseo_home: Path, dry_run: bool, skip_relo
         print(f"Note: 'paseo reload' exited with {res.returncode}: {res.stderr.strip() or res.stdout.strip()}")
 
 
+def fleet_ownership(home: Path) -> tuple[set[str], bool]:
+    """Protect the immutable release, discovery targets and effective role overrides."""
+    marker = home / "shared-config" / "installed.json"
+    if marker.is_symlink() or marker.parent.is_symlink():
+        raise ValueError("Refusing symlinked Fleet manifest")
+    if not marker.exists():
+        return set(), False
+    record = json.loads(marker.read_text(encoding="utf-8"))
+    if not isinstance(record, dict) or not isinstance(record.get("skills"), list):
+        raise ValueError("Unrecognized Fleet manifest. Repair Fleet before installing")
+    targets = record.get("managed_skill_targets", {})
+    profiles = record.get("managed_profile_ids", [])
+    if not isinstance(targets, dict) or not isinstance(profiles, list):
+        raise ValueError("Invalid Fleet ownership data")
+    skills = set()
+    for names in [record["skills"], *targets.values()]:
+        if not isinstance(names, list) or not all(isinstance(s, str) for s in names):
+            raise ValueError("Invalid Fleet skill list")
+        skills.update(names)
+    owns_profiles = any(isinstance(pid, str) and pid.startswith("paseo_eng_") for pid in profiles)
+    return skills, SKILL_NAME in skills or owns_profiles
+
+
+def review_policy(skill: Path) -> dict:
+    """Always execute the repository validator. Treat target installations as data only."""
+    validator = REPO_ROOT / "skills" / SKILL_NAME / "scripts" / "review_evidence.py"
+    if validator.is_symlink() or not validator.is_file() or validator.resolve() != validator:
+        raise ValueError("Missing or symlinked review policy validator")
+    return runpy.run_path(str(validator))["policy"](skill / "review-policy.json")
+
+
+def check_installed(user_home: Path, paseo_home: Path, lang: str, prompt_only: bool) -> None:
+    skill = paseo_home / "skills" / SKILL_NAME
+    source = REPO_ROOT / "skills" / SKILL_NAME
+    expected = review_policy(source)
+    for root in (paseo_home, user_home / ".gemini/config", user_home / ".codex", user_home / ".agents"):
+        entry = root / "skills" / SKILL_NAME
+        if review_policy(entry) != expected:
+            raise ValueError(f"Review policy differs from source at {entry}")
+        for rel in ("SKILL.md", "scripts/flow.py", "scripts/review_evidence.py", "scripts/agent_archive.py"):
+            if (entry / rel).read_bytes() != (source / rel).read_bytes():
+                raise ValueError(f"Stale review implementation at {entry / rel}")
+    cfg = paseo_home / "config.json"
+    if cfg.is_symlink() or not cfg.is_file():
+        raise ValueError("Missing or symlinked Paseo config")
+    daemon = json.loads(cfg.read_text(encoding="utf-8"))["daemon"]
+    tpl = json.loads((REPO_ROOT / "profiles" / f"paseo-profiles.{lang}.json").read_text(encoding="utf-8"))
+    block = tpl["appendSystemPromptTemplate"].replace("{{SKILL_PATH}}", str(skill / "SKILL.md"))
+    prompt = daemon.get("appendSystemPrompt", "")
+    if upsert_system_prompt(prompt, block) != prompt:
+        raise ValueError("Engineering prompt is missing or stale")
+    shared = re.findall(r"<!-- paseo-shared:start -->(.*?)<!-- paseo-shared:end -->", prompt, re.S)
+    if any("paseo-engineering/SKILL.md" in block and "review-policy.json" not in block for block in shared):
+        raise ValueError("Fleet engineering instructions predate the review policy. Sync the matching bundle")
+    if not prompt_only and upsert_profiles(daemon.get("agentProfiles"), tpl["agentProfiles"]) != daemon.get("agentProfiles"):
+        raise ValueError("Standalone profiles differ from source")
+    print("OK: review policy, four skill entries and engineering prompt match the selected source")
+    if prompt_only:
+        print("Profile ownership remains with Fleet or the user. Verify shared prompt and overrides in Fleet.")
+
+
+def install_selected(args, user_home: Path, paseo_home: Path, lang: str, selected_skills: list[str]) -> int:
+    protected, preserve_profiles = fleet_ownership(paseo_home)
+    if args.check:
+        check_installed(user_home, paseo_home, lang, args.prompt_only or preserve_profiles)
+        return 0
+    if SKILL_NAME in selected_skills:
+        policy = review_policy(REPO_ROOT / "skills" / SKILL_NAME)
+        print(f"Review policy {json.dumps(policy, sort_keys=True)}")
+        if args.prompt_only or SKILL_NAME in protected:
+            current = paseo_home / "skills" / SKILL_NAME
+            if review_policy(current) != policy:
+                raise ValueError("Install the matching skill through its owner before updating the prompt")
+            for rel in ("SKILL.md", "scripts/flow.py", "scripts/review_evidence.py"):
+                if (current / rel).read_bytes() != (REPO_ROOT / "skills" / SKILL_NAME / rel).read_bytes():
+                    raise ValueError(f"Install the matching {rel} before updating the prompt")
+    for skill_name in selected_skills:
+        if args.prompt_only or skill_name in protected:
+            print(f"Preserve existing skill {skill_name}")
+            continue
+        src_skill = REPO_ROOT / "skills" / skill_name
+        if not (src_skill / "SKILL.md").is_file():
+            raise ValueError(f"Skill source missing at {src_skill}")
+        canonical_dst = paseo_home / "skills" / skill_name
+        discovery_targets = [
+            user_home / ".gemini" / "config" / "skills" / skill_name,
+            user_home / ".codex" / "skills" / skill_name,
+            user_home / ".agents" / "skills" / skill_name,
+        ]
+        for target in [canonical_dst, *discovery_targets]:
+            if _resolve_through_existing_ancestor(target.parent) != target.parent:
+                raise ValueError(f"Refusing redirected skill parent {target.parent}")
+            if (target / ".paseo-fleet-managed").exists():
+                raise ValueError(f"Untracked Fleet copy at {target}")
+            if target.is_symlink() and (paseo_home / "shared-config" / "releases") in target.resolve().parents:
+                raise ValueError(f"Untracked Fleet link at {target}")
+        copy_skill_tree(src_skill, canonical_dst, args.dry_run)
+        for target in discovery_targets:
+            link_or_copy(canonical_dst, target, args.copy or os.name == "nt", args.dry_run)
+
+    if not args.no_paseo_config and SKILL_NAME in selected_skills:
+        primary_skill_md = paseo_home / "skills" / SKILL_NAME / "SKILL.md"
+        updated, ok = update_paseo_config(paseo_home, primary_skill_md, lang, args.dry_run,
+                                          args.prompt_only or preserve_profiles)
+        if not ok:
+            return 1
+        if updated:
+            try_reload_paseo(user_home, paseo_home, args.dry_run, args.no_reload)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Install paseo-engineering and companion skills globally across Paseo, Antigravity, Codex, and .agents.")
     parser.add_argument("--lang", choices=["en", "zh", "zh-CN"], default="en", help="Paseo system prompt & profile language edition (default: en; skills use the single canonical track)")
@@ -296,6 +426,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-paseo-config", action="store_true", help="Do not modify Paseo config.json")
     parser.add_argument("--no-reload", action="store_true", help="Do not invoke 'paseo reload'")
     parser.add_argument("--dry-run", action="store_true", help="Print planned operations without writing files")
+    parser.add_argument("--prompt-only", action="store_true", help="Update just the engineering prompt for an installed skill")
+    parser.add_argument("--check", action="store_true", help="Verify the installed review files, four entries and engineering block")
     args = parser.parse_args(argv)
 
     lang = "zh-CN" if args.lang in ("zh", "zh-CN") else "en"
@@ -315,32 +447,13 @@ def main(argv: list[str] | None = None) -> int:
     raw_paseo_home = args.paseo_home.expanduser() if args.paseo_home else (user_home / ".paseo")
     paseo_home = _resolve_through_existing_ancestor(raw_paseo_home)
 
-    for skill_name in selected_skills:
-        src_skill = REPO_ROOT / "skills" / skill_name
-        if not (src_skill / "SKILL.md").is_file():
-            print(f"Error: skill source missing at {src_skill}", file=sys.stderr)
-            return 1
-
-        canonical_dst = paseo_home / "skills" / skill_name
-        copy_skill_tree(src_skill, canonical_dst, args.dry_run)
-
-        discovery_targets = [
-            user_home / ".gemini" / "config" / "skills" / skill_name,
-            user_home / ".codex" / "skills" / skill_name,
-            user_home / ".agents" / "skills" / skill_name,
-        ]
-        for target in discovery_targets:
-            link_or_copy(canonical_dst, target, args.copy or os.name == "nt", args.dry_run)
-
-    if not args.no_paseo_config and SKILL_NAME in selected_skills:
-        primary_skill_md = paseo_home / "skills" / SKILL_NAME / "SKILL.md"
-        updated, ok = update_paseo_config(paseo_home, primary_skill_md, lang, args.dry_run)
-        if not ok:
-            return 1
-        if updated:
-            try_reload_paseo(user_home, paseo_home, args.dry_run, args.no_reload)
-
-    return 0
+    if args.prompt_only and (args.no_paseo_config or SKILL_NAME not in selected_skills):
+        parser.error("--prompt-only requires the engineering skill and Paseo config")
+    try:
+        return install_selected(args, user_home, paseo_home, lang, selected_skills)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

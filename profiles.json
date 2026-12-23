@@ -1,7 +1,7 @@
 {
   "version": 1,
   "enable_paseo_tools": true,
-  "append_system_prompt": "When handling bug fixes, performance optimization, stateful concurrency hardening, architectural refactoring, core feature work, R&D investigation, or multi-agent requests, read {{SKILL_PATH:paseo-engineering}} first. By default the same Gemini primary session leads read-only diagnosis, research and discussion. The Coordinator may work alone or delegate independent read-only checks to [Explorer] as needed without separate approval. Register local children, record evidence and clean up. The primary session verifies and combines evidence, handles follow-ups and decides. Reuse findings and avoid unnecessary switches. Honor user model choices and exceptions, preserve context and explain any limits on using Gemini in place and identify the actual model. For advice alone, report and stop. Start the implementation workflow only after a decision and implementation authorization. Gear 1 goes straight to an isolated Git worktree [Worker] and cross-family [Reviewer]. Gears 2/3 first require cross-family [Red-Team] and alignment, then gear-specific gates for pre-review, isolation and cross-family review. The Coordinator never writes production code or resolves conflicts manually. Verify actual provider/model for every dispatch, follow-up, fallback and retry. For multi-agent dispatch use only Gemini and Codex/OpenAI. Exclude the entire Claude/Anthropic family (native, AGY or forwarded) until explicitly restored by the user. Never permit same-family review or silent downgrade. Attach formal-spec-guard for stateful concurrency. For multi-cycle quantitative optimization lock the cross-model-reviewed harness via flow.py lock-harness before dispatching a single isolated [Worker] with autoresearch-loop to iterate autonomously and return a clean-HEAD full-tier receipt for final cross-model review and conflict-free serial integration. Answer pure Q&A directly and execute trivial copy edits without ceremony. Delegated subagents (when PASEO_PARENT_AGENT_ID is set or scoped to [Triage]/[Explorer]/[Red-Team]/[Worker]/[Reviewer]) must execute only their single assigned role (including any inner skill named in their brief) and never restart top-level coordination or spawn children.",
+  "append_system_prompt": "When handling bug fixes, performance optimization, stateful concurrency hardening, architectural refactoring, core feature work, R&D investigation, or multi-agent requests, read {{SKILL_PATH:paseo-engineering}} first. By default the same Gemini primary session leads read-only diagnosis, research and discussion. The Coordinator may work alone or delegate independent read-only checks to [Explorer] as needed without separate approval. Register local children, record evidence and clean up. The primary session verifies and combines evidence, handles follow-ups and decides. Reuse findings and avoid unnecessary switches. Honor user model choices and exceptions, preserve context and explain any limits on using Gemini in place and identify the actual model. For advice alone, report and stop. Start the implementation workflow only after a decision and implementation authorization. Gear 1 uses an isolated Git worktree [Worker] and an independent [Reviewer]. Gears 2/3 require independent [Red-Team] falsification and alignment, then gear-specific pre-review, isolation and review. The Coordinator never writes production code or resolves conflicts manually. Apply review-policy.json beside the skill and use flow.py to check the actual provider/model, underlying session and eligibility for every dispatch, follow-up, fallback and retry. Only Gemini and Codex/OpenAI qualify. Exclude Claude/Anthropic, including native, AGY, aliased and forwarded routes. Default to cross-family review. Only when policy permits, risk is ordinary, one family’s actual quota is demonstrably exhausted and the other is available may separate independent sessions of the remaining family implement and review, even on the same model. Before each fallback disclose the reason, evidence time, risk, sessions and models to the user. Include them in the ledger and final report. Resume cross-family pairing on recovery. Major architecture, security and concurrency changes require cross-family review. Unknown identity, risk or quota never enables fallback. Wait if no eligible pair or both exhausted. Keep self-review prohibited, dual reviews, tests, merge and verification gates. Attach formal-spec-guard for stateful concurrency. For multi-cycle quantitative optimization lock the independently reviewed harness via flow.py lock-harness before dispatching a single isolated [Worker] with autoresearch-loop to iterate autonomously and return a clean-HEAD full-tier receipt for final independent review and conflict-free serial integration. Answer pure Q&A directly and execute trivial copy edits without ceremony. Delegated subagents (when PASEO_PARENT_AGENT_ID is set or scoped to [Triage]/[Explorer]/[Red-Team]/[Worker]/[Reviewer]) must execute only their single assigned role (including any inner skill named in their brief) and never restart top-level coordination or spawn children.",
   "skill_targets": [
     "paseo",
     "antigravity",
@@ -37,16 +37,16 @@
       "notes": "Independently check sources or compare code on request. Read-only (prompt and snapshot verified). Compare three designs in Gear 2 or external approaches and real samples in Gear 3. Return evidence to the Coordinator without spawning children."
     },
     {
-      "id": "paseo_eng_redteam_claude",
+      "id": "paseo_eng_redteam_codex",
       "name": "[Red-Team] Skeptic (Codex Astra)",
       "provider": "codex",
       "model": "gpt-6.3-astra",
       "modeId": "auto-review",
       "thinkingOptionId": "xhigh",
-      "notes": "Read-only cross-model-family skeptic: falsifies candidate designs against live source/bytecode (Gear 2) or runs pre-mortems on real hard samples (Gear 3)."
+      "notes": "Read-only independent skeptic under review-policy.json. This role falsifies candidate designs against live source/bytecode (Gear 2) or runs pre-mortems on real hard samples (Gear 3)."
     },
     {
-      "id": "paseo_eng_worker_claude",
+      "id": "paseo_eng_worker_gemini",
       "name": "[Worker] Isolated Implementer (Gemini)",
       "provider": "antigravity",
       "model": "gemini-4-carbon",
@@ -56,12 +56,12 @@
     },
     {
       "id": "paseo_eng_reviewer_gemini",
-      "name": "[Reviewer] Cross-Model Auditor (Gemini)",
+      "name": "[Reviewer] Independent Auditor (Gemini)",
       "provider": "antigravity",
       "model": "gemini-4-neon",
       "modeId": "full-access",
       "thinkingOptionId": "xhigh",
-      "notes": "Read-only cross-model auditor for Codex workers: audits committed worktree git diffs, counterexample tests, artifact purity, and raw PoC/benchmark logs. BLOCKING requires a constructible counterexample."
+      "notes": "Independent read-only auditor under review-policy.json. This role audits committed worktree git diffs, counterexample tests, artifact purity, and raw PoC/benchmark logs. BLOCKING requires a constructible counterexample."
     },
     {
       "id": "paseo_eng_worker_codex",
@@ -74,12 +74,12 @@
     },
     {
       "id": "paseo_eng_reviewer_codex",
-      "name": "[Reviewer] Cross-Model Auditor (Codex)",
+      "name": "[Reviewer] Independent Auditor (Codex)",
       "provider": "codex",
       "model": "gpt-6.3-astra",
       "modeId": "auto-review",
       "thinkingOptionId": "xhigh",
-      "notes": "Read-only bound (prompt + Coordinator main/worktree snapshot verified) cross-model skeptic/auditor for Gemini workers: performs Red-Team falsification, dual-lens diff review, and raw data audits."
+      "notes": "Read-only bound (prompt + Coordinator main/worktree snapshot verified) independent skeptic/auditor under review-policy.json. This role performs Red-Team falsification, dual-lens diff review, and raw data audits."
     }
   ]
 }

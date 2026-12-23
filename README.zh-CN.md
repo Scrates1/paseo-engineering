@@ -1,7 +1,7 @@
-# Paseo Engineering（异构多 Agent 根源诊断与隔离工程脚手架）
+# Paseo Engineering（多 Agent 根源诊断与隔离工程脚手架）
 
 <div align="center">
-  <p><strong>面向 Paseo、Antigravity、Codex 与 `.agents` 生态的通用根源分流、独立 Worktree 隔离开发与跨模型异构审查工作流。</strong></p>
+  <p><strong>面向 Paseo、Antigravity、Codex 与 `.agents` 生态的通用根源分流、独立 Worktree 隔离开发与独立审查工作流。</strong></p>
   <p>
     <a href="README.md">English</a> · <strong>简体中文</strong>
   </p>
@@ -33,24 +33,24 @@
 
 ## 六大 Agent 角色职责与权限红线
 
-即使只做调研，也要登记本地 Explorer，记录结果或失败后按台账清理。`record-explore` 只记实际方案作者，单纯查证者不列为作者。为跨族红队保留一个未参与设计的模型家族。只有 Worker 编写业务代码。
+即使只做调研，也要登记本地 Explorer，记录结果或失败后按台账清理。`record-explore` 只记实际方案作者，单纯查证者不列为作者。默认给红队保留另一个模型家族。所有角色都要遵守[派单规则](skills/paseo-engineering/SKILL.md#dispatch-policy)。只有 Worker 编写业务代码。
 
-| 角色代号 | 核心功能（干什么） | 工作区与读写红线（严禁干什么） | 输入原件 → 交付产物 | 跨模型家族制衡规则 |
+| 角色代号 | 核心功能（干什么） | 工作区与读写红线（严禁干什么） | 输入原件 → 交付产物 | 独立性要求 |
 | :--- | :--- | :--- | :--- | :--- |
 | **`Coordinator`<br>总诊协调官** *(主会话)* | 识别意图、对主工作区做状态快照（`MAIN_DIFF_HASH`）、驱动守门员 `scripts/flow.py` 并维护其磁盘 `state.json` + `status.md` 账本、切分 Paseo 受管 worktree、派发与回收 Paseo 子会话、执行**无冲突**串行合入并重跑集成验证 | 主工作区只读锚定与无冲突合入；**严禁直接编写业务代码或亲手解合并冲突** | 用户诉求 → 角色派单指令、合入代码与最终验证报告 | 当前主会话模型 |
 | **`[Triage]`<br>本质分流官** | 顺因果链从**症状点 `X`** 逆向追到**不变量首次破坏源头 `Y`**，全仓普查同源漏点，拆分复合问题，定档并指定专项卡 | **只读约束**（提示词+`MAIN_DIFF_HASH` 双重核验；禁改代码、禁在主目录跑产生副产物的构建） | 报错栈/日志/现象 → **《本质诊断与派单卡》**（含禁贴膏药红线） | 主会话 |
 | **`[Explorer]`**<br>正交探路与调研员 | 查资料或对照源码。Gear 2 比较局部渐进、结构重构和边界外移三种方案，Gear 3 对照外部路线与内部真实样本。 | **只读约束** | 调研问题 → 证据或候选方案 | 主会话或受委派的 Explorer |
-| **`[Red-Team]`<br>异构红队证伪官** | 对照最新源码/字节码专门**证伪候选方案**（查主干重复、搜隐藏绕过入口、算端到端真上限），或对真实硬样本做**事前验尸** | **只读约束** | 候选方案 + 原始代码路径 → 可构造反例清单与淘汰裁决 | **强制与被审候选方案的实际作者不同模型家族** |
+| **`[Red-Team]`<br>独立红队证伪官** | 对照最新源码/字节码专门**证伪候选方案**（查主干重复、搜隐藏绕过入口、算端到端真上限），或对真实硬样本做**事前验尸** | **只读约束** | 候选方案 + 原始代码路径 → 可构造反例清单与淘汰裁决 | **必须独立于所有实际设计作者** |
 | **`[Worker]`<br>隔离执行员** | `1 Worker = 1 独立分支 = 1 独立 Worktree`；首步先动态实证根因假设（**推翻假设有权带数据退单重诊**），再完成源头修复 + 反例单测（或轻量 PoC 探针）并在隔离分支完成提交 | **仅限在受管 worktree（`--workspace <id> --cwd <wt>`）与隔离本地包缓存内读写**；禁碰主工作区、禁写全局缓存、禁 `git push` | 派单卡 + 独立 worktree → 干净的隔离分支提交（commits）、反例测试与原始日志 | 按任务复杂度选强编码 / 强推理模型 |
-| **`[Reviewer]`<br>双视角异构审查与审计官** | 负责方案双预审、对隔离分支已提交 `git diff <SLICE_BASE>...HEAD` 做双后审（*视角 A 审语义/并发/退化守恒 · 视角 B 审反例覆盖/产物纯净度*）及探针/基准原始数据强制终审 | **只读约束**（提示词+主工作区/隔离树双快照核验；直接读取隔离分支原件、diff 与日志，禁听摘要） | 已提交分支 diff + 原始测试/基准日志 → `PASS` 或附反例证据的 `BLOCKING` | **强制与对应 `[Worker]` 不同模型家族** |
+| **`[Reviewer]`<br>双视角独立审查与审计官** | 负责方案双预审、对隔离分支已提交 `git diff <SLICE_BASE>...HEAD` 做双后审（*视角 A 审语义/并发/退化守恒 · 视角 B 审反例覆盖/产物纯净度*）及探针/基准原始数据强制终审 | **只读约束**（提示词+主工作区/隔离树双快照核验；直接读取隔离分支原件、diff 与日志，禁听摘要） | 已提交分支 diff + 原始测试/基准日志 → `PASS` 或附反例证据的 `BLOCKING` | **必须独立于所有参与实现的会话** |
 
 ### 各角色在三档执行流中的出场配合表
 
 | 档位 | 命中的问题本质 | 出场的 Paseo 角色与协同拓扑 | 人工停顿次数 |
 | :--- | :--- | :--- | :---: |
-| **Gear 1 · 源头快修** | 根因唯一明确、无多路线架构取舍 | 协调官 → `1 个隔离 [Worker]` → `1 个异构 [Reviewer]` → 无冲突串行合入 | **`0` 次** *(2 轮未清零或现跨层耦合自动熔断升入 Gear 2)* |
-| **Gear 2 · 深度攻坚 (`1 → N`)** | 隐蔽性能瓶颈、系统性漏误报、跨模块或跨上游二方库权衡 | 协调官比较三种方案 → `异构 [Red-Team]` → **[拍板]** → `2 个预审 [Reviewer]` → `1–2 个隔离 [Worker]` → `2 个异构后审 [Reviewer]`（+ 数据审计）→ 无冲突串行合入 | **`1` 次** *(在幸存方案对比表处拍板)* |
-| **Gear 3 · 探索立项 (`0 → 1`)** | 现有体系空白、技术路线未定、需验证核心假设 | 协调官对照内外证据 → `异构 [Red-Team]` → **[停顿 1]** → `隔离 [Worker-Spike]` + `异构 [Reviewer-Audit]` → **[停顿 2：Go / Pivot / Kill]** *(Go 后丢弃草稿探针并转入 Gear 2 后半段)* | **`2` 次** *(定 PoC 契约 & Go/Kill 裁决)* |
+| **Gear 1 · 源头快修** | 根因唯一明确、无多路线架构取舍 | 协调官 → `1 个隔离 [Worker]` → `1 个独立 [Reviewer]` → 无冲突串行合入 | **`0` 次** *(2 轮未清零或现跨层耦合自动熔断升入 Gear 2)* |
+| **Gear 2 · 深度攻坚 (`1 → N`)** | 隐蔽性能瓶颈、系统性漏误报、跨模块或跨上游二方库权衡 | 协调官比较三种方案 → `独立 [Red-Team]` → **[拍板]** → `2 个预审 [Reviewer]` → `1–2 个隔离 [Worker]` → `2 个独立后审 [Reviewer]`（+ 数据审计）→ 无冲突串行合入 | **`1` 次** *(在幸存方案对比表处拍板)* |
+| **Gear 3 · 探索立项 (`0 → 1`)** | 现有体系空白、技术路线未定、需验证核心假设 | 协调官对照内外证据 → `独立 [Red-Team]` → **[停顿 1]** → `隔离 [Worker-Spike]` + `独立 [Reviewer-Audit]` → **[停顿 2：Go / Pivot / Kill]** *(Go 后丢弃草稿探针并转入 Gear 2 后半段)* | **`2` 次** *(定 PoC 契约 & Go/Kill 裁决)* |
 
 ---
 
@@ -68,14 +68,14 @@
 
 | # | 被硬拦截的违规 | 强制手段 |
 | :--- | :--- | :--- |
-| 1 | **同族互审**（自写自审放水） | `enter-review` 拒绝与 `[Worker]` 归一化模型家族相同的审查员。派单规则禁用旧版 `--single-family-host` 例外。 |
+| 1 | **自审或未经授权的同族互审** | 守门员核实登记的真实会话、作者历史、各视角独立性与审查资格。`--single-family-host` 无法授予资格。 |
 | 2 | **未 commit，或审后追加未审 commit** | 要求隔离树干净且相对 `SLICE_BASE` 有提交；`record-review` / `integrate` 复核 `HEAD == wt_head_sha / approved_head_sha`；对刚被驳回的同一 `HEAD` 零修复重提会被拒绝。 |
 | 3 | **主目录被篡改**（含未跟踪文件字节篡改） | 每个节点都比对 `HEAD` 与 `main_diff_hash`（status + 二进制 diff + 每个未跟踪文件的 SHA-256）快照。 |
 | 4 | **绕过 2 轮封顶** | 轮次计数写入 `state.json`：Gear 1 自动升入 Gear 2；Gear 2/3 进入 `ROUND_CAP_REACHED`，只剩 `resolve-dispute`（重诊 / 丢弃 / 升级用户）可走。 |
 | 5 | **带病 / 有冲突合入，或合并 `spike` / `probe` 分支** | `integrate` 要求 `kind == production`、`REVIEW_PASSED`、`0` 个未决 blocker 且有固定 `approved_head_sha`，先试合并，冲突则中止为 `NEEDS_REBASE`。 |
 | 6 | **篡改已冻结的压测/规约考卷，或拿脏目录/旧日志充数** | `lock-harness` 锁定隔离树内 `bench/`、`specs/` 与 `autoresearch.json` 的 SHA-256 清单，并将内层 `record-cycle` 多轮试错与外层 2 轮封顶解耦；`enter-review` 与 `integrate` 硬拦截任何考卷字节改动，且强制要求绑定当前 `HEAD` 的干净树（`git_dirty == false`）通过凭据。 |
 
-逃生口始终有界：`--re-triage` 是合规改道方式；`--user-override "<理由>"` 只能跳过**工作流顺序 / 路由**，永远不能绕过跨家族规则、干净已提交审批规则、`spike`/`probe` 不可合入或无冲突合入。
+逃生口始终有界：`--re-triage` 是合规改道方式；`--user-override "<理由>"` 只能跳过**工作流顺序 / 路由**，永远不能绕过派单资格规则、干净已提交审批规则、`spike`/`probe` 不可合入或无冲突合入。
 
 ---
 
@@ -84,9 +84,9 @@
 所有涉及代码改动的档位均遵循统一的五步协议，每个关键节点都经 `scripts/flow.py` 过闸——即使候选方案最终被证伪撤回，主工作区和全局依赖缓存（如 `~/.m2`、虚拟环境）也始终保持原状零污染：
 
 1. **快照与隔离**：`init` → `triage` →（Gear 2：`record-explore` → `record-redteam` → `align` → `record-prereview`；Gear 3：`record-explore` → `record-redteam` → `align --spike-hypothesis ... --spike-samples ... --go-criteria ...`，通过后直达 `EXECUTION_READY`，**无需** `record-prereview`）→ `isolate` 基于明确的 `BASE_SHA` 创建 Paseo 原生受管 worktree（Gear 3 使用 `isolate --kind spike`）。
-2. **派发**：`paseo run --workspace <workspaceId> --cwd <wt> ...` + `assign-worker` 登记 `[Worker]` 及其模型家族。
+2. **派发**：`paseo run --workspace <workspaceId> --cwd <wt> ...` 携带创建标签 → `register-agent` → `assign-worker --slice <id> --model <provider/model> --agent-id <uuid>` → 下发实施任务。
 3. **实现与提交**：先实证根因假设 → 在源头 `Y` 修复 → 反例测试 → 干净提交（`record-verify-fail` 记账失败轮次）。
-4. **异构审查**：`enter-review`（家族 + 干净已提交门禁）→ `record-review`（Gear 2：视角 `A` 与 `B` 在同一 `wt_head_sha` 上），上限 2 轮。
+4. **独立审查**：`register-agent` → `enter-review --slice <id> --reviewer-model <provider/model> --reviewer-agent-id <uuid>`（资格及干净提交检查）→ `record-review`（Gear 2：视角 `A` 与 `B` 在同一 `wt_head_sha` 上），上限 2 轮。
 5. **合入或丢弃**：`integrate` / `mark-rebased` → `verify-integration`（归档 workspace、删除临时分支）· `decide-spike` · `discard-slice`。
 
 ```mermaid
@@ -96,8 +96,8 @@ sequenceDiagram
     participant Gate as 守门员（scripts/flow.py）
     participant Explorer as [Explorer]
     participant Red as [Red-Team]
-    participant Worker as [Worker]（模型家族 A<br/>受管 Worktree）
-    participant Rev as [Reviewer]（模型家族 B<br/>跨模型只读审查）
+    participant Worker as [Worker]（实施会话<br/>受管 Worktree）
+    participant Rev as [Reviewer]（独立会话<br/>只读审查）
 
     User->>Coord: 提出缺陷 / 性能瓶颈 / 重构 / 新方向诉求
     opt 按需委派 Explorer 独立查证
@@ -112,10 +112,11 @@ sequenceDiagram
         Coord-->>User: 返回建议
     end
     Note over Coord: 仅在获授权实施后继续
-    Coord->>Gate: 按需 init + triage（症状点 X、源头 Y、档位）
+    Coord->>Gate: 按需 init + triage（症状点 X、源头 Y、档位、风险和依据）
     opt Gear 2 或 Gear 3
         Coord->>Gate: record-explore（实际方案作者）
-        Coord->>Red: 跨族挑战
+        Coord->>Gate: 登记并核验独立红队
+        Coord->>Red: 独立反证
         Red-->>Coord: 证据
         Coord->>Gate: record-redteam
         Coord->>User: 展示经红队筛过的幸存方案对比表 / PoC 契约
@@ -124,13 +125,14 @@ sequenceDiagram
     end
     Coord->>Gate: isolate --slice --branch（paseo workspace create，基于 BASE_SHA branch-off）
     Gate-->>Coord: workspaceId + 受管 worktree 的 cwd
-    Coord->>Worker: paseo run --workspace workspaceId --cwd wt（派单卡 + 专项纪律卡）
-    Coord->>Gate: assign-worker（记录 Worker 模型家族）
+    Coord->>Worker: 带标签绑定工作区与工作树，仅确认就绪
+    Coord->>Gate: register-agent + assign-worker（核验会话和资格）
+    Coord->>Worker: 派单卡 + 专项纪律卡
     Worker->>Worker: 1. 先动态实证根因假设（不成立则带数据退单重诊）<br/>2. 在源头 Y 实现 + 反例单测 + 干净 git commit
     Worker-->>Coord: 已提交隔离分支 + 原始测试日志
-    Coord->>Gate: enter-review（审查员家族 != Worker 家族、干净且已提交、主工作区快照未变）
+    Coord->>Gate: 登记独立审查人并 enter-review（资格、干净已提交、主工作区快照未变）
     Gate-->>Coord: 通过，已记录 wt_head_sha
-    Coord->>Rev: paseo run --workspace workspaceId + 原始 git diff SLICE_BASE...HEAD + 中立问题
+    Coord->>Rev: 审查原始 git diff SLICE_BASE...HEAD + 中立问题
     loop 直至 0 BLOCKING（上限 2 轮；Gear 1 未过一律自动升入 Gear 2）
         Rev-->>Coord: BLOCKING + 具体可构造反例
         Coord->>Gate: record-review BLOCKING（轮次计数 +1）
@@ -153,11 +155,11 @@ sequenceDiagram
 
 | 层级 | 文件入口 | 强制执行的核心纪律 |
 | :--- | :--- | :--- |
-| **总控路由与隔离底座** | [`SKILL.md`](skills/paseo-engineering/SKILL.md) | 六角色权责红线、跨模型家族强制配对、Stage 00 只读分流、Gear 1 双人快修、守门员子命令地图及五步受管 worktree 闭环。 |
+| **总控路由与隔离底座** | [`SKILL.md`](skills/paseo-engineering/SKILL.md) | 六角色权责红线、派单资格规则、Stage 00 只读分流、Gear 1 双人快修、守门员子命令地图及五步受管 worktree 闭环。 |
 | **守门员状态机** | `scripts/flow.py` *（位于已安装的技能目录内）* | 原子 `state.json` + `status.md` 账本、6 道确定性代码门禁、Paseo 原生 `isolate`（可回退 `git worktree`）、受边界约束的 `--re-triage` / `--user-override`。 |
-| [本地子会话台账](skills/paseo-engineering/SKILL.md#44-local-paseo-child-ledger) | `register-agent` · `finish-agent` · `retry-cleanup` | 登记本地 Paseo 直接派出的子会话。无子会话时纯 Git 流程仍可离线运行。Worker 和 Reviewer 保留到最终验收或明确终止。用 `status --json` 查看保留原因。 |
+| [本地子会话台账](skills/paseo-engineering/SKILL.md#44-local-paseo-child-ledger) | `register-agent` · `finish-agent` · `retry-cleanup` | 登记本地 Paseo 直接派出的子会话。仅有 Git 隔离无法证明会话身份。Worker 和 Reviewer 保留到最终验收或明确终止。用 `status --json` 查看保留原因。 |
 | **Gear 2 深度攻坚 (`1 → N`)** | [`mode-deep-solve.md`](skills/paseo-engineering/references/mode-deep-solve.md) | 比较三种方案、`[Red-Team]` 代码证伪、双视角预审/后审闭环与未达标干净丢弃。 |
-| **Gear 3 探索立项 (`0 → 1`)** | [`mode-explore-spike.md`](skills/paseo-engineering/references/mode-explore-spike.md) | 对照内外证据、事前验尸、Spike 契约、强制异构探针数据审计及 Go → Gear 2 衔接。 |
+| **Gear 3 探索立项 (`0 → 1`)** | [`mode-explore-spike.md`](skills/paseo-engineering/references/mode-explore-spike.md) | 对照内外证据、事前验尸、Spike 契约、强制独立探针数据审计及 Go → Gear 2 衔接。 |
 | **性能专项硬约束卡** | [`lens-performance.md`](skills/paseo-engineering/references/lens-performance.md) | 端到端真分母与 Amdahl `<5%` 淘汰线、缓存失效完备性证明、运行包条目级 SHA 比对、绑核/互斥锁计时、输出与降级多重集零漂移。 |
 | **缺陷与精度专项卡** | [`lens-bug-precision.md`](skills/paseo-engineering/references/lens-bug-precision.md) | 红绿最小复现先行、源头不变量修复（严禁下游判空掩盖）、全仓同源普查、正反双向回归（防修漏报引误报）。 |
 | **重构与架构专项卡** | [`lens-refactor-arch.md`](skills/paseo-engineering/references/lens-refactor-arch.md) | 反射/SPI/外部契约全盘点、单轨收敛清理旧轨（防永久双轨泥潭）、可观察行为快照等价。 |
@@ -195,7 +197,7 @@ sequenceDiagram
    - **微调本仓库某一项（`已覆写`）**：点进任意继承项直接修改保存，仅该 1 项按 Copy-on-Write 存入你的私有仓（随时可点「恢复跟随上游」），其余项照常自动升级；
    - **多机无感同步**：其他电脑只需 `paseo pair --relay` 配对在线，即可经 E2EE 自动同步。
 
-个人 fleet 覆盖和安装器更新均按稳定 ID 匹配。`paseo_eng_redteam_claude` 现用 Codex Astra，`paseo_eng_worker_claude` 现用 Gemini。覆盖、重试、续派或回退时都核对实际 provider/model，仅用 Gemini 和 Codex/OpenAI 互审。用户明确恢复前，多 Agent 派单禁用 Claude/Anthropic 全家族，含原生、AGY 和转发，手动单机使用不受影响。
+红队和 Gemini 执行员使用 `paseo_eng_redteam_codex` 和 `paseo_eng_worker_gemini`。同步前把私有覆盖从弃用的 `*_claude` ID 迁移至新 ID。覆盖、重试、续派或回退时都核对实际 provider/model，仅用 Gemini 和 Codex/OpenAI 互审。多 Agent 派单禁用 Claude/Anthropic 全家族，含原生、AGY 和转发，手动单机使用不受影响。
 
 ---
 
@@ -228,6 +230,18 @@ python3 scripts/install.py --lang zh-CN --skills repo-hardening,oss-showcase,rel
 
 ---
 
+## 维护独立审查策略
+
+只改 [`skills/paseo-engineering/review-policy.json`](skills/paseo-engineering/review-policy.json)。安装器、角色模板和守门员都指向这份文件。`ordinary_fallback` 控制普通任务例外，`max_age_seconds` 限制额度证据的有效时长。按[登记说明](skills/paseo-engineering/references/child-ledger.md#registration)绑定真实会话。
+
+默认由 Gemini 或 Codex/OpenAI 任一族实施，另一族审查。缺少额度报告不影响身份和资格可确认的跨族工作。风险与档位分开判断，仅对普通工作使用 `triage --risk ordinary --risk-reason "<依据>"`。策略开启时，确认 Gemini 所有适用额度池耗尽且 Codex 有余量，可由不同 Codex 会话实施和审查。反之可由不同 Gemini 会话承担。允许同一型号，双审 A/B 必须使用不同独立会话。设计人不得自证，参与过实现的会话不得换人后再审。重大架构、安全、并发变更必须跨族。风险或身份不明、数据缺失、只有一家在线或超时均不能据此降级。两族耗尽或无法确认合格配对时等待。
+
+每次降级派单前向用户披露原因、风险、额度池、来源、证据时间、过期或重置时间以及会话和模型。用 `--disclosure "<披露内容>"` 传入[对应检查点](skills/paseo-engineering/SKILL.md#dispatch-policy)，写进台账和最终报告。重试或条件变化时重新核验，额度恢复后回归跨族。
+
+独立安装用 `python3 -B scripts/install.py --lang zh-CN --dry-run` 预览，去掉 `--dry-run` 应用，再执行 `python3 -B scripts/install.py --lang zh-CN --check` 自检。各步保持相同语言和目录参数。Fleet 用户先在主控机预览并应用经审查的共享包。安装器保留 Fleet 管理的技能和角色。若还使用工程提示块，运行 `python3 -B scripts/install.py --lang zh-CN --prompt-only` 后执行 `--check`。在 Fleet 另行核对共享提示和个人覆盖，确保两处版本兼容。如已延迟重载，执行 `paseo reload` 后新建会话。已有会话会保留旧提示。回滚时通过原渠道应用保存的旧版本，只按备份恢复未被后来改动的受影响配置，重载并复查。不要直接修改版本化发布目录。
+
+---
+
 ## 日常控场口令
 
 新建 Paseo 会话会自动分流执行；需要手动指定节奏时，在指令末尾顺手带半句话即可：
@@ -236,7 +250,7 @@ python3 scripts/install.py --lang zh-CN --skills repo-hardening,oss-showcase,rel
 | :--- | :--- |
 | 只做调研 | *“比较替代方案，说明什么证据能推翻你的建议，先不实施。”* |
 | 夜间挂机全自动跑到底 | *“选通过红队反证的最优根源方案，直接全自动推进到底”* |
-| 看似小事但怀疑水深，强制深度会诊 | *“按 Gear 2 追查根因并进行异构审查。”* |
+| 看似小事但怀疑水深，强制深度会诊 | *“按 Gear 2 追查根因并进行独立审查。”* |
 | 重启或配额切换后断点续跑 | *“执行 `flow.py status` / 读一下运行账本（`status.md`）继续刚才的任务”* |
 | 冻结考卷跑多轮定量性能极限冲刺 | *“先审并 `lock-harness` 锁定 `Probe/Full` 压测靶场，再让单 Worker 用 `autoresearch-loop` 跑 15 轮优化”* |
 | 给多线程池/状态机加 1 秒形式化验证 | *“用 `formal-spec-guard` 补齐 `.tla` 安全性/活性检查、反向变异自检与单测 JSON 轨迹核对”* |
