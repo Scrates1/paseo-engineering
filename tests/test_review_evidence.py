@@ -42,17 +42,18 @@ class EvidenceTests(unittest.TestCase):
 
     def test_capabilities_are_versioned_and_not_extensible_by_accident(self):
         base = evidence.policy()
-        self.assertEqual(base["version"], 1)
+        self.assertEqual(base["version"], 2)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "review-policy.json"
             with self.assertRaises(ValueError):
                 evidence.policy(path)
-            for patch in (dict(version=True), dict(version=2), dict(max_age_seconds=0), dict(max_age_seconds=301),
-                          dict(ordinary_fallback="yes"), dict(allow_high_risk=True)):
+            for patch in (dict(version=True), dict(version=1), dict(version=2.0), dict(version=3),
+                          dict(max_age_seconds=0), dict(max_age_seconds=301), dict(quota_fallback=1),
+                          dict(quota_fallback="yes"), dict(ordinary_fallback=True), dict(allow_high_risk=True)):
                 flow.write_private(path, json.dumps(dict(base, **patch)))
                 with self.assertRaises(ValueError):
                     evidence.policy(path)
-            flow.write_private(path, '{"version":1,' + json.dumps(base)[1:])
+            flow.write_private(path, '{"version":2,' + json.dumps(base)[1:])
             with self.assertRaises(ValueError):
                 evidence.policy(path)
 
