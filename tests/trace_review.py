@@ -16,6 +16,7 @@ def drive(t, output, risk):
     owner = t.slice(sid)["worker_identity"]
     evidence = initial["degradations"][-1]
     pool = evidence["exhausted"]
+    cursor = len(t.calls("usage"))
     t.command(*t.enter_args(reviewer, model), *notice)
     approved_actor = t.slice(sid)["review_identities"]["default"]
     receipt = t.ledger()["degradations"][-1]
@@ -24,10 +25,20 @@ def drive(t, output, risk):
                  separate=owner["session"] != approved_actor["session"],
                  same=owner["family"] == approved_actor["family"],
                  proof=evidence["quota"][pool]["state"] == "exhausted",
-                 recovered=False, disclosed=bool(receipt["disclosure"]))
+                 recovered=False, disclosed=bool(receipt["disclosure"]), refreshed=False)
     print(json.dumps({"state": state}), file=output)
 
     def observe(action):
+        nonlocal cursor
+        reads = t.calls("usage")
+        batch = reads[cursor:]
+        cursor = len(reads)
+        if action == "Reopen":
+            t.assertFalse(batch)
+        else:
+            expected = ["usage", "--refresh", "--json"] if state["same"] else ["usage", "--json"]
+            t.assertEqual(batch, [expected])
+        state["refreshed"] = ["usage", "--refresh", "--json"] in batch
         sl = t.slice(sid)
         state["stage"] = {"IMPLEMENTING": 0, "IN_REVIEW": 1, "REVIEW_PASSED": 2, "INTEGRATED": 4}[sl["state"]]
         if sl["state"] == "IN_REVIEW":

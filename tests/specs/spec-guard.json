@@ -119,6 +119,14 @@
       "expectedProperty": "FreshEvidence"
     },
     {
+      "label": "ReviewBrokenCache",
+      "spec": "tests/specs/Review.tla",
+      "config": "tests/specs/ReviewBrokenCache.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "Refreshed"
+    },
+    {
       "label": "ReviewBrokenIdentity",
       "spec": "tests/specs/Review.tla",
       "config": "tests/specs/ReviewBrokenIdentity.cfg",
