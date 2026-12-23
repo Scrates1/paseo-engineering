@@ -1,5 +1,12 @@
 # Local Paseo child ledger
 
+## Role selection
+
+1. For a batch of assignments on one host, use Paseo MCP `list_profiles` once. Match the intended responsibilities to unique active profile IDs and notes. Read the effective model, effort, mode and other settings, including host overrides. Do not infer the model family from an ID suffix. A missing or ambiguous entry needs verification before use. Keep user preferences and the required number of independent sessions.
+2. Use `list_providers` once, then `list_models` once per relevant enabled, available provider. Independent catalog reads can run together. Check exact model, mode and thinking option IDs. If necessary use `inspect_provider` for features. With CLI only, read `paseo daemon config get daemon.agentProfiles --json`, `paseo provider ls --json` and `paseo provider models <provider> --json`. Display names cannot prove IDs. Never guess a setting or silently raise permissions.
+3. Match `usageReportIds` to the returned usage by ID, or use one `paseo usage --json` when working through the CLI. Reuse a shared pool across roles. Keep AGY Gemini and third-party pools separate. Pending, missing, stale, failed or conflicting reports give no fallback authority, even if they include previously successful windows. Respect retry and reset times. Do not poll or send inference requests. Availability, supported settings and remaining quota are separate checks.
+4. Select a suitable profile for each responsibility. If a default is unavailable, consider another verified, permitted configuration meeting the same requirements. Leave saved profiles intact. Pass resolved settings to creation and follow [registration](#registration). Recheck the live session in the [dispatch policy](../SKILL.md#dispatch-policy). On a changed candidate or retry, discard the previous batch. When fallback is needed, refresh the actual pools and disclose before dispatch. The Gatekeeper verifies independently at each decision.
+
 ## Registration
 
 The Coordinator records each direct **local** child immediately after creation, including failed dispatches, same-workspace scouts and reviewers working outside the slice. Use the original `PASEO_AGENT_ID`, task directory and local Paseo home throughout. Run `init` inside that Coordinator. A new run gets a random task token. Each isolation gets a new dispatch ID even when the slice name is reused.

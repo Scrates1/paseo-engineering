@@ -384,6 +384,22 @@ class RepoValidationTest(unittest.TestCase):
         for marker in ("Never allow same-family review", "[--agent-id", "[--reviewer-agent-id"):
             self.assertNotIn(marker, guide)
 
+    def test_batch_role_selection_is_consistent_across_installers(self) -> None:
+        skill = REPO_ROOT / "skills/paseo-engineering"
+        guide = (skill / "references/child-ledger.md").read_text(encoding="utf-8")
+        entry = (skill / "SKILL.md").read_text(encoding="utf-8")
+        for tool in ("list_profiles", "list_providers", "list_models"):
+            self.assertIn(tool, entry)
+            self.assertIn(tool, guide)
+        self.assertIn("usageReportIds", guide)
+        self.assertIn("paseo usage --refresh --json", entry)
+        for suffix, locale in (("", "en"), (".zh-CN", "zh-CN")):
+            manifest = json.loads((REPO_ROOT / f"profiles{suffix}.json").read_text(encoding="utf-8"))
+            legacy = json.loads((REPO_ROOT / f"profiles/paseo-profiles.{locale}.json").read_text(encoding="utf-8"))
+            for prompt in (manifest["append_system_prompt"], legacy["appendSystemPromptTemplate"]):
+                self.assertEqual(prompt.count("list_profiles"), 1)
+            self.assertIn("list_profiles", (REPO_ROOT / f"README{suffix}.md").read_text(encoding="utf-8"))
+
     def test_fleet_preserves_managed_entries_roles_and_other_prompt(self) -> None:
         for lang in ("zh-CN", "en"):
             with self.subTest(lang=lang), tempfile.TemporaryDirectory() as tmp:
