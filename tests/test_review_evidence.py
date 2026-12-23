@@ -57,6 +57,50 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 evidence.policy(path)
 
+    def test_gemini_acp_transport_is_bound_to_the_exact_native_session(self):
+        session, model = str(uuid.uuid4()), "gemini-3.8-flash"
+
+        def agent(provider="gemini", leaf=model, native=session):
+            spec = dict(provider=provider, sessionId=native)
+            meta = dict(provider="acp", model=leaf)
+            return dict(provider=provider, config=dict(model=leaf), runtimeInfo=dict(spec, model=leaf),
+                        persistence=dict(spec, nativeHandle=native, metadata=meta))
+
+        verified = evidence._native(agent(), "gemini", model)
+        classic = agent()
+        classic["persistence"].pop("nativeHandle")
+        classic["persistence"]["metadata"]["provider"] = "gemini"
+        self.assertEqual(verified, evidence._native(classic, "gemini", model))
+        classic["persistence"]["nativeHandle"] = str(uuid.uuid4())
+        with self.assertRaises(ValueError):
+            evidence._native(classic, "gemini", model)
+        for provider, leaf in (("codex", "gpt-6"), ("google", model), ("antigravity", model), ("acp", model),
+                               ("gemini", "auto"), ("gemini", "gemini-claude"), ("gemini", "gpt-6")):
+            with self.subTest(provider=provider, model=leaf), self.assertRaises(ValueError):
+                evidence._native(agent(provider, leaf), provider, leaf)
+        for native in ("bad", str(uuid.UUID(int=0))):
+            with self.assertRaises(ValueError):
+                evidence._native(agent(native=native), "gemini", model)
+        for path, value in (("provider", "google"), ("runtimeInfo.provider", "acp"), ("persistence.provider", "acp"),
+                            ("runtimeInfo.sessionId", str(uuid.uuid4())), ("persistence.sessionId", str(uuid.uuid4())),
+                            ("persistence.nativeHandle", None), ("persistence.nativeHandle", str(uuid.uuid4())),
+                            ("persistence.nativeHandle", [session]), ("persistence.metadata.model", None),
+                            ("persistence.metadata.model", "gemini-other"), ("runtimeInfo.model", "gemini-other"),
+                            ("model", "gemini-other"), ("persistence.metadata.sessionId", str(uuid.uuid4())),
+                            ("persistence.metadata.threadId", session), ("persistence.metadata.pluginProviderPersistence", {}),
+                            ("config.model", "gemini-other"), ("persistence.metadata.provider", "other")):
+            broken = agent()
+            target = broken
+            *fields, field = path.split(".")
+            for key in fields:
+                target = target[key]
+            if value is None:
+                del target[field]
+            else:
+                target[field] = value
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                evidence._native(broken, "gemini", model)
+
     def test_underlying_session_is_independent_of_model_and_plugin_encoding(self):
         session = str(uuid.uuid4())
         keys = set()

@@ -48,10 +48,11 @@ elif args == ["ls", "--global", "--all", "--json"]:
     result = [dict(r, cwd="~" + r["cwd"][len(str(home)):]) if (r.get("cwd") or "").startswith(str(home) + os.sep)
               else r for r in result]
 elif args == ["provider", "ls", "--json"]:
-    result = [dict(provider=p, enabled="Enabled", status="available") for p in ("codex", "antigravity")]
+    result = [dict(provider=p, enabled="Enabled", status="available") for p in state.get("providers", ("codex", "antigravity"))]
 elif args[:2] == ["provider", "models"]:
     assert args[3:] == ["--json"]
     result = [{"id": m} for m in {"codex": ["gpt-6.1-sol", "gpt-6.2-astra"],
+                                  "gemini": ["auto", "gemini-3.8-flash"],
                                   "antigravity": ["gemini-4-neon", "gemini-4-carbon"]}[args[2]]]
     if "thinking" in state:
         for model in result:

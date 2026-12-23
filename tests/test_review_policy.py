@@ -86,6 +86,51 @@ class ReviewFixture(ArchiveFixture):
         self.assertFalse(self.wt("fix").exists())
 
 
+class GeminiCliTests(ReviewFixture):
+    cli = "gemini/gemini-3.8-flash"
+
+    def metadata(self, row, session):
+        super().metadata(row, session)
+        if row["provider"] == self.cli:
+            path = self.metadata_path(row)
+            data = json.loads(path.read_bytes())
+            data["runtimeInfo"]["thinkingOptionId"] = None
+            data["persistence"].update(nativeHandle=session, metadata=dict(provider="acp", model=data["config"]["model"]))
+            flow.write_private(path, json.dumps(data))
+
+    def test_gemini_cli_challenges_then_independently_reviews_codex(self):
+        self.begin("2", risk="high")
+        self.write(rows=[], providers=["codex", "gemini"])
+        author, opponent = self.prepare_design(opponent_model=self.cli)
+        self.finish(author)
+        self.finish(opponent)
+        self.command("align", "--slices", "fix", "--verify-cmd", self.success, "--auto-authorized")
+        self.pre_review(model=self.cli)
+        self.implement_as(WORKER, disclosure=())
+        for lens in ("A", "B"):
+            row = self.child("Reviewer", "fix", model=self.cli)
+            self.register(row, "fix")
+            enter = self.enter_args(row["id"], self.cli, lens=lens)
+            if lens == "A":
+                path = self.metadata_path(row)
+                saved = path.read_text()
+                broken = json.loads(saved)
+                broken["persistence"]["nativeHandle"] = str(uuid.uuid4())
+                flow.write_private(path, json.dumps(broken))
+                self.refused(*enter)
+                flow.write_private(path, saved)
+                self.write(rows=self.rows(), providers=["codex"])
+                self.refused(*enter)
+                self.write(rows=self.rows(), providers=["codex", "gemini"])
+            self.command(*enter)
+            self.passed(lens)
+        self.complete()
+        people = [p for p in self.ledger()["participants"].values() if p["model"] == self.cli]
+        self.assertEqual(len({p["session"] for p in people}), 5)
+        self.assertFalse(self.ledger().get("degradations"))
+        self.assertNotIn(["usage", "--refresh", "--json"], self.calls("usage"))
+
+
 class UsageReadTests(ReviewFixture):
     cached = ["usage", "--json"]
     fresh = ["usage", "--refresh", "--json"]

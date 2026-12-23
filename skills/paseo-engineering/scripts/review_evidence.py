@@ -82,8 +82,20 @@ def _native(agent, provider, model):
     _require(rt["provider"] == persistence["provider"] == agent["provider"] == provider
              and rt["model"] == agent["config"]["model"] == model
              and persistence["sessionId"] == raw and isinstance(raw, str)
-             and meta.get("model", model) == model and meta.get("provider", provider) == provider,
+             and meta.get("model", model) == model,
              "runtime and persisted identity disagree")
+    if meta.get("provider") == "acp":
+        # Only Gemini CLI may name the ACP transport in its provider metadata.
+        _require(provider == "gemini" and family(provider + "/" + model) == "google"
+                 and meta.get("model") == model and agent.get("model", model) == model
+                 and persistence.get("nativeHandle") == raw
+                 and meta.get("sessionId", raw) == raw
+                 and not {"threadId", "pluginProviderPersistence"}.intersection(meta),
+                 "unverified Gemini CLI transport")
+    else:
+        _require(meta.get("provider", provider) == provider, "provider metadata mismatch")
+        if provider == "gemini":
+            _require(persistence.get("nativeHandle", raw) == raw, "conflicting Gemini handle")
     if provider == "antigravity":
         _require(raw.startswith("plugin:"), "missing provider persistence")
         wrapped = json.loads(raw[7:], object_pairs_hook=_unique)
