@@ -400,6 +400,24 @@ class RepoValidationTest(unittest.TestCase):
                 self.assertEqual(prompt.count("list_profiles"), 1)
             self.assertIn("list_profiles", (REPO_ROOT / f"README{suffix}.md").read_text(encoding="utf-8"))
 
+    def test_role_pool_and_gemini_transport_guidance(self) -> None:
+        skill = REPO_ROOT / "skills/paseo-engineering"
+        guide = (skill / "references/child-ledger.md").read_text(encoding="utf-8")
+        for role in ("worker", "reviewer"):
+            for family in ("codex", "gemini"):
+                self.assertIn(f"paseo_eng_{role}_{family}", guide)
+        for marker in ("metadata.provider", "acp", "nativeHandle", "sessionId"):
+            self.assertIn(marker, guide)
+        for suffix, locale, marker in (("", "en", "eligible pools"), (".zh-CN", "zh-CN", "合格额度池")):
+            manifest = json.loads((REPO_ROOT / f"profiles{suffix}.json").read_text(encoding="utf-8"))
+            legacy = json.loads((REPO_ROOT / f"profiles/paseo-profiles.{locale}.json").read_text(encoding="utf-8"))
+            readme = (REPO_ROOT / f"README{suffix}.md").read_text(encoding="utf-8")
+            for text in (manifest["append_system_prompt"], legacy["appendSystemPromptTemplate"], readme):
+                self.assertIn(marker, text)
+                self.assertIn("Worker", text)
+                self.assertIn("Reviewer", text)
+                self.assertIn("provider/model", text)
+
     def test_fleet_preserves_managed_entries_roles_and_other_prompt(self) -> None:
         for lang in ("zh-CN", "en"):
             with self.subTest(lang=lang), tempfile.TemporaryDirectory() as tmp:

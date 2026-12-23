@@ -4,10 +4,25 @@
 
 1. For a batch of assignments on one host, use Paseo MCP `list_profiles` once. Match the intended responsibilities to unique active profile IDs and notes. Read the effective model, effort, mode and other settings, including host overrides. Do not infer the model family from an ID suffix. A missing or ambiguous entry needs verification before use. Keep user preferences and the required number of independent sessions.
 2. Use `list_providers` once, then `list_models` once per relevant enabled, available provider. Independent catalog reads can run together. Check exact model, mode and thinking option IDs. If necessary use `inspect_provider` for features. With CLI only, read `paseo daemon config get daemon.agentProfiles --json`, `paseo provider ls --json` and `paseo provider models <provider> --json`. Display names cannot prove IDs. Never guess a setting or silently raise permissions.
-3. Match `usageReportIds` to the returned usage by ID, or use one `paseo usage --json` when working through the CLI. Reuse a shared pool across roles. Keep AGY Gemini and third-party pools separate. Pending, missing, stale, failed or conflicting reports give no fallback authority, even if they include previously successful windows. Respect retry and reset times. Do not poll or send inference requests. Availability, supported settings and remaining quota are separate checks.
+3. Check role fit before comparing quota. Never infer capability from a model name. Match `usageReportIds` to the returned usage by ID, or use one `paseo usage --json` when working through the CLI. Reuse a shared pool across roles. Keep AGY Gemini and third-party pools separate. Pending, missing, stale, failed or conflicting reports give no fallback authority, even if they include previously successful windows. Respect retry and reset times. Do not poll or send inference requests. Availability, supported settings and remaining quota are separate checks.
 4. Select a suitable profile for each responsibility. If a default is unavailable, consider another verified, permitted configuration meeting the same requirements. Leave saved profiles intact. Pass resolved settings to creation and follow [registration](#registration). Recheck the live session in the [dispatch policy](../SKILL.md#dispatch-policy). On a changed candidate or retry, discard the previous batch. When fallback is needed, refresh the actual pools and disclose before dispatch. The Gatekeeper verifies independently at each decision.
 
+### When pools differ
+
+Keep evidence for all reported pools without account details. A known exhausted pool always blocks dispatch to that pool. When a whole family is exhausted, use the existing [dispatch policy](../SKILL.md#dispatch-policy). Ordinary cross-family checks need no extra profile read.
+
+For same-family decisions or Worker assignments where another pool masks exhaustion, the gate reads local `daemon.agentProfiles` at most once per command with a two-second timeout. It checks four unique profiles against the catalog, including any configured thinking options.
+
+| Responsibility | Active profile IDs |
+| --- | --- |
+| Implementation | `paseo_eng_worker_codex`, `paseo_eng_worker_gemini` |
+| Review | `paseo_eng_reviewer_codex`, `paseo_eng_reviewer_gemini` |
+
+Resolve each family from the exact provider/model pair. Require both responsibilities in each family. Every pool serving these roles in one family must show verified exhaustion on refresh. The other family needs verified capacity and matching role assignments. A balance or unknown usage outside these roles cannot block that decision. Missing or ambiguous profiles, unsupported settings and unknown usage in a required pool cannot justify it. Record the qualifying roles alongside the raw evidence and disclose before dispatch.
+
 ## Registration
+
+Gemini CLI can persist `metadata.provider` as `acp`. This identifies the transport only. Require `gemini` on the agent, runtime and persistence records, matching explicit models in the configuration, runtime and metadata, and a single valid UUID shared by both `sessionId` fields and `nativeHandle`. Reject conflicts. Never dispatch to `acp` or count the same native session twice. Identity and quota are separate checks.
 
 The Coordinator records each direct **local** child immediately after creation, including failed dispatches, same-workspace scouts and reviewers working outside the slice. Use the original `PASEO_AGENT_ID`, task directory and local Paseo home throughout. Run `init` inside that Coordinator. A new run gets a random task token. Each isolation gets a new dispatch ID even when the slice name is reused.
 
