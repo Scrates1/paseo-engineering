@@ -4,7 +4,7 @@ Apply to new and rerun pre-releases, stable releases and forward hotfixes under 
 
 ## Perspective Allocation Across Existing Roles
 
-Use the [standard dispatch and review rules](../SKILL.md#43-the-five-steps). Apply the [dispatch policy](../SKILL.md#dispatch-policy) at each stage, including cross-family review for major architecture, security or concurrency changes. Keep the existing profiles and `flow.py` state machine. Only the Coordinator dispatches.
+Use the [standard dispatch and review rules](../SKILL.md#43-the-five-steps). Apply the [dispatch policy](../SKILL.md#dispatch-policy) at each stage, including the same verified quota fallback for ordinary and high-risk changes. Keep the existing profiles and `flow.py` state machine. Only the Coordinator dispatches.
 
 ### Worker
 

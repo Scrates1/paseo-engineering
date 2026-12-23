@@ -365,14 +365,18 @@ class RepoValidationTest(unittest.TestCase):
         skill = REPO_ROOT / "skills" / "paseo-engineering"
         self.assertEqual(install.review_policy(skill), json.loads((skill / "review-policy.json").read_text()))
         for suffix, markers in (
-            ("", ("cross-family", "exhausted", "same model", "architecture", "security", "concurrency")),
-            (".zh-CN", ("跨族", "耗尽", "型号可相同", "重大架构", "安全", "并发")),
+            ("", ("cross-family", "exhausted", "same model", "ordinary and high-risk tasks", "architecture", "security", "concurrency")),
+            (".zh-CN", ("跨族", "耗尽", "型号可相同", "普通及高风险任务", "重大架构", "安全", "并发")),
         ):
             prompt = json.loads((REPO_ROOT / f"profiles{suffix}.json").read_text(encoding="utf-8"))["append_system_prompt"]
             for marker in ("review-policy.json", "flow.py", "Gemini", "Codex/OpenAI", "Claude/Anthropic", *markers):
                 self.assertIn(marker, prompt)
             self.assertNotIn("Never permit same-family review", prompt)
             self.assertNotIn("ordinary_fallback", prompt)
+            self.assertNotIn("risk is ordinary", prompt)
+            self.assertNotIn("concurrency changes require cross-family review", prompt)
+            self.assertNotIn("普通风险已确认", prompt)
+            self.assertNotIn("并发变更必须跨族", prompt)
             self.assertIn("review-policy.json", (REPO_ROOT / f"README{suffix}.md").read_text(encoding="utf-8"))
         guide = (skill / "SKILL.md").read_text(encoding="utf-8")
         for marker in ("review-policy.json", "--risk", "--risk-reason", "--disclosure", "reopen-review"):

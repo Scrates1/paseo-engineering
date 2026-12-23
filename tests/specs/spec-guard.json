@@ -177,6 +177,19 @@
         "Reopen",
         "Merge"
       ]
+    },
+    {
+      "label": "High-risk review recovery on a pinned commit",
+      "spec": "tests/specs/Review.tla",
+      "config": "tests/specs/Review.cfg",
+      "producerCmd": "python -B tests/trace_review.py high",
+      "requiredActions": [
+        "Open",
+        "Pass",
+        "Recover",
+        "Reopen",
+        "Merge"
+      ]
     }
   ]
 }

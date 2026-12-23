@@ -232,13 +232,13 @@ python3 scripts/install.py --lang zh-CN --skills repo-hardening,oss-showcase,rel
 
 ## 维护独立审查策略
 
-只改 [`skills/paseo-engineering/review-policy.json`](skills/paseo-engineering/review-policy.json)。安装器、角色模板和守门员都指向这份文件。`ordinary_fallback` 控制普通任务例外，`max_age_seconds` 限制额度证据的有效时长。按[登记说明](skills/paseo-engineering/references/child-ledger.md#registration)绑定真实会话。
+只改 [`skills/paseo-engineering/review-policy.json`](skills/paseo-engineering/review-policy.json)。安装器、角色模板和守门员都指向这份文件。v2 的 `quota_fallback` 统一控制普通和高风险任务的额度降级，`max_age_seconds` 限制额度证据的有效时长。按[登记说明](skills/paseo-engineering/references/child-ledger.md#registration)绑定真实会话。
 
-默认由 Gemini 或 Codex/OpenAI 任一族实施，另一族审查。缺少额度报告不影响身份和资格可确认的跨族工作。风险与档位分开判断，仅对普通工作使用 `triage --risk ordinary --risk-reason "<依据>"`。策略开启时，确认 Gemini 所有适用额度池耗尽且 Codex 有余量，可由不同 Codex 会话实施和审查。反之可由不同 Gemini 会话承担。允许同一型号，双审 A/B 必须使用不同独立会话。设计人不得自证，参与过实现的会话不得换人后再审。重大架构、安全、并发变更必须跨族。风险或身份不明、数据缺失、只有一家在线或超时均不能据此降级。两族耗尽或无法确认合格配对时等待。
+默认由 Gemini 或 Codex/OpenAI 任一族实施，另一族审查。缺少额度报告不影响身份和资格可确认的跨族工作。风险与档位分开判断，使用 `triage --risk ordinary --risk-reason "<依据>"` 或将风险标为 `--risk high`。重大架构、安全和并发变更同样适用额度降级。策略开启时，确认 Gemini 所有适用额度池耗尽且 Codex 有余量，可由不同 Codex 会话实施和审查。反之可由不同 Gemini 会话承担。允许同一型号，双审 A/B 必须使用不同独立会话。设计人不得自证，参与过实现的会话不得换人后再审。风险或身份不明、数据缺失、只有一家在线或超时均不能据此降级。两族耗尽或无法确认合格配对时等待。
 
 每次降级派单前向用户披露原因、风险、额度池、来源、证据时间、过期或重置时间以及会话和模型。用 `--disclosure "<披露内容>"` 传入[对应检查点](skills/paseo-engineering/SKILL.md#dispatch-policy)，写进台账和最终报告。重试或条件变化时重新核验，额度恢复后回归跨族。
 
-独立安装用 `python3 -B scripts/install.py --lang zh-CN --dry-run` 预览，去掉 `--dry-run` 应用，再执行 `python3 -B scripts/install.py --lang zh-CN --check` 自检。各步保持相同语言和目录参数。Fleet 用户先在主控机预览并应用经审查的共享包。安装器保留 Fleet 管理的技能和角色。若还使用工程提示块，运行 `python3 -B scripts/install.py --lang zh-CN --prompt-only` 后执行 `--check`。在 Fleet 另行核对共享提示和个人覆盖，确保两处版本兼容。如已延迟重载，执行 `paseo reload` 后新建会话。已有会话会保留旧提示。回滚时通过原渠道应用保存的旧版本，只按备份恢复未被后来改动的受影响配置，重载并复查。不要直接修改版本化发布目录。
+独立安装用 `python3 -B scripts/install.py --lang zh-CN --dry-run` 预览，去掉 `--dry-run` 应用，再执行 `python3 -B scripts/install.py --lang zh-CN --check` 自检。各步保持相同语言和目录参数。Fleet 用户先在主控机预览并应用经审查的共享包。安装器保留 Fleet 管理的技能和角色。若还使用工程提示块，运行 `python3 -B scripts/install.py --lang zh-CN --prompt-only` 后执行 `--check`。在 Fleet 另行核对共享提示和个人覆盖，确保两处版本兼容。如已延迟重载，执行 `paseo reload` 并新建会话验证。支持恢复的 Codex 会话可在空闲后执行 `paseo agent reload <id>`，下一轮核对新规则。带 v1 派单标记的台账重新核验后可接续，无标记的旧台账不自动取得例外。回滚时通过原渠道应用保存的旧版本，只按备份恢复未被后来改动的受影响配置，重载并复查。不要直接修改版本化发布目录。
 
 ---
 
