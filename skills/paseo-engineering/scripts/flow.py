@@ -10,7 +10,7 @@ The ledger lives in ``<run_dir>/state.json`` and ``<run_dir>/status.md`` (both m
 Default ``run_dir`` is ``${PASEO_HOME:-~/.paseo}/runs/<task-id>``.
 
 Physical safety gates enforced here can never be bypassed by ``--user-override``:
-  (a) cross-model-family review, (b) a clean, committed ``approved_head_sha`` with zero open
+  (a) independent, evidence-gated review, (b) a clean, committed ``approved_head_sha`` with zero open
   blockers before merge, (c) ``spike``/``probe`` slices are never mergeable, and
   (d) conflict-free merges only (conflicts abort cleanly and send the slice to ``NEEDS_REBASE``).
 """
@@ -37,19 +37,20 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 # flow.py is also loaded directly by file path, outside a package.
-def _load_agent_archive():
-    path = Path(__file__).resolve().with_name("agent_archive.py")
+def _load_helper(name):
+    path = Path(__file__).resolve().with_name(name + ".py")
     if path.is_symlink():
-        raise ImportError("refusing symlinked agent_archive.py")
-    spec = importlib.util.spec_from_file_location("agent_archive", str(path))
+        raise ImportError(f"refusing symlinked {name}.py")
+    spec = importlib.util.spec_from_file_location(name, str(path))
     if spec is None or spec.loader is None:
-        raise ImportError("cannot load agent_archive.py")
+        raise ImportError(f"cannot load {name}.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-agent_archive = _load_agent_archive()
+agent_archive = _load_helper("agent_archive")
+evidence = _load_helper("review_evidence")
 
 
 try:  # POSIX advisory locking; silently unavailable on Windows.
@@ -456,29 +457,6 @@ def online_model_specs(ctx: Ctx) -> List[str]:
     return specs
 
 
-def verify_single_family_host(ctx: Ctx, exempt_families: Any) -> str:
-    """Allow a same-family exemption only if exactly ONE family is live and it is the exempted one."""
-    try:
-        specs = online_model_specs(ctx)
-        families = sorted({normalize_family(s) for s in specs})
-    except (FlowError, OSError, ValueError) as exc:
-        raise FlowError(f"--single-family-host REJECTED: cannot verify online model families ({exc})")
-    if not families:
-        raise FlowError("--single-family-host REJECTED: live probe found 0 online model families")
-    if len(families) != 1:
-        raise FlowError(
-            f"--single-family-host REJECTED: {len(families)} distinct model families are online "
-            f"({', '.join(families)}); use a reviewer from a different family instead"
-        )
-    sole = families[0]
-    foreign = sorted(set(exempt_families) - {sole})
-    if foreign:
-        raise FlowError(
-            f"--single-family-host REJECTED: exempted family {', '.join(foreign)} is not the sole online family {sole}"
-        )
-    return sole
-
-
 def paseo_create_worktree(ctx: Ctx, repo: Path, branch: str, base: str, background: bool) -> Tuple[str, str, Path]:
     proj = parse_json_output(run_paseo(ctx, ["project", "create", "--json", str(repo)]))
     project_id = pick_field(proj, "projectId", "id")
@@ -755,6 +733,7 @@ def invalidate_credentials(st: Dict[str, Any], reason: str) -> None:
     for key in ("explore", "redteam", "alignment", "spike"):
         st.pop(key, None)
     clear_prereview(st)
+    st.pop("risk", None)
     st["aligned_slices"] = []
     for sl in st.get("slices", {}).values():
         if sl["state"] not in TERMINAL_SLICE_STATES and sl["state"] != "SUPERSEDED":
@@ -795,19 +774,162 @@ def agent_client(ctx, st):
     return client
 
 
+def dispatch_client(ctx, st):
+    # One command under the ledger lock. Never reuse this view for cleanup.
+    if not hasattr(ctx, "dispatch_client"):
+        ctx.dispatch_client = agent_client(ctx, st)
+    return ctx.dispatch_client
+
+
 def check_dispatch(st, agent_id, role, sl=None):
-    if not agent_id:
-        return
-    aid = agent_id.strip()
+    aid = non_empty(agent_id, "registered agent ID")
+    if role == "Explorer" and aid == st.get("coordinator_id"):
+        return None
     record = st.get("agents", {}).get(aid)
-    if record:
-        if (record["role"] != role or record["epoch"] != st.get("alignment_epoch")
-                or record.get("dispatch") not in (None, (sl or {}).get("dispatch_id"))
-                or record.get("archived_at") or record.get("evidence")):
-            raise FlowError("registered agent cannot be reused for this assignment")
-    elif st.get("task_token"):
-        # A historical --agent-id alone never authorizes archival, including later relabeling.
-        st.setdefault("unregistered_ids", {})[aid] = role
+    if (not record or record["role"] != role or record["epoch"] != st.get("alignment_epoch")
+            or record.get("dispatch") != (sl or {}).get("dispatch_id")
+            or record.get("slice") != (sl or {}).get("id")
+            or record.get("archived_at") or record.get("evidence") or record.get("hold")):
+        raise FlowError("require a live registered agent matching the exact role, epoch and dispatch")
+    return record
+
+
+def participant(ctx, st, agent_id, role, model, *, sl=None):
+    record = check_dispatch(st, agent_id, role, sl)
+    if record and record.get("registered_model", model) != model:
+        raise FlowError("model differs from registered route")
+    client = dispatch_client(ctx, st)
+    return evidence.identity(client, agent_id.strip(), record)
+
+
+def dispatch_family(model):
+    try:
+        return evidence.family(model)
+    except ValueError as exc:
+        raise FlowError(f"HARD GATE #2: ineligible provider/model ({exc})") from None
+
+
+def actor(ctx, st, aid, role, model, *, sl=None):
+    """Bind a real runtime session once, even across discard, realignment and reassignment."""
+    family = dispatch_family(model)
+    try:
+        actual = participant(ctx, st, aid, role, model, sl=sl)
+    except ValueError as exc:
+        raise FlowError(f"cannot verify participant: {exc}") from None
+    if (not actual.get("session") or not actual.get("agent_id") or actual["model"] != model
+            or actual["family"] != family or (aid and actual["agent_id"] != aid.strip())):
+        raise FlowError("agent identity, declared model or live session mismatch")
+    people = st.setdefault("participants", {})
+    entry = dict(actual, role=role)
+    if any(x["session"] == actual["session"] and x != entry for x in people.values()):
+        raise FlowError("independent runtime sessions required; role or agent alias conflict")
+    if people.setdefault(actual["agent_id"], entry) != entry:
+        raise FlowError("agent changed runtime session, role or model")
+    return actual
+
+
+def quota_snapshot(ctx, st):
+    if not hasattr(ctx, "quota"):
+        try:
+            ctx.quota = evidence.quota(dispatch_client(ctx, st))
+        except (ValueError, agent_archive.Hold):
+            # An unreadable report can never prove exhaustion. Identity is checked separately.
+            ctx.quota = {group: {"state": "unknown"} for group in ("google", "openai")}
+    return ctx.quota
+
+
+def policy_enabled():
+    try:
+        policy = evidence.policy()
+    except (OSError, ValueError):
+        return False
+    return policy["version"] == 1 and policy["ordinary_fallback"] is True
+
+
+def pool_exhausted(quota, person):
+    route = person["model"].split("/", 1)[0]
+    group = quota.get(person["family"], {})
+    return group.get("state") == "exhausted" or any(
+        p["source"] == route and p["state"] == "exhausted" for p in group.get("pools", [])
+    )
+
+
+def authorize(ctx, st, a, candidates, counterparts, *, worker=False, planned=False, repeat=False):
+    """Fresh evidence per command. A previous decision is an audit receipt, never permission."""
+    quota = quota_snapshot(ctx, st)
+    actors = {p["family"] for p in candidates}
+    others = {p["family"] for p in counterparts}
+    active = candidates + counterparts if planned else candidates
+    if any(pool_exhausted(quota, person) for person in active):
+        raise FlowError("dispatch pool exhausted; wait for recovery or use an eligible route")
+    family = candidates[0]["family"]
+    opposite = "openai" if family == "google" else "google"
+    # A worker still needs a future review pair even if pre-review has already finished.
+    exhausted = quota.get(opposite, {}).get("state") == "exhausted"
+    if not actors.intersection(others) and not (worker and exhausted):
+        return False
+    paired = candidates if worker else candidates + counterparts
+    live = quota.get(family, {})
+    if (not policy_enabled() or st.get("dispatch_policy") != 1 or not st.get("task_token")
+            or not st.get("review_policy") or st.get("overrides") or st.get("risk", {}).get("level") != "ordinary"
+            or not st["risk"].get("reason") or {p["family"] for p in paired} != {family}
+            or live.get("state") != "available" or not exhausted
+            or any(p["model"].split("/")[0] not in live.get("providers", []) for p in paired)):
+        raise FlowError("HARD GATE #2: heterogeneous review required; choose an independent reviewer "
+                        "from a distinct known model family or wait for fresh quota evidence")
+    if not repeat:
+        text = non_empty(a.disclosure, "--disclosure (prior notice to the user)")
+        st.setdefault("degradations", []).append({
+            "at": now_iso(), "command": a.command, "epoch": st["alignment_epoch"],
+            "slice": getattr(a, "slice", None), "lens": getattr(a, "lens", None),
+            "risk": st["risk"], "exhausted": opposite, "quota": quota, "disclosure": text,
+            "candidates": candidates, "counterparts": counterparts,
+        })
+    return True
+
+
+def confirm_actor(ctx, st, person, role, *, sl=None):
+    if not person:
+        raise FlowError("unverified historical approval; re-establish the registered roles")
+    current = actor(ctx, st, person["agent_id"], role, person["model"], sl=sl)
+    if current != person:
+        raise FlowError("participant identity changed")
+    return current
+
+
+def authors_of(sl):
+    people = sl.get("authors", [])
+    if (not people or {x["family"] for x in people} != set(sl["author_families"])
+            or {x["agent_id"] for x in people} != set(sl.get("author_ids", []))):
+        raise FlowError("cannot establish all implementation authors; re-triage required")
+    return people
+
+
+def check_worker(ctx, st, sl):
+    owners = authors_of(sl)
+    current = confirm_actor(ctx, st, sl.get("worker_identity"), "Worker", sl=sl)
+    if current not in owners or current["agent_id"] != sl["worker_agent_id"]:
+        raise FlowError("worker assignment changed")
+    return owners
+
+
+def check_lenses(ctx, st, sl, a, *, merged=False):
+    owners = authors_of(sl) if merged else check_worker(ctx, st, sl)
+    lenses = sl.get("review_identities", {})
+    expected = set(sl["active_lenses"]) | set(sl["lens_passes"])
+    if merged or sl["state"] == "REVIEW_PASSED":
+        expected = set(sl.get("merged_lenses", ())) if merged else set(_allowed_lenses(st, sl))
+        if any(sl["lens_passes"].get(key) != sl["approved_head_sha"] for key in expected):
+            raise FlowError("missing signed review of the approved commit")
+    if not expected or set(lenses) != expected or len({p["session"] for p in lenses.values()}) != len(expected):
+        raise FlowError("require independent registered reviewers for all lenses")
+    for reviewer in lenses.values():
+        if merged:
+            if st.get("participants", {}).get(reviewer["agent_id"]) != dict(reviewer, role="Reviewer"):
+                raise FlowError("unverifiable merged approval")
+        else:
+            confirm_actor(ctx, st, reviewer, "Reviewer", sl=sl)
+            authorize(ctx, st, a, [reviewer], owners, repeat=True)
 
 
 def cmd_register_agent(ctx, st, a):
@@ -1149,6 +1271,7 @@ def cmd_init(ctx: Ctx, args: argparse.Namespace) -> Dict[str, Any]:
         "task_token": str(uuid.uuid4()),
         "coordinator_id": os.environ.get("PASEO_AGENT_ID"),
         "review_policy": "2+2",
+        "dispatch_policy": 1 if policy_enabled() else None,
         "rejected_heads": [],
         "created_at": now_iso(),
         "repo_root": str(repo_root),
@@ -1194,6 +1317,10 @@ def cmd_triage(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
         invalidate_credentials(st, "re-triage")
     else:
         bump_epoch(st)
+    reason = (a.risk_reason or "").strip()
+    if a.risk != "unknown":
+        non_empty(reason, "--risk-reason")
+    st["risk"] = {"level": a.risk, "reason": reason}
     st["gear"] = a.gear
     st["triage"] = {
         "symptom": symptom, "root": root, "gear": a.gear, "lenses": parse_csv(a.lenses),
@@ -1212,41 +1339,32 @@ def cmd_triage(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
 def cmd_record_explore(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
     require_gear_state(st, {2: ("TRIAGED",), 3: ("TRIAGED",)}, "record-explore")
     models = parse_csv(a.author_models)
-    if not models:
-        raise FlowError("--author-models must list at least one model")
-    families = sorted({normalize_family(m) for m in models})
-    st["explore"] = {"models": models, "families": families, "summary": non_empty(a.summary, "--summary"), "at": now_iso()}
+    ids = parse_csv(a.author_agent_ids) if a.author_agent_ids is not None else [st.get("coordinator_id")]
+    if not models or len(ids) != len(models):
+        raise FlowError("--author-models and --author-agent-ids must identify each design author")
+    authors = [actor(ctx, st, aid, "Explorer", model) for aid, model in zip(ids, models)]
+    if len({x["session"] for x in authors}) != len(authors):
+        raise FlowError("duplicate design session")
+    families = sorted({x["family"] for x in authors})
+    st["explore"] = {"models": models, "families": families, "authors": authors,
+                     "summary": non_empty(a.summary, "--summary"), "at": now_iso()}
     st["state"] = "EXPLORED" if st["gear"] == 2 else "RECON_DONE"
     return f"explore recorded (families: {', '.join(families)}); task state {st['state']}"
 
 
 def cmd_record_redteam(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
     require_gear_state(st, {2: ("EXPLORED", "FALSIFIED"), 3: ("RECON_DONE", "PREMORTEM_DONE")}, "record-redteam")
-    explore = st.get("explore")
-    if not explore:
-        raise FlowError("record-explore must precede record-redteam")
-    summary = non_empty(a.summary, "--summary")
+    authors = st.get("explore", {}).get("authors")
+    if not authors:
+        raise FlowError("require record-explore with verified authors; re-triage historical discovery")
     model = non_empty(a.model, "--model")
-    fam = normalize_family(model)
-    explore_fams = set(explore["families"])
-    verified = False
-    if a.single_family_host:
-        verify_single_family_host(ctx, explore_fams | {fam})
-        verified = True
-    if not {f for f in explore_fams if f != fam} and not verified:
-        raise FlowError(
-            f"HARD GATE: red-team model family {fam!r} matches every explorer family "
-            f"({', '.join(sorted(explore_fams))}); red-team must be heterogeneous"
-        )
+    challenger = actor(ctx, st, a.agent_id, "Red-Team", model)
+    fallback = authorize(ctx, st, a, [challenger], authors)
     rt = st.setdefault("redteam", {"entries": []})
-    rt["entries"].append({"model": model, "family": fam, "summary": summary, "single_family_host": verified, "at": now_iso()})
-    entry_fams = [e["family"] for e in rt["entries"]]
-    any_verified = any(e.get("single_family_host") for e in rt["entries"])
-    missing = sorted(f for f in explore_fams if not any(ef != f for ef in entry_fams))
-    if any_verified or not missing:
-        st["state"] = "FALSIFIED" if st["gear"] == 2 else "PREMORTEM_DONE"
-        return f"red-team coverage complete; task state {st['state']}"
-    return f"red-team recorded; coverage still missing a heterogeneous challenger for: {', '.join(missing)}"
+    rt["entries"].append({"model": model, "family": challenger["family"], "identity": challenger,
+                          "summary": non_empty(a.summary, "--summary"), "fallback": fallback, "at": now_iso()})
+    st["state"] = "FALSIFIED" if st["gear"] == 2 else "PREMORTEM_DONE"
+    return f"red-team coverage complete; task state {st['state']}"
 
 
 def freeze_budget(st, slices):
@@ -1337,24 +1455,17 @@ def cmd_record_prereview(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) ->
         raise FlowError("--blockers must be >= 0")
     if a.blockers != 0:
         raise FlowError(f"pre-review reports {a.blockers} open blocker(s); resolve them and re-run record-prereview")
-    worker_fams = {normalize_family(m) for m in planned}
-    reviewer_fams = sorted({normalize_family(m1), normalize_family(m2)})
-    clashes = [m for m in (m1, m2) if normalize_family(m) in worker_fams]
-    verified = False
-    if a.single_family_host:
-        verify_single_family_host(ctx, worker_fams | set(reviewer_fams))
-        verified = True
-    if clashes and not verified:
-        raise FlowError(
-            f"HARD GATE: pre-reviewer(s) {', '.join(clashes)} share a model family with planned workers "
-            f"({', '.join(sorted(worker_fams))})"
-        )
+    workers = [{"model": m, "family": dispatch_family(m)} for m in planned]
+    reviewers = [actor(ctx, st, a.reviewer_a_agent_id, "Reviewer", m1),
+                 actor(ctx, st, a.reviewer_b_agent_id, "Reviewer", m2)]
+    if reviewers[0]["session"] == reviewers[1]["session"]:
+        raise FlowError("independent pre-review sessions required for A and B")
+    fallback = authorize(ctx, st, a, reviewers, workers, planned=True)
     st["prereview"] = {
         "reviewer_a": m1, "reviewer_b": m2, "planned_workers": planned, "blockers": 0,
-        "single_family_host": verified, "at": now_iso(),
+        "identities": reviewers, "fallback": fallback, "at": now_iso(),
     }
-    st["prereview_reviewer_families"] = reviewer_fams
-    st["prereview_single_family"] = verified
+    st["prereview_reviewer_families"] = sorted({r["family"] for r in reviewers})
     st["state"] = "EXECUTION_READY"
     return "pre-review passed; task state EXECUTION_READY"
 
@@ -1662,7 +1773,7 @@ def cmd_isolate(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
         sl.update(cap_reason=None, extended=False)
         if prev and "extended" in prev and prev.get("epoch") == sl["epoch"]:
             sl.update(extended=prev["extended"], author_families=prev["author_families"][:],
-                      author_ids=prev.get("author_ids", [])[:])
+                      author_ids=prev.get("author_ids", [])[:], authors=prev.get("authors", [])[:])
     set_slice_state(sl, "ISOLATED", f"backend={used}")
     st["slices"][sid] = sl
     if kind == "production" and sid not in st["aligned_slices"]:
@@ -1683,23 +1794,28 @@ def cmd_assign_worker(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> st
         )
     model = non_empty(a.model, "--model")
     provider = (a.provider or "").strip()
+    if provider and "/" in model and model.split("/", 1)[0] != provider:
+        raise FlowError("provider conflicts with worker model")
     full = f"{provider}/{model}" if provider and "/" not in model else model
-    fam = normalize_family(full)
-    reviewer_fams = st.get("prereview_reviewer_families") or []
-    if st.get("gear") == 2 and reviewer_fams and fam in reviewer_fams:
-        if not st.get("prereview_single_family"):
-            raise FlowError(
-                f"HARD GATE: worker family {fam!r} collides with the Gear 2 pre-reviewer families "
-                f"({', '.join(reviewer_fams)}); pick a worker from a different family"
-            )
-        # The pre-review exemption is a cached fact; re-probe live before trusting it again.
-        verify_single_family_host(ctx, {fam})
-    check_dispatch(st, a.agent_id, "Worker", sl)
+    if sl["author_families"]:
+        authors_of(sl)  # Reassignment cannot cover up unidentified historical authors.
+    owner = actor(ctx, st, a.agent_id, "Worker", full, sl=sl)
+    fam = owner["family"]
+    reviewers = []
+    if st.get("gear") == 2 and sl["kind"] == "production" and (st.get("prereview") or not st.get("overrides")):
+        reviewers = st.get("prereview", {}).get("identities", [])
+        if len(reviewers) != 2:
+            raise FlowError("verified dual pre-review required; re-triage unverified legacy approvals")
+        for reviewer in reviewers:
+            confirm_actor(ctx, st, reviewer, "Reviewer")
+    authorize(ctx, st, a, [owner], reviewers, worker=True)
     sl["worker_model"] = full
     sl["worker_family"] = fam
-    sl["worker_agent_id"] = a.agent_id
-    if st.get("review_policy") and a.agent_id and a.agent_id.strip() not in sl.setdefault("author_ids", []):
-        sl["author_ids"].append(a.agent_id.strip())
+    sl["worker_agent_id"] = owner["agent_id"]
+    sl["worker_identity"] = owner
+    if owner["agent_id"] not in sl.setdefault("author_ids", []):
+        sl["author_ids"].append(owner["agent_id"])
+        sl.setdefault("authors", []).append(owner)
     if fam not in sl["author_families"]:
         sl["author_families"].append(fam)
     if sl["state"] == "ISOLATED":
@@ -1959,16 +2075,14 @@ def cmd_enter_review(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str
     if not sl.get("worker_family"):
         raise FlowError("assign-worker must be recorded before review")
     reviewer = non_empty(a.reviewer_model, "--reviewer-model")
-    rev_fam = normalize_family(reviewer)
-    verified = False
-    if a.single_family_host:
-        verify_single_family_host(ctx, set(sl["author_families"]) | {rev_fam})
-        verified = True
-    if rev_fam in sl["author_families"] and not verified:
-        raise FlowError(
-            f"HARD GATE #2: reviewer family {rev_fam!r} equals a worker family of this slice "
-            f"({', '.join(sl['author_families'])}); cross-family review is mandatory"
-        )
+    owners = check_worker(ctx, st, sl)
+    person = actor(ctx, st, a.reviewer_agent_id, "Reviewer", reviewer, sl=sl)
+    rev_fam = person["family"]
+    if not fresh:
+        check_lenses(ctx, st, sl, a)
+    if sl.setdefault("lens_history", {}).setdefault(person["session"], lens) != lens:
+        raise FlowError("independent sessions required for distinct review lenses")
+    fallback = authorize(ctx, st, a, [person], owners)
     verify_main(st)
     wt = Path(sl["worktree"])
     if not wt.is_dir():
@@ -1993,15 +2107,30 @@ def cmd_enter_review(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str
     if fresh:
         sl["active_lenses"] = {}
         sl["lens_passes"] = {}
-    check_dispatch(st, a.reviewer_agent_id, "Reviewer", sl)
+        sl["review_identities"] = {}
+    sl["review_identities"][lens] = person
     sl["wt_head_sha"] = head
     sl["active_lenses"][lens] = {
-        "reviewer_model": reviewer, "family": rev_fam, "agent_id": a.reviewer_agent_id,
-        "wt_head_sha": head, "single_family_host": verified, "at": now_iso(),
+        "reviewer_model": reviewer, "family": rev_fam, "agent_id": person["agent_id"],
+        "wt_head_sha": head, "fallback": fallback, "at": now_iso(),
     }
     if sl["state"] != "IN_REVIEW":
         set_slice_state(sl, "IN_REVIEW", f"lens {lens} by {reviewer}")
     return f"slice {sl['id']} IN_REVIEW (lens {lens}, reviewer family {rev_fam}, head {head[:12]})"
+
+
+def cmd_reopen_review(ctx, st, a):
+    sl = get_slice(st, validate_id(a.slice))
+    if sl["state"] not in ("IN_REVIEW", "REVIEW_PASSED", "SPIKE_AUDITED"):
+        raise FlowError("reopen-review requires an open or approved review")
+    reason = non_empty(a.reason, "--reason")
+    sl.setdefault("withdrawn_reviews", []).append({
+        "at": now_iso(), "reason": reason, "head": sl["wt_head_sha"],
+        "lenses": sl.get("review_identities", {}), "passes": sl["lens_passes"],
+    })
+    sl.update(active_lenses={}, lens_passes={}, review_identities={}, approved_head_sha=None, wt_head_sha=None)
+    set_slice_state(sl, "IMPLEMENTING", reason)
+    return "approval withdrawn; obtain fresh review on every lens"
 
 
 def production_rejection(st, sl, recurrence):
@@ -2070,6 +2199,7 @@ def cmd_record_review(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> st
         return f"review round {sl['review_rounds']} BLOCKING for {sl['id']}: {msg}"
     if a.blockers != 0:
         raise FlowError("PASS verdict requires --blockers 0")
+    check_lenses(ctx, st, sl, a)
     sl["reviews"].append(entry)
     sl["active_lenses"].pop(lens, None)
     sl["lens_passes"][lens] = sl["wt_head_sha"]
@@ -2094,16 +2224,16 @@ def cmd_record_review(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> st
     return f"slice {sl['id']} REVIEW_PASSED approved_head_sha={head}"
 
 
-def independent_report(a, head, authors):
+def independent_report(ctx, st, a, head, authors, *, sl=None):
     model = non_empty(a.reviewer_model, "--reviewer-model")
     reviewer = non_empty(a.reviewer_agent_id, "--reviewer-agent-id")
-    family = normalize_family(model)
     if a.head != head or not a.acceptance_intact:
         raise FlowError("require --head matching the reviewed commit and --acceptance-intact")
-    if family.startswith("other:") or any(
-        family in s["author_families"] or reviewer in s.get("author_ids", []) for s in authors
-    ):
-        raise FlowError("require an independent reviewer from a distinct known model family")
+    person = actor(ctx, st, reviewer, "Reviewer", model, sl=sl)
+    owners = [owner for s in authors for owner in authors_of(s)]
+    if not owners:
+        raise FlowError("independent report requires verified authors")
+    fallback = authorize(ctx, st, a, [person], owners)
     try:
         path = Path(non_empty(a.report, "--report")).expanduser().resolve()
         if not path.is_file():
@@ -2113,11 +2243,11 @@ def independent_report(a, head, authors):
         raise FlowError(f"cannot read --report: {exc}")
     if not re.search(rb"(?<![a-fA-F0-9])" + head.encode() + rb"(?![a-fA-F0-9])", data):
         raise FlowError("--report must contain the full reviewed HEAD")
-    return {"head": head, "reviewer_model": model, "reviewer_agent_id": reviewer,
+    return {"head": head, "reviewer_model": model, "reviewer_agent_id": reviewer, "identity": person, "fallback": fallback,
             "report": str(path), "report_sha256": sha256_bytes(data), "acceptance_intact": True}
 
 
-def extend_review(st, sl, a, decision):
+def extend_review(ctx, st, sl, a, decision):
     if (sl.get("cap_reason") != "review" or sl["review_rounds"] != 2 or sl["extended"]
             or review_slots(st) <= 0):
         raise FlowError("extend requires the second production rejection and remaining task budget")
@@ -2128,8 +2258,7 @@ def extend_review(st, sl, a, decision):
     checks = {key: getattr(a, key) for key in REVIEW_CHECKS}
     if not all(checks.values()):
         raise FlowError("extend requires all affirmative review checks")
-    check_dispatch(st, a.reviewer_agent_id, "Reviewer", sl)
-    decision.update(independent_report(a, head, [sl]), checks=checks, remaining=review_slots(st),
+    decision.update(independent_report(ctx, st, a, head, [sl], sl=sl), checks=checks, remaining=review_slots(st),
                     replay=non_empty(a.replay, "--replay"), next_step=non_empty(a.next_step, "--next-step"))
     sl.update(extended=True, capped=False, cap_reason=None)
     set_slice_state(sl, "CHANGES_REQUESTED", "coordinator extended review ceiling to four")
@@ -2143,7 +2272,7 @@ def cmd_resolve_dispute(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> 
     reason = non_empty(a.reason, "--reason")
     sl.setdefault("disputes", []).append({"action": a.action, "reason": reason, "at": now_iso()})
     if a.action == "extend":
-        return extend_review(st, sl, a, sl["disputes"][-1])
+        return extend_review(ctx, st, sl, a, sl["disputes"][-1])
     if a.action == "user-escalate" and sl.get("cap_reason") in ("review", "recurrence", "budget"):
         raise FlowError("production rejections cannot be reset by user-escalate")
     if a.action == "re-triage":
@@ -2200,6 +2329,7 @@ def _integration_head(st: Dict[str, Any], sl: Dict[str, Any]) -> str:
 def cmd_integrate(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
     sl = get_slice(st, validate_id(a.slice))
     approved = _integration_head(st, sl)
+    check_lenses(ctx, st, sl, a)
     snap = verify_main(st)
     repo = Path(st["repo_root"])
     wt = Path(sl["worktree"])
@@ -2292,6 +2422,7 @@ def cmd_integrate(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
         st["integration_head_sha"] = new_head
     st["integration_target"] = str(target)
     sl["integrated_sha"] = new_head
+    sl["merged_lenses"] = sorted(sl["lens_passes"])
     set_slice_state(sl, "INTEGRATED", f"{how} into {target}")
     if st["aligned_slices"] and all(st["slices"].get(i, {}).get("state") == "INTEGRATED" for i in st["aligned_slices"]):
         st["state"] = "MERGED_PENDING_VERIFY"
@@ -2339,13 +2470,15 @@ def cmd_mark_rebased(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str
             raise FlowError("dirty-patch base content differs from the recorded dirty patch (hidden edits blocked)")
         if not is_ancestor(wt, new_base, "HEAD"):
             raise FlowError("new slice base is not an ancestor of the slice HEAD; rebase first")
+    check_worker(ctx, st, sl)
+    sl["review_identities"] = {}
     sl["slice_base"] = new_base
     sl["approved_head_sha"] = None
     sl["lens_passes"] = {}
     sl["active_lenses"] = {}
     sl["wt_head_sha"] = None
     set_slice_state(sl, "IMPLEMENTING", f"rebased onto {new_base[:12]}")
-    return f"slice {sl['id']} rebased onto {new_base[:12]}; full cross-family review required again"
+    return f"slice {sl['id']} rebased onto {new_base[:12]}; full independent review required again"
 
 
 def _verify_integration_integrity(st: Dict[str, Any], target: str, phase: str) -> None:
@@ -2369,6 +2502,11 @@ def cmd_verify_integration(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) 
     cmd = non_empty(a.cmd, "--cmd")
     target = st.get("integration_target") or st["repo_root"]
     _verify_integration_integrity(st, target, "before --cmd")
+    # Already merged decisions are receipts, not new dispatches. A changed
+    # verification plan below always needs a newly authorized independent report.
+    authors = [s for s in st["slices"].values() if s["state"] == "INTEGRATED"]
+    for completed in authors:
+        check_lenses(ctx, st, completed, a, merged=True)
     record = {"cmd": cmd, "at": now_iso()}
     plan = st.get("verification_plan")
     if plan:
@@ -2382,10 +2520,8 @@ def cmd_verify_integration(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) 
         head = git_out(target, "rev-parse", "HEAD")
         record.update(head=head, entries=entries)
         if cmd != plan["cmd"] or entries != plan["entries"]:
-            authors = [s for s in st["slices"].values() if s["state"] == "INTEGRATED"]
             record["equivalent"] = non_empty(a.equivalent, "command or entry changed; --equivalent")
-            check_dispatch(st, a.reviewer_agent_id, "Reviewer")
-            record.update(independent_report(a, head, authors))
+            record.update(independent_report(ctx, st, a, head, authors))
     res = subprocess.run(cmd, shell=True, cwd=target, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     output = decode(res.stdout)
     if output:
@@ -2441,6 +2577,7 @@ def cmd_decide_spike(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str
         raise FlowError(f"decide or discard other active slices first: {', '.join(others)}")
     new_slices: List[str] = []
     if a.decision == "go":
+        check_lenses(ctx, st, sl, a)
         new_slices = [validate_id(s) for s in parse_csv(a.slices)] or [default_prod_slice_id(st, sl["id"])]
         if sl["id"] in new_slices:
             raise FlowError(f"slice {sl['id']!r} is already SPIKE_CLOSED; choose a distinct production slice id")
@@ -2490,11 +2627,11 @@ def next_commands(st: Dict[str, Any]) -> List[str]:
     task_next = {
         "INIT": ["triage --symptom <site> --root <site> --gear <1|2|3>"],
         "TRIAGED": ["record-explore --author-models <csv> --summary <text>"],
-        "EXPLORED": ["record-redteam --model <m> --summary <text>", "isolate --kind probe ..."],
-        "FALSIFIED": ["align --slices <csv>", "record-redteam --model <m> --summary <text>", "isolate --kind probe ..."],
-        "RECON_DONE": ["record-redteam --model <m> --summary <text>"],
+        "EXPLORED": ["record-redteam --agent-id <id> --model <m> --summary <text>", "isolate --kind probe ..."],
+        "FALSIFIED": ["align --slices <csv>", "record-redteam --agent-id <id> --model <m> --summary <text>", "isolate --kind probe ..."],
+        "RECON_DONE": ["record-redteam --agent-id <id> --model <m> --summary <text>"],
         "PREMORTEM_DONE": ["align --slices <csv> --spike-hypothesis <h> --spike-samples <s> --go-criteria <g>"],
-        "ALIGNED": ["record-prereview --reviewer-a-model <m1> --reviewer-b-model <m2> --planned-worker-models <csv> --blockers 0"],
+        "ALIGNED": ["record-prereview --reviewer-a-agent-id <a> --reviewer-b-agent-id <b> --reviewer-a-model <m1> --reviewer-b-model <m2> --planned-worker-models <csv> --blockers 0"],
         "MERGED_PENDING_VERIFY": ["verify-integration --cmd <shell_cmd>"],
     }
     out = list(task_next.get(s, []))
@@ -2514,8 +2651,8 @@ def next_commands(st: Dict[str, Any]) -> List[str]:
         "ISOLATED": ["assign-worker"],
         "IMPLEMENTING": ["enter-review", "record-verify-fail", "assign-worker"],
         "CHANGES_REQUESTED": ["enter-review", "record-verify-fail", "assign-worker"],
-        "IN_REVIEW": ["record-review", "enter-review (second lens)"],
-        "REVIEW_PASSED": ["integrate"],
+        "IN_REVIEW": ["record-review", "enter-review (second lens)", "reopen-review"],
+        "REVIEW_PASSED": ["integrate", "reopen-review"],
         "NEEDS_REBASE": ["mark-rebased"],
         "ROUND_CAP_REACHED": ["resolve-dispute"],
         "AWAITING_USER_RULING": ["reset-rounds", "discard-slice"],
@@ -2539,6 +2676,10 @@ def status_payload(st: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "state": st["state"],
         "gear": st.get("gear"),
+        "dispatch_policy": st.get("dispatch_policy"),
+        "risk": st.get("risk"),
+        "degradations": st.get("degradations", []),
+        "participants": st.get("participants", {}),
         "repo_root": st["repo_root"],
         "task_token": st.get("task_token"),
         "alignment_epoch": st.get("alignment_epoch"),
@@ -2594,6 +2735,12 @@ def render_status(st: Dict[str, Any]) -> str:
             lines.append(f"- Cleanup pending: {st['pending_cleanup']['command']}")
             if st["pending_cleanup"].get("hold"):
                 lines.append(f"- Retained: {st['pending_cleanup']['hold']}")
+    if st.get("risk"):
+        lines += ["", f"Risk: {st['risk']['level']}"]
+    if st.get("degradations"):
+        lines += ["", "## Same-family decisions (see status --json for evidence)", ""]
+        for item in st["degradations"]:
+            lines.append(f"- {item['at']} {item['command']} ({item['risk']['level']}): {item['exhausted']} exhausted")
     lines += ["", "## Next legal commands", ""]
     lines += [f"- `{c}`" for c in next_commands(st)] or ["- (none)"]
     return "\n".join(lines) + "\n"
@@ -2605,6 +2752,7 @@ def render_status(st: Dict[str, Any]) -> str:
 
 
 def report_args(parser):
+    parser.add_argument("--disclosure")
     for key in ("head", "reviewer-model", "reviewer-agent-id", "report"):
         parser.add_argument("--" + key)
     parser.add_argument("--acceptance-intact", action="store_true")
@@ -2640,6 +2788,53 @@ def _add_integration_commands(sub: argparse._SubParsersAction) -> None:
     s.add_argument("--equivalent")
 
 
+def _add_discovery_commands(sub):
+    s = sub.add_parser("triage")
+    s.add_argument("--symptom", required=True)
+    s.add_argument("--root", required=True)
+    s.add_argument("--gear", type=int, choices=(1, 2, 3), required=True)
+    s.add_argument("--lenses")
+    s.add_argument("--slices")
+    s.add_argument("--summary")
+    s.add_argument("--same-site-justified")
+    s.add_argument("--re-triage", action="store_true")
+    s.add_argument("--risk", choices=("unknown", "ordinary", "high"), default="unknown")
+    s.add_argument("--risk-reason")
+
+    s = sub.add_parser("record-explore")
+    s.add_argument("--author-models", required=True)
+    s.add_argument("--author-agent-ids")
+    s.add_argument("--summary", required=True)
+
+    s = sub.add_parser("record-redteam")
+    s.add_argument("--agent-id")
+    s.add_argument("--model", required=True)
+    s.add_argument("--summary", required=True)
+    s.add_argument("--single-family-host", action="store_true", help=argparse.SUPPRESS)
+    s.add_argument("--disclosure")
+
+    s = sub.add_parser("align")
+    s.add_argument("--slices")
+    s.add_argument("--verify-cmd")
+    s.add_argument("--verify-entry", action="append", default=[])
+    s.add_argument("--summary")
+    s.add_argument("--auto-authorized", action="store_true")
+    s.add_argument("--spike-hypothesis")
+    s.add_argument("--spike-samples")
+    s.add_argument("--go-criteria")
+    s.add_argument("--user-override", help="non-empty reason; may only bypass routing/checkpoint order")
+
+    s = sub.add_parser("record-prereview")
+    s.add_argument("--reviewer-a-agent-id")
+    s.add_argument("--reviewer-b-agent-id")
+    s.add_argument("--reviewer-a-model", required=True)
+    s.add_argument("--reviewer-b-model", required=True)
+    s.add_argument("--planned-worker-models", required=True)
+    s.add_argument("--blockers", type=int, required=True)
+    s.add_argument("--single-family-host", action="store_true", help=argparse.SUPPRESS)
+    s.add_argument("--disclosure")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="flow.py", description="paseo-engineering gatekeeper state machine")
     p.add_argument("--run-dir", help="ledger directory")
@@ -2666,43 +2861,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--confirm-update", nargs=2, metavar=("UUID", "UPDATED_AT"))
     s.add_argument("--legacy-backup", nargs=2, metavar=("SLICE", "BRANCH"))
 
-    s = sub.add_parser("triage")
-    s.add_argument("--symptom", required=True)
-    s.add_argument("--root", required=True)
-    s.add_argument("--gear", type=int, choices=(1, 2, 3), required=True)
-    s.add_argument("--lenses")
-    s.add_argument("--slices")
-    s.add_argument("--summary")
-    s.add_argument("--same-site-justified")
-    s.add_argument("--re-triage", action="store_true")
-
-    s = sub.add_parser("record-explore")
-    s.add_argument("--author-models", required=True)
-    s.add_argument("--summary", required=True)
-
-    s = sub.add_parser("record-redteam")
-    s.add_argument("--model", required=True)
-    s.add_argument("--summary", required=True)
-    s.add_argument("--single-family-host", action="store_true")
-
-    s = sub.add_parser("align")
-    s.add_argument("--slices")
-    s.add_argument("--verify-cmd")
-    s.add_argument("--verify-entry", action="append", default=[])
-    s.add_argument("--summary")
-    s.add_argument("--auto-authorized", action="store_true")
-    s.add_argument("--spike-hypothesis")
-    s.add_argument("--spike-samples")
-    s.add_argument("--go-criteria")
-    s.add_argument("--user-override", help="non-empty reason; may only bypass routing/checkpoint order")
-
-    s = sub.add_parser("record-prereview")
-    s.add_argument("--reviewer-a-model", required=True)
-    s.add_argument("--reviewer-b-model", required=True)
-    s.add_argument("--planned-worker-models", required=True)
-    s.add_argument("--blockers", type=int, required=True)
-    s.add_argument("--single-family-host", action="store_true")
-
+    _add_discovery_commands(sub)
     s = sub.add_parser("isolate")
     s.add_argument("--slice", required=True)
     s.add_argument("--branch", required=True)
@@ -2717,6 +2876,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--user-override", help="non-empty reason; may only bypass routing/checkpoint order")
 
     s = sub.add_parser("assign-worker")
+    s.add_argument("--disclosure")
     s.add_argument("--slice", required=True)
     s.add_argument("--model", required=True)
     s.add_argument("--agent-id")
@@ -2731,7 +2891,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--reviewer-model", required=True)
     s.add_argument("--lens", choices=LENSES, default="default")
     s.add_argument("--reviewer-agent-id")
-    s.add_argument("--single-family-host", action="store_true")
+    s.add_argument("--single-family-host", action="store_true", help=argparse.SUPPRESS)
+    s.add_argument("--disclosure")
+
+    s = sub.add_parser("reopen-review")
+    s.add_argument("--slice", required=True)
+    s.add_argument("--reason", required=True)
 
     s = sub.add_parser("record-review")
     s.add_argument("--slice", required=True)
@@ -2792,6 +2957,7 @@ HANDLERS = {
     "record-verify-fail": cmd_record_verify_fail,
     "enter-review": cmd_enter_review,
     "record-review": cmd_record_review,
+    "reopen-review": cmd_reopen_review,
     "resolve-dispute": cmd_resolve_dispute,
     "reset-rounds": cmd_reset_rounds,
     "integrate": cmd_integrate,
@@ -2840,6 +3006,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     agent_archive.check_coordinator(ctx, st)
                 if st.get("pending_cleanup") and args.command not in ("retry-cleanup", "finish-agent"):
                     raise FlowError("cleanup pending; run retry-cleanup")
+                if getattr(args, "single_family_host", False):
+                    raise FlowError("--single-family-host REJECTED: provider availability is not quota evidence")
                 msg = HANDLERS[args.command](ctx, st, args)
                 if ctx.cleanup_slices or (st.get("agents") and args.command == "verify-integration"):
                     st["pending_cleanup"] = {"command": args.command, "slices": ctx.cleanup_slices}
