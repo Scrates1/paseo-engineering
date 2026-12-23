@@ -141,6 +141,7 @@ def _catalog(client):
     providers = client.read("provider", "ls")
     _require(isinstance(providers, list), "unknown providers")
     by_provider = {}
+    inventory = {}
     thinking = {}
     for entry in providers:
         source = entry["provider"]
@@ -152,11 +153,73 @@ def _catalog(client):
             continue
         models = client.read("provider", "models", source)
         _require(isinstance(models, list) and models, "unverified model catalog")
+        inventory[source] = models
         by_provider[source] = {m["id"] for m in models}
         thinking.update({(source, m["id"]): m["thinkingOptionIds"] for m in models if "thinkingOptionIds" in m})
+    client._review_providers = providers
+    client._review_inventory = inventory
     client._review_thinking = thinking
     client._review_catalog = by_provider
     return by_provider
+
+
+PROFILE_COMMAND = ("daemon", "config", "get", "daemon.agentProfiles")
+
+
+def _profiles(client):
+    if not hasattr(client, "_role_profiles"):
+        client._role_profiles = None
+        data = client.read(*PROFILE_COMMAND)
+        _require(isinstance(data, dict) and not data.get("error"), "unknown profile source")
+        client._role_profiles = data.get("value")
+    rows = client._role_profiles
+    _require(isinstance(rows, list) and all(isinstance(r, dict) for r in rows), "missing profiles")
+    return rows
+
+
+def _active(row):
+    return (row.get("archivedAt") is None and row.get("archived", False) is False
+            and row.get("disabled", False) is False and row.get("status", "available") == "available"
+            and str(row.get("enabled", True)).lower() in ("enabled", "true"))
+
+
+def _verified_role(client, rows, key, quota):
+    matches = [row for row in rows if row.get("id") == key]
+    _require(len(matches) == 1 and _active(matches[0]), "missing or ambiguous managed role")
+    row = matches[0]
+    source, leaf, option = row.get("provider"), row.get("model"), row.get("thinkingOptionId")
+    full = f"{source}/{leaf}"
+    group = family(full)
+    _require(leaf in _catalog(client).get(source, set()), "invalid profile route")
+    sources = [p for p in client._review_providers if p["provider"] == source]
+    _require(len(sources) == 1 and _active(sources[0]), "inactive or ambiguous provider")
+    models = [m for m in client._review_inventory[source] if m["id"] == leaf]
+    _require(len(models) == 1 and _active(models[0]), "inactive or ambiguous model")
+    choices = models[0].get("thinkingOptionIds")
+    if option is not None:
+        _require(isinstance(choices, list) and isinstance(option, str) and option.strip()
+                 and choices.count(option) == 1, "unverified thinking option")
+    pool = source if source != "antigravity" else ("gemini" if group == "google" else "3p")
+    routes = [p for p in quota[group]["pools"] if p["source"] == source]
+    _require(len(routes) == 1 and routes[0].get("pool") == pool
+             and routes[0]["state"] in ("available", "exhausted"), "unknown role quota")
+    return group, dict(id=key, model=full, source=source, thinkingOptionId=option,
+                       pool=pool, state=routes[0]["state"])
+
+
+def role_eligibility(client, quota, surviving, opposite):
+    """Resolve only a split family. The unmodified raw pools still govern every actual dispatch."""
+    rows = _profiles(client)
+    roles = {"google": {}, "openai": {}}
+    for role in ("worker", "reviewer"):
+        for suffix in ("codex", "gemini"):
+            group, details = _verified_role(client, rows, f"paseo_eng_{role}_{suffix}", quota)
+            _require(role not in roles[group], "missing role in one family")
+            roles[group][role] = details
+    if any(r["state"] == "available" for r in roles[opposite].values()):
+        return None
+    _require(all(r["state"] == "available" for r in roles[surviving].values()), "cannot staff both roles")
+    return dict(reason="all configured worker and reviewer pools exhausted in the opposite family", roles=roles)
 
 
 def identity(client, agent_id, record):

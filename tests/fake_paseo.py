@@ -57,6 +57,8 @@ elif args[:2] == ["provider", "models"]:
     if "thinking" in state:
         for model in result:
             model["thinkingOptionIds"] = state["thinking"]
+elif args == ["daemon", "config", "get", "daemon.agentProfiles", "--json"]:
+    result = {"value": state["profiles"]}
 elif args == ["usage", "--json"]:
     result = state.get("cached_reports", state.get("reports", []))
 elif args == ["usage", "--refresh", "--json"]:

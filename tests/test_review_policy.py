@@ -2,6 +2,7 @@
 import json
 import subprocess
 import uuid
+from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -84,6 +85,172 @@ class ReviewFixture(ArchiveFixture):
         self.command("verify-integration", "--cmd", self.success)
         self.assertEqual(self.ledger()["state"], "COMPLETED")
         self.assertFalse(self.wt("fix").exists())
+
+
+def active_profiles():
+    targets = (("codex", WORKER, "codex/gpt-6.2-astra"),
+               ("gemini", "antigravity/gemini-4-carbon", REVIEWER))
+    rows = []
+    for suffix, worker, reviewer in targets:
+        for role, full in (("worker", worker), ("reviewer", reviewer)):
+            source, model = full.split("/")
+            rows.append(dict(id=f"paseo_eng_{role}_{suffix}", provider=source, model=model, thinkingOptionId="high"))
+    return rows
+
+
+class RoleProjectionTests(ReviewFixture):
+    config = ["daemon", "config", "get", "daemon.agentProfiles", "--json"]
+
+    def projection(self, *, budgets=(50, 0, 50, 50), profiles=None, offline=None):
+        now = datetime.now(timezone.utc)
+        stamp, reset = now.isoformat(), (now + timedelta(hours=1)).isoformat()
+        catalog = {"codex": ["gpt-6.1-sol", "gpt-6.2-astra", "gpt-lite"], "gemini": ["gemini-3.8-flash"],
+                   "antigravity": ["gemini-4-neon", "gemini-4-carbon", "gemini-lite", "gpt-lite"]}
+        codex, agy, direct, third = budgets
+        reports = []
+        for source, limits in (("codex", [("weekly", codex)]), ("gemini", [("weekly", direct)]),
+                               ("antigravity", [("gemini-weekly", agy), ("3p-weekly", third)])):
+            windows = [dict(id=name, remainingPct=pct, resetsAt=reset) for name, pct in limits if pct is not None]
+            reports.append(dict(sourceId=source, fetchedAt=stamp, successfulAt=stamp,
+                                report=dict(status="available", windows=windows)))
+        self.reads = []
+
+        def read(*args):
+            self.reads.append(args)
+            if args == ("provider", "ls"):
+                return [dict(provider=p, enabled=True, status="unavailable" if p == offline else "available")
+                        for p in catalog]
+            if args[:2] == ("provider", "models"):
+                return [dict(id=m, thinkingOptionIds=["high"]) for m in catalog[args[2]]]
+            if args == tuple(self.config[:-1]):
+                return dict(value=profiles if profiles is not None else active_profiles())
+            self.assertIn(args, (("usage",), ("usage", "--refresh")))
+            return reports
+
+        self.st = dict(task_token="task", review_policy="2+2", dispatch_policy=2, alignment_epoch=1,
+                       risk=dict(level="high", reason="architecture"))
+        self.ctx = SimpleNamespace(dispatch_client=SimpleNamespace(read=read))
+
+    def dispatch(self, model, author=None, *, command="enter-review", notice=True):
+        def person(value):
+            return dict(model=value, family=flow.evidence.family(value))
+        args = SimpleNamespace(command=command, disclosure=HIGH_DISCLOSED[1] if notice else None)
+        return flow.authorize(self.ctx, self.st, args, [person(model)], [person(author)] if author else [],
+                              worker=command == "assign-worker")
+
+    def test_both_directions_bind_roles_despite_another_pool_and_verify_again_on_recovery(self):
+        for budgets, reviewer, worker, weak, designer in (
+                ((50, 0, None, 50), "codex/gpt-6.2-astra", WORKER, "codex/gpt-lite", "codex/gpt-lite"),
+                ((0, 50, 50, 50), REVIEWER, "antigravity/gemini-4-carbon", "antigravity/gemini-lite",
+                 "antigravity/gemini-lite")):
+            self.projection(budgets=budgets)
+            self.assertTrue(self.dispatch(reviewer, worker))
+            self.assertTrue(self.dispatch(reviewer, designer, command="record-redteam"))
+            self.assertTrue(self.dispatch(worker, command="assign-worker"))
+            with self.assertRaises(flow.FlowError):
+                self.dispatch(worker, command="assign-worker", notice=False)
+            for participant, owner in ((weak, worker), (reviewer, weak)):
+                with self.assertRaises(flow.FlowError):
+                    self.dispatch(participant, owner)
+            self.assertEqual(self.reads.count(("usage", "--refresh")), 1)
+            self.assertEqual(self.reads.count(tuple(self.config[:-1])), 1)
+            self.projection(budgets=(50, 50, 50, 50))
+            with self.assertRaises(flow.FlowError):
+                self.dispatch(reviewer, worker)
+            self.assertNotIn(tuple(self.config[:-1]), self.reads)
+
+    def test_partial_exhaustion_does_not_imply_role_eligibility(self):
+        roles = active_profiles()
+        altered = [roles[:-1], roles + roles[-1:]]
+        for change in (dict(provider="codex", model="gpt-6.1-sol"), dict(model="gemini-other"),
+                       dict(provider="gemini", model="gemini-3.8-flash"), dict(enabled=False),
+                       dict(model="gemini-claude"), dict(thinkingOptionId="low"), dict(archivedAt=UPDATED)):
+            altered.append(roles[:-1] + [dict(roles[-1], **change)])
+        for profiles in altered:
+            with self.subTest(profiles=profiles), self.assertRaises(flow.FlowError):
+                self.projection(profiles=profiles)
+                self.dispatch("codex/gpt-6.2-astra", WORKER)
+        other = roles[:-1] + [dict(roles[-1], provider="gemini", model="gemini-3.8-flash")]
+        for pct, offline in ((None, None), (50, "gemini")):
+            self.projection(profiles=other, budgets=(50, 0, pct, 50), offline=offline)
+            with self.assertRaises(flow.FlowError):
+                self.dispatch("codex/gpt-6.2-astra", WORKER)
+        self.projection(profiles=[])
+        self.assertFalse(self.dispatch("gemini/gemini-3.8-flash", WORKER))
+        self.assertNotIn(tuple(self.config[:-1]), self.reads)
+        with self.assertRaises(flow.FlowError):
+            self.dispatch(REVIEWER, WORKER)
+        self.assertFalse(self.dispatch(WORKER, "gemini/gemini-3.8-flash", command="assign-worker", notice=False))
+        with self.assertRaises(flow.FlowError):
+            self.dispatch(WORKER, command="assign-worker")
+
+    def test_actual_routes_control_swapped_defaults_and_reject_ambiguous_providers(self):
+        profiles = active_profiles()
+        for first, second in ((0, 2), (1, 3)):
+            profiles[first]["id"], profiles[second]["id"] = profiles[second]["id"], profiles[first]["id"]
+        profiles[0].pop("thinkingOptionId")
+        self.projection(profiles=profiles)
+        reviewer = "codex/gpt-6.2-astra"
+        self.assertTrue(self.dispatch(reviewer, WORKER))
+        for change in ("repeat", "archived", "wrong pool", "missing thinking options"):
+            self.projection(profiles=profiles)
+            quota = flow.quota_snapshot(self.ctx, self.st, refresh=True)
+            client = self.ctx.dispatch_client
+            if change == "repeat":
+                client._review_providers.append(dict(provider="antigravity", enabled=False))
+            elif change == "archived":
+                client._review_providers[0].update(archived=True)
+            elif change == "wrong pool":
+                quota["google"]["pools"][-1]["pool"] = "3p"
+            else:
+                client._review_inventory["codex"][1].pop("thinkingOptionIds")
+            with self.subTest(change=change), self.assertRaises(flow.FlowError):
+                self.dispatch(reviewer, WORKER)
+
+    def test_registered_roles_control_a_masked_pool_in_both_review_steps(self):
+        self.begin()
+        self.usage(50, 0)
+        data = json.loads(self.data.read_bytes())
+        data["reports"].append(dict(data["reports"][0], sourceId="gemini"))
+        self.write(**data, providers=["codex", "antigravity", "gemini"], profiles=active_profiles(), thinking=["high"])
+        self.command(*self.isolate)
+        worker = self.registered("Worker", WORKER)
+        assign = ("assign-worker", "--slice", "fix", "--model", WORKER, "--agent-id", worker)
+        self.refused(*assign)
+        self.command(*assign, *DISCLOSED)
+        self.commit(self.wt("fix"), "change", "ready")
+        wrong = self.registered("Reviewer", WORKER)
+        self.refused(*self.enter_args(wrong), *DISCLOSED)
+        model = "codex/gpt-6.2-astra"
+        reviewer = self.registered("Reviewer", model)
+        self.command(*self.enter_args(reviewer, model), *DISCLOSED)
+        self.passed()
+        self.complete()
+        self.assertEqual(self.calls("daemon"), [self.config] * 6)
+        self.assertEqual(self.calls("usage").count(["usage", "--refresh", "--json"]), 6)
+        for receipt in self.ledger()["degradations"]:
+            self.assertEqual(receipt["quota"]["google"]["state"], "available")
+            self.assertEqual(receipt["eligibility"]["roles"]["google"]["reviewer"]["state"], "exhausted")
+            self.assertTrue(receipt["eligibility"]["reason"])
+
+    def test_role_timeout_never_licenses_fallback(self):
+        self.begin()
+        self.usage(50, 0)
+        self.write(**json.loads(self.data.read_bytes()), providers=["codex", "antigravity", "gemini"])
+        self.command(*self.isolate)
+        worker = self.registered("Worker", WORKER)
+        original = flow.run_paseo
+        seen = []
+
+        def fail_config(ctx, args, timeout=None):
+            if args == self.config:
+                seen.append(timeout)
+                raise subprocess.TimeoutExpired("daemon", timeout)
+            return original(ctx, args, timeout=timeout)
+
+        with patch.object(flow, "run_paseo", fail_config):
+            self.refused("assign-worker", "--slice", "fix", "--model", WORKER, "--agent-id", worker, *DISCLOSED)
+        self.assertEqual(seen, [2])
 
 
 class GeminiCliTests(ReviewFixture):

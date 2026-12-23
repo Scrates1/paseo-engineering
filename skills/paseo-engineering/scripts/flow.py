@@ -765,7 +765,8 @@ def maybe_hit_cap(st: Dict[str, Any], sl: Dict[str, Any], rounds: int, what: str
 def agent_client(ctx, st):
     def call(home, args):
         try:
-            timeout = 2 if args == ["usage", "--json"] else 30
+            brief = args == ["usage", "--json"] or args == [*evidence.PROFILE_COMMAND, "--json"]
+            timeout = 2 if brief else 30
             return run_paseo(Ctx(ctx.run_dir, home), args, timeout=timeout)
         except (FlowError, subprocess.TimeoutExpired):
             # CLI errors can include JSON and message content.
@@ -887,6 +888,31 @@ def pool_exhausted(quota, person):
     )
 
 
+def role_projection(ctx, st, quota, family, opposite, *, required):
+    group = quota.get(opposite, {})
+    if group.get("state") == "exhausted" or not any(p["state"] == "exhausted" for p in group.get("pools", [])):
+        return None
+    if not getattr(ctx, "refreshed", False):
+        raise FlowError("role-based fallback requires fresh quota evidence")
+    try:
+        return evidence.role_eligibility(dispatch_client(ctx, st), quota, family, opposite)
+    except (agent_archive.Hold, ValueError, KeyError, TypeError, AttributeError):
+        if required:
+            raise FlowError("cannot establish eligible worker and reviewer pools") from None
+        return None  # Missing profiles alone cannot disqualify ordinary cross-family work.
+
+
+def match_roles(roles, candidates, counterparts, command, worker):
+    required = roles["worker" if worker else "reviewer"]["model"]
+    if any(p["model"] != required for p in candidates):
+        raise FlowError("fallback candidate does not match the verified role")
+    # Design authors are registered Explorers, not planned Workers.
+    if command != "record-redteam":
+        other = roles["reviewer" if worker else "worker"]["model"]
+        if any(p["family"] == candidates[0]["family"] and p["model"] != other for p in counterparts):
+            raise FlowError("fallback counterpart does not match the verified role")
+
+
 def authorize(ctx, st, a, candidates, counterparts, *, worker=False, planned=False, repeat=False):
     """Fresh evidence per command. A previous decision is an audit receipt, never permission."""
     actors = {p["family"] for p in candidates}
@@ -900,7 +926,12 @@ def authorize(ctx, st, a, candidates, counterparts, *, worker=False, planned=Fal
     family = candidates[0]["family"]
     opposite = "openai" if family == "google" else "google"
     # A worker still needs a future review pair even if pre-review has already finished.
-    exhausted = quota.get(opposite, {}).get("state") == "exhausted"
+    eligibility = None
+    if same or worker:
+        eligibility = role_projection(ctx, st, quota, family, opposite, required=same or disclosed_worker)
+    exhausted = quota.get(opposite, {}).get("state") == "exhausted" or eligibility is not None
+    if eligibility:
+        match_roles(eligibility["roles"][family], candidates, counterparts, a.command, worker)
     if disclosed_worker and not exhausted and quota.get(opposite, {}).get("state") != "available":
         raise FlowError("cannot establish fallback or recovery for the requested worker")
     if not same and not (worker and exhausted):
@@ -920,6 +951,7 @@ def authorize(ctx, st, a, candidates, counterparts, *, worker=False, planned=Fal
             "slice": getattr(a, "slice", None), "lens": getattr(a, "lens", None),
             "risk": st["risk"], "exhausted": opposite, "quota": quota, "disclosure": text,
             "candidates": candidates, "counterparts": counterparts,
+            **({"eligibility": eligibility} if eligibility else {}),
         })
     return True
 
