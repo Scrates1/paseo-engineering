@@ -10,6 +10,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+POLICY_VERSION = 2
 POLICY = Path(__file__).resolve().parents[1] / "review-policy.json"
 SOURCES = {"antigravity", "codex", "openai", "gemini", "google"}
 
@@ -42,11 +43,11 @@ def _read(path):
 
 
 def policy(path=None):
-    """The only editable switches. High risk, session separation and family allowlist are hard gates."""
+    """The only editable switches. Risk evidence, session separation and the family allowlist stay mandatory."""
     d = _read(POLICY if path is None else Path(path))
-    _require(set(d) == {"version", "ordinary_fallback", "max_age_seconds"}
-             and type(d["version"]) is int and d["version"] == 1
-             and type(d["ordinary_fallback"]) is bool
+    _require(set(d) == {"version", "quota_fallback", "max_age_seconds"}
+             and type(d["version"]) is int and d["version"] == POLICY_VERSION
+             and type(d["quota_fallback"]) is bool
              and type(d["max_age_seconds"]) is int and 1 <= d["max_age_seconds"] <= 300,
              "unsupported review-policy.json")
     return d

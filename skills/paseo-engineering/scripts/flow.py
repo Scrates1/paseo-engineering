@@ -843,7 +843,17 @@ def policy_enabled():
         policy = evidence.policy()
     except (OSError, ValueError):
         return False
-    return policy["version"] == 1 and policy["ordinary_fallback"] is True
+    return policy["quota_fallback"] is True
+
+
+def fallback_eligible(st):
+    """A v1 binding identifies a tracked task. Only the current policy can grant a new decision."""
+    marker = st.get("dispatch_policy")
+    risk = st.get("risk")
+    return (type(marker) is int and marker in (1, evidence.POLICY_VERSION)
+            and bool(st.get("task_token")) and st.get("review_policy") == "2+2" and not st.get("overrides")
+            and isinstance(risk, dict) and risk.get("level") in ("ordinary", "high")
+            and isinstance(risk.get("reason"), str) and bool(risk["reason"].strip()) and policy_enabled())
 
 
 def pool_exhausted(quota, person):
@@ -870,9 +880,7 @@ def authorize(ctx, st, a, candidates, counterparts, *, worker=False, planned=Fal
         return False
     paired = candidates if worker else candidates + counterparts
     live = quota.get(family, {})
-    if (not policy_enabled() or st.get("dispatch_policy") != 1 or not st.get("task_token")
-            or not st.get("review_policy") or st.get("overrides") or st.get("risk", {}).get("level") != "ordinary"
-            or not st["risk"].get("reason") or {p["family"] for p in paired} != {family}
+    if (not fallback_eligible(st) or {p["family"] for p in paired} != {family}
             or live.get("state") != "available" or not exhausted
             or any(p["model"].split("/")[0] not in live.get("providers", []) for p in paired)):
         raise FlowError("HARD GATE #2: heterogeneous review required; choose an independent reviewer "
@@ -880,6 +888,7 @@ def authorize(ctx, st, a, candidates, counterparts, *, worker=False, planned=Fal
     if not repeat:
         text = non_empty(a.disclosure, "--disclosure (prior notice to the user)")
         st.setdefault("degradations", []).append({
+            "policy_version": evidence.POLICY_VERSION,
             "at": now_iso(), "command": a.command, "epoch": st["alignment_epoch"],
             "slice": getattr(a, "slice", None), "lens": getattr(a, "lens", None),
             "risk": st["risk"], "exhausted": opposite, "quota": quota, "disclosure": text,
@@ -1275,7 +1284,7 @@ def cmd_init(ctx: Ctx, args: argparse.Namespace) -> Dict[str, Any]:
         "task_token": str(uuid.uuid4()),
         "coordinator_id": os.environ.get("PASEO_AGENT_ID"),
         "review_policy": "2+2",
-        "dispatch_policy": 1 if policy_enabled() else None,
+        "dispatch_policy": evidence.POLICY_VERSION if policy_enabled() else None,
         "rejected_heads": [],
         "created_at": now_iso(),
         "repo_root": str(repo_root),

@@ -8,6 +8,7 @@ from test_archive import ArchiveFixture, PARENT, UPDATED
 from test_flow import flow, WORKER, REVIEWER
 
 DISCLOSED = ("--disclosure", "Ordinary change. Other family pool exhausted. Separate sessions disclosed.")
+HIGH_DISCLOSED = ("--disclosure", "High risk. Other family pool exhausted. Separate sessions disclosed.")
 
 
 class ReviewFixture(ArchiveFixture):
@@ -15,7 +16,7 @@ class ReviewFixture(ArchiveFixture):
         super().setUp()
         # A deployment that opts out of fallback must still test both feature states.
         settings = self.tmp / "enabled-policy.json"
-        flow.write_private(settings, json.dumps(dict(version=1, ordinary_fallback=True, max_age_seconds=120)))
+        flow.write_private(settings, json.dumps(dict(version=2, quota_fallback=True, max_age_seconds=120)))
         replacement = patch.object(flow.evidence, "POLICY", settings)
         replacement.start()
         self.addCleanup(replacement.stop)
@@ -40,7 +41,7 @@ class ReviewFixture(ArchiveFixture):
         self.command(*self.init)
         self.command("triage", "--gear", gear, "--slices", slices, "--symptom", "incorrect summary",
                      "--root", "summary formatting", "--risk", risk, "--risk-reason",
-                     "output only" if risk == "ordinary" else "security or unclassified")
+                     "output only" if risk == "ordinary" else "security boundary")
 
     def registered(self, role, model, sid="fix", *, session=None):
         row = self.child(role, sid, model=model, session=session)
@@ -54,10 +55,10 @@ class ReviewFixture(ArchiveFixture):
         self.commit(self.wt(sid), "change", sid)
         return worker
 
-    def gear1(self, model=WORKER):
-        self.begin()
+    def gear1(self, model=WORKER, risk="ordinary"):
+        self.begin(risk=risk)
         self.survivor(model)
-        self.implement_as(model)
+        self.implement_as(model, disclosure=HIGH_DISCLOSED if risk == "high" else DISCLOSED)
         return "fix", self.registered("Reviewer", model), model
 
     @staticmethod
@@ -135,21 +136,23 @@ class ReviewPolicyTests(ReviewFixture):
     def test_gemini_only_gear_one(self):
         self.gear_one_path(REVIEWER)
 
-    def gear_two_path(self, model):
-        self.begin("2")
+    def gear_two_path(self, model, risk="ordinary"):
+        notice = HIGH_DISCLOSED if risk == "high" else DISCLOSED
+        self.begin("2", risk=risk)
+        self.assertEqual(self.ledger()["dispatch_policy"], 2)
         self.survivor(model)
-        author, opponent = self.prepare_design(author_model=model, opponent_model=model, disclosure=DISCLOSED)
+        author, opponent = self.prepare_design(author_model=model, opponent_model=model, disclosure=notice)
         self.finish(author)
         self.finish(opponent)
         self.command("align", "--slices", "fix", "--verify-cmd", self.success, "--auto-authorized")
         same = self.registered("Reviewer", model, None)
         self.refused("record-prereview", "--reviewer-a-model", model, "--reviewer-b-model", model,
                      "--reviewer-a-agent-id", same, "--reviewer-b-agent-id", same,
-                     "--planned-worker-models", model, "--blockers", "0", *DISCLOSED)
-        self.pre_review(model=model, worker=model, disclosure=DISCLOSED)
+                     "--planned-worker-models", model, "--blockers", "0", *notice)
+        self.pre_review(model=model, worker=model, disclosure=notice)
         self.command(*self.isolate)
         worker = self.registered("Worker", model)
-        assign = ("assign-worker", "--slice", "fix", "--model", model, "--agent-id", worker, *DISCLOSED)
+        assign = ("assign-worker", "--slice", "fix", "--model", model, "--agent-id", worker, *notice)
         self.usage(50, 50)
         self.refused(*assign)
         self.usage(None, None)
@@ -158,20 +161,33 @@ class ReviewPolicyTests(ReviewFixture):
         self.command(*assign)
         self.commit(self.wt("fix"), "change", "new work")
         a, b = (self.registered("Reviewer", model) for _ in range(2))
-        self.command(*self.enter_args(a, model, lens="A"), *DISCLOSED)
-        self.refused(*self.enter_args(a, model, lens="B"), *DISCLOSED)
+        self.command(*self.enter_args(a, model, lens="A"), *notice)
+        self.refused(*self.enter_args(a, model, lens="B"), *notice)
         self.passed("A")
-        self.refused(*self.enter_args(a, model, lens="B"), *DISCLOSED)
+        self.refused(*self.enter_args(a, model, lens="B"), *notice)
         self.refused("integrate", "--slice", "fix")
-        self.command(*self.enter_args(b, model, lens="B"), *DISCLOSED)
+        self.command(*self.enter_args(b, model, lens="B"), *notice)
         self.passed("B")
         self.complete()
+        receipts = self.ledger()["degradations"]
+        self.assertEqual([r["command"] for r in receipts], [
+            "record-redteam", "record-prereview", "assign-worker", "enter-review", "enter-review"])
+        for receipt in receipts:
+            self.assertEqual(receipt["risk"]["level"], risk)
+            self.assertEqual(receipt["disclosure"], notice[1])
+            self.assertEqual(receipt["policy_version"], 2)
 
     def test_codex_only_gear_two(self):
         self.gear_two_path(WORKER)
 
     def test_gemini_only_gear_two(self):
         self.gear_two_path(REVIEWER)
+
+    def test_codex_only_high_risk_gear_two(self):
+        self.gear_two_path(WORKER, "high")
+
+    def test_gemini_only_high_risk_gear_two(self):
+        self.gear_two_path(REVIEWER, "high")
 
     def test_default_design_author_must_be_the_live_coordinator(self):
         self.begin("2")
@@ -194,7 +210,8 @@ class ReviewPolicyTests(ReviewFixture):
         path = self.tmp / "policy.json"
         with patch.object(flow.evidence, "POLICY", path):
             for document in (None, "{}", '{"version":2,"ordinary_fallback":true,"max_age_seconds":120}',
-                             '{"version":1,"ordinary_fallback":false,"max_age_seconds":120}'):
+                             '{"version":1,"ordinary_fallback":true,"max_age_seconds":120}',
+                             '{"version":2,"quota_fallback":false,"max_age_seconds":120}'):
                 if document:
                     flow.write_private(path, document)
                 self.refused(*self.enter_args(reviewer), *DISCLOSED)
@@ -281,7 +298,7 @@ class ReviewPolicyTests(ReviewFixture):
         self.usage(None, None)
         self.implement_as(WORKER, disclosure=())
         same = self.registered("Reviewer", WORKER)
-        self.refused(*self.enter_args(same), *DISCLOSED)
+        self.refused(*self.enter_args(same), *HIGH_DISCLOSED)
         cross = self.registered("Reviewer", REVIEWER)
         self.command(*self.enter_args(cross, REVIEWER))
         self.passed()
@@ -296,7 +313,49 @@ class ReviewPolicyTests(ReviewFixture):
         self.assertEqual(self.ledger()["risk"]["level"], "high")
         self.command("isolate", "--slice", "new", "--branch", "new", "--backend", "git")
         actor = self.registered("Worker", WORKER, "new")
-        self.refused("assign-worker", "--slice", "new", "--model", WORKER, "--agent-id", actor, *DISCLOSED)
+        assign = ("assign-worker", "--slice", "new", "--model", WORKER, "--agent-id", actor)
+        self.refused(*assign)
+        # A fresh exhaustion report alone cannot prove the surviving route works.
+        self.usage(codex=None, gemini=0)
+        self.refused(*assign, *HIGH_DISCLOSED)
+        self.usage()
+        self.command(*assign, *HIGH_DISCLOSED)
+        before, after = self.ledger()["degradations"]
+        self.assertNotEqual(before["epoch"], after["epoch"])
+        self.assertEqual(after["risk"], {"level": "high", "reason": "concurrency"})
+        self.assertEqual(after["disclosure"], HIGH_DISCLOSED[1])
+
+    def test_v1_bound_ledger_requires_fresh_evidence_and_strict_marker(self):
+        self.begin(risk="high")
+        self.command(*self.isolate)
+        actor = self.registered("Worker", WORKER)
+        assign = ("assign-worker", "--slice", "fix", "--model", WORKER, "--agent-id", actor)
+        state = self.ledger()
+        self.usage()
+        for marker in (True, False, 1.0, 2.0, "1", 0, 3, None):
+            flow.write_private(self.state_file, json.dumps(dict(state, dispatch_policy=marker)))
+            self.refused(*assign, *HIGH_DISCLOSED)
+        state["dispatch_policy"] = 1
+        for patch in (dict(risk=dict(level="high", reason="  ")), dict(risk=dict(level="ordinary", reason=True)),
+                      dict(risk=dict(level="unclassified", reason="unclear")), dict(overrides=[dict(cmd="align")])):
+            flow.write_private(self.state_file, json.dumps(dict(state, **patch)))
+            self.refused(*assign, *HIGH_DISCLOSED)
+        flow.write_private(self.state_file, json.dumps(state))
+        self.refused(*assign)
+        # A fresh exhaustion report alone cannot prove the surviving route works.
+        self.usage(codex=None, gemini=0)
+        self.refused(*assign, *HIGH_DISCLOSED)
+        self.usage()
+        self.command(*assign, *HIGH_DISCLOSED)
+        self.assertEqual(self.ledger()["dispatch_policy"], 1)
+        self.assertEqual(self.ledger()["degradations"][-1]["policy_version"], 2)
+        self.commit(self.wt("fix"), "change", "v1 work")
+        reviewer = self.registered("Reviewer", WORKER)
+        review = self.enter_args(reviewer) + HIGH_DISCLOSED
+        self.usage(stale=True)
+        self.refused(*review)
+        self.usage()
+        self.command(*review)
 
     def test_missing_risk_or_legacy_marker_bars_exception(self):
         self.ready()

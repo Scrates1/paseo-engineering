@@ -1,5 +1,5 @@
 {
-  "version": 1,
-  "ordinary_fallback": true,
+  "version": 2,
+  "quota_fallback": true,
   "max_age_seconds": 120
 }
