@@ -186,7 +186,7 @@ class WatchTests(Fixture):
         # Run the real argument parser and flock in independent interpreters.
         runner = f"import runpy,time; time.time=lambda:{self.now}; runpy.run_path({str(script)!r},run_name='__main__')"
         jobs = []
-        for owner, route in ((P, "agy/gpt"), (Q, "agy/claude")):
+        for owner, route in ((P, "agy/gpt"), (Q, "agy/gpt")):
             self.actor(owner)
             jobs.append(subprocess.Popen([sys.executable, "-B", "-c", runner, "reserve", route],
                                          stdout=subprocess.PIPE,
@@ -202,14 +202,14 @@ class WatchTests(Fixture):
 
     def test_cooldown_and_native(self):
         self.quota(0)
-        self.run_cli("reserve", "agy/claude", code=1)
+        self.run_cli("reserve", "agy/gpt", code=1)
         self.quota(.9)
         self.now += 120
         self.run_cli("reserve", "agy/gemini", code=1)
         self.run_cli("reserve", "codex")
         self.assertEqual(self.calls("usage"), 1)
         self.now += 3600
-        self.run_cli("reserve", "agy/claude", code=1)  # expired input fails closed
+        self.run_cli("reserve", "agy/gpt", code=1)  # expired input fails closed
         self.assertEqual(self.calls("usage"), 2)
 
     def test_old_duplicate_foreign(self):
@@ -370,18 +370,28 @@ class WatchTests(Fixture):
         self.assertEqual(self.calls("send"), 0)
 
     def test_provider_identity(self):
-        ticket = self.run_cli("reserve", "agy/claude")["round"]
+        ticket = self.run_cli("reserve", "agy/gpt")["round"]
         self.sub()
         self.run_cli("register", ticket, C, code=1)
         self.rows[C]["provider"] = "antigravity/gemini-4-carbon"
         self.write()
         self.run_cli("register", ticket, C, code=1)
-        self.rows[C]["provider"] = "antigravity/claude-opus-5-5"
+        self.rows[C]["provider"] = "antigravity/gpt-6.3-astra"
         self.write()
         self.run_cli("register", ticket, C)
         self.rows[C]["provider"] = "codex/gpt-6.3-astra"
         self.tick(1800)
         self.assertEqual(self.state()["rounds"][ticket]["problem"], "provider")
+
+    def test_refuse_prohibited_persisted_routes_and_aliases(self):
+        for route, pool, provider in (("agy/claude", "3p", "antigravity/claude-opus-5-5"),
+                                      ("agy/gpt", "3p", "antigravity/gpt-claude"),
+                                      ("non-agy", "native", "forward/anthropic/claude"),
+                                      ("non-agy", "native", "claude/opus"),
+                                      ("codex", "native", "codex/auto")):
+            with self.subTest(provider=provider), self.assertRaises(wd.local.Refused):
+                wd.local.provider(dict(route=route, pool=pool), dict(provider=provider))
+
 
     def test_claim_serializes_ack(self):
         self.start()

@@ -13,8 +13,10 @@ from contextlib import contextmanager, suppress
 
 if __package__:
     from .dispatch import unique
+    from .review_evidence import family
 else:
     from dispatch import unique
+    from review_evidence import family
 
 
 class Refused(Exception):
@@ -271,9 +273,13 @@ def provider(job, row):
     require(isinstance(row.get("provider"), str), "provider")
     transport, _, model = row["provider"].partition("/")
     require(transport and model and model != "-", "provider")
-    if transport in ("antigravity", "agy"):
-        family = model.lower().split("-")[0]
-        require(job["route"] == "agy/" + family, "provider")
+    try:
+        group = family(row["provider"])
+    except ValueError:
+        raise Refused("provider") from None
+    if transport == "antigravity":
+        route = "agy/gemini" if group == "google" else "agy/gpt"
+        require(job["route"] == route, "provider")
     else:
         require(job["pool"] == "native" and job["route"] in (transport, "non-agy"), "provider")
 

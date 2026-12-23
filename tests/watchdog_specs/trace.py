@@ -44,11 +44,11 @@ def exercise(f, out):
 
     run("status")
     emit()
-    f.rows[C].update(provider="antigravity/claude-opus-5-5", status="idle")
+    f.rows[C].update(provider="antigravity/gpt-6.3-astra", status="idle")
     f.write()
     for outcome in ("queued", "ack", "stale_before", "stale_after", "unknown"):
         f.actor(P)
-        ticket = run("reserve", "agy/claude", "--notify")["round"]
+        ticket = run("reserve", "agy/gpt", "--notify")["round"]
         emit("Reserve")
         f.actor(Q)
         assert run("reserve", "agy/gpt", code=1)["blocked"] == "queue"
