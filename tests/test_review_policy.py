@@ -159,6 +159,46 @@ class RoleProjectionTests(ReviewFixture):
                 self.dispatch(reviewer, worker)
             self.assertNotIn(tuple(self.config[:-1]), self.reads)
 
+    def test_confirmed_reviewer_shortage_cannot_be_hidden_by_omitting_disclosure(self):
+        direct = "gemini/gemini-3.8-flash"
+        for worker, budgets in ((WORKER, (50, 0, 50, 0)), (direct, (0, 0, 50, 50))):
+            for other_worker_available in (False, True):
+                profiles = active_profiles()
+                if worker == WORKER or other_worker_available:
+                    role = 1 if worker == WORKER else 0
+                    profiles[role].update(provider="antigravity", model="gpt-lite")
+                if worker == direct or other_worker_available:
+                    profiles[2].update(provider="gemini", model="gemini-3.8-flash")
+                for notice in (False, True):
+                    self.projection(profiles=profiles, budgets=budgets)
+                    with self.subTest(worker=worker, alternative=other_worker_available, notice=notice):
+                        with self.assertRaisesRegex(flow.FlowError, "eligible review"):
+                            self.dispatch(worker, command="assign-worker", notice=notice)
+                        self.assertNotIn("degradations", self.st)
+                        self.assertEqual(self.reads.count(("usage", "--refresh")), 1)
+
+    def test_surviving_nonrole_route_is_not_a_verified_role_pair(self):
+        for budgets, weak in (((0, 0, 0, 50), "antigravity/gpt-lite"), ((0, 0, 50, 0), "gemini/gemini-3.8-flash"),
+                              ((None, 0, 0, 50), "antigravity/gpt-lite"), ((0, None, 50, 0), "gemini/gemini-3.8-flash")):
+            self.projection(budgets=budgets)
+            with self.subTest(budgets=budgets), self.assertRaises(flow.FlowError):
+                self.dispatch(weak, weak)
+            for notice in (True, False):
+                with self.assertRaises(flow.FlowError):
+                    self.dispatch(weak, command="assign-worker", notice=notice)
+            self.assertNotIn("degradations", self.st)
+            self.assertEqual(self.reads.count(tuple(self.config[:-1])), 1)
+        for budgets, reviewer, worker in (((50, 0, 0, 0), "codex/gpt-6.2-astra", WORKER),
+                                          ((0, 50, 0, 0), REVIEWER, "antigravity/gemini-4-carbon"),
+                                          ((50, 0, 0, None), "codex/gpt-6.2-astra", WORKER),
+                                          ((0, 50, None, 0), REVIEWER, "antigravity/gemini-4-carbon")):
+            self.projection(budgets=budgets)
+            self.assertTrue(self.dispatch(reviewer, worker))
+            self.assertEqual(self.reads.count(tuple(self.config[:-1])), 1)
+            self.projection(budgets=budgets, profiles=[])
+            with self.assertRaises(flow.FlowError):
+                self.dispatch(reviewer, worker)
+
     def test_partial_exhaustion_does_not_imply_role_eligibility(self):
         roles = active_profiles()
         altered = [roles[:-1], roles + roles[-1:]]
