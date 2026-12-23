@@ -238,14 +238,23 @@ def _pool(entry, prefix, now, ttl):
     deadlines = [_utc(reset) for reset in resets if reset is not None]
     if (now - _utc(observation["fetchedAt"])).total_seconds() > ttl or any(t <= now for t in deadlines):
         # An expired observation only requests a refresh. It can never authorize fallback.
-        return dict(source=observation["source"], state="unknown", expired=True,
-                    previous=observation["state"], fetchedAt=observation["fetchedAt"])
+        return dict(observation, state="unknown", expired=True, previous=observation["state"])
     return observation
 
 
 def confirms_pool(previous, current):
-    return (current.get("state") in ("available", "exhausted")
-            and _utc(current["fetchedAt"]) >= _utc(previous["fetchedAt"]))
+    """A newer sample must account for every still-binding zero in the same pool."""
+    if (current.get("state") not in ("available", "exhausted")
+            or current["source"] != previous["source"] or current["pool"] != previous["pool"]):
+        return False
+    before, after = _utc(previous["fetchedAt"]), _utc(current["fetchedAt"])
+    if after <= before:
+        return after == before and previous == current
+    # A scoped quota error names the whole pool. Window reports additionally
+    # identify each limit, so another positive (or zero) limit cannot replace it.
+    present = {w["id"] for w in current.get("windows", [])}
+    return all(w["id"] in present for w in previous.get("windows", [])
+               if w["remainingPct"] == 0 and _utc(w["resetsAt"]) > after)
 
 
 def _agy_openai(model):

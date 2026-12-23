@@ -91,11 +91,49 @@ class EvidenceTests(unittest.TestCase):
                   self.entry("antigravity", ("gemini-weekly", 40), ("3p-weekly", 30))]
         prior = dict(self.entry("codex", ("weekly", 50)),
                      fetchedAt=(self.now - timedelta(seconds=1)).isoformat())
-        for latest in ([cached[1]], [prior, cached[1]]):
+        conflicting = self.entry("codex", ("weekly", 50))
+        for latest in ([cached[1]], [prior, cached[1]], [conflicting, cached[1]]):
             client = SimpleNamespace(_review_catalog={"codex": {"gpt-test"}, "antigravity": {"gemini-test", "o9"}})
             client.read = lambda *args: latest if "--refresh" in args else cached
             with self.assertRaises(flow.FlowError):
                 flow.quota_snapshot(SimpleNamespace(dispatch_client=client), {})
+
+    def compare_reports(self, previous, current):
+        client = SimpleNamespace(_review_catalog={"codex": {"gpt-test"}})
+        client.read = lambda *args: [current if "--refresh" in args else previous]
+        return flow.quota_snapshot(SimpleNamespace(dispatch_client=client), {})["openai"]["state"]
+
+    def test_each_zero_window_must_be_rechecked_before_its_reset(self):
+        for age in (1, 300):
+            old = (self.now - timedelta(seconds=age)).isoformat()
+            previous = dict(self.entry("codex", ("weekly", 0), ("5h", 80)), fetchedAt=old)
+            for remaining in (50, 0):
+                with self.assertRaises(flow.FlowError):
+                    self.compare_reports(previous, self.entry("codex", ("5h", remaining)))
+            disabled = self.entry("codex", ("weekly", None), ("5h", 80))
+            disabled["report"]["windows"][0]["disabled"] = True
+            with self.assertRaises(flow.FlowError):
+                self.compare_reports(previous, disabled)
+            both = self.entry("codex", ("weekly", 50), ("5h", 80))
+            self.assertEqual(self.compare_reports(previous, both), "available")
+            previous["report"]["windows"][1]["remainingPct"] = 0
+            with self.assertRaises(flow.FlowError):
+                self.compare_reports(previous, self.entry("codex", ("weekly", 70)))
+            previous["report"]["windows"][1]["resetsAt"] = self.stamp
+            self.assertEqual(self.compare_reports(previous, self.entry("codex", ("weekly", 70))), "available")
+
+    def test_pool_error_requires_a_newer_verified_report_from_the_same_pool(self):
+        previous = self.entry("codex")
+        error = dict(code="quota_exhausted", pool="codex", resetsAt=self.future)
+        previous["report"] = dict(status="error", error=error)
+        self.assertEqual(self.compare_reports(previous, previous), "exhausted")
+        current = self.entry("codex", ("weekly", 80))
+        with self.assertRaises(flow.FlowError):
+            self.compare_reports(previous, current)
+        previous["fetchedAt"] = (self.now - timedelta(seconds=1)).isoformat()
+        self.assertEqual(self.compare_reports(previous, current), "available")
+        current["report"]["windows"].append(dict(id="5h", remainingPct=0, resetsAt=self.future))
+        self.assertEqual(self.compare_reports(previous, current), "exhausted")
 
     def test_only_fresh_explicit_scoped_reports(self):
         e = self.entry("codex", ("weekly", 0))
