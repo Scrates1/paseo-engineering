@@ -29,27 +29,38 @@
 
 仅需建议时给出建议即止。方案确定且获授权实施后才进入实施流程。新证据推翻结论时，由主会话重新判断。
 
----
+## 先判断风险，再选受管流程
+
+问答直接回答，只读调研按需取证。实施获授权后先核对在途任务，保留原门禁、作者和退回记录。按影响范围和可逆性分级，单行权限变动也进 L3。产品任务开工前选一项用户可见结果和一个负例，分别报告代码、合成验证、部署和实机验收。
+
+| 级别 | 适用范围 | 实施与验证 |
+| --- | --- | --- |
+| L1 日常 | 低风险、局部可逆的代码、文档、界面或测试 | 主会话记录起点 HEAD 和用户修改，原地编辑并按仓库要求验证。无需台账、派单、隔离树、选型或查询用量 |
+| L2 重要 | 风险明确为普通的跨模块逻辑、核心算法或业务流程 | 用 `triage --level L2 --gear 1 --risk ordinary --risk-reason <basis> --verify-cmd "<full suite>"` 锁定回归。主会话在隔离树实施，一名独立审查者复核每次修订，合入后全量复验 |
+| L3 高风险或不明 | 迁移、权限、跨界披露、全局配置、并发、有状态协议、破坏性改动、重大架构或改动校验机制 | `--level L3` 走 Gear 2 独立反证、对齐、双预审、隔离 Worker、双终审、无冲突串行合入和验收。需探索时先走 Gear 3 |
+
+升档先停写，按[升级说明](skills/paseo-engineering/SKILL.md#escalation)保护用户修改，从真实起点送审完整差异。单审已合入时 `DELIVERY_BLOCKED` 阻断原任务交付。无法无损分离或完整重审就保留现场并报告。L1 和跨台账连续性靠会话遵守，没有全局强制检查。
+
 
 ## 六大 Agent 角色职责与权限红线
 
-即使只做调研，也要登记本地 Explorer，记录结果或失败后按台账清理。`record-explore` 只记实际方案作者，单纯查证者不列为作者。默认给红队保留另一个模型家族。所有角色都要遵守[派单规则](skills/paseo-engineering/SKILL.md#dispatch-policy)。只有 Worker 编写业务代码。
+即使只做调研，也要登记本地 Explorer，记录结果或失败后按台账清理。`record-explore` 只记实际方案作者，单纯查证者不列为作者。默认给红队保留另一个模型家族。所有角色都要遵守[派单规则](skills/paseo-engineering/SKILL.md#dispatch-policy)。子会话中仅 Worker 可写业务代码。
 
 | 角色代号 | 核心功能（干什么） | 工作区与读写红线（严禁干什么） | 输入原件 → 交付产物 | 独立性要求 |
 | :--- | :--- | :--- | :--- | :--- |
-| **`Coordinator`<br>总诊协调官** *(主会话)* | 识别意图、对主工作区做状态快照（`MAIN_DIFF_HASH`）、驱动守门员 `scripts/flow.py` 并维护其磁盘 `state.json` + `status.md` 账本、切分 Paseo 受管 worktree、派发与回收 Paseo 子会话、执行**无冲突**串行合入并重跑集成验证 | 主工作区只读锚定与无冲突合入；**严禁直接编写业务代码或亲手解合并冲突** | 用户诉求 → 角色派单指令、合入代码与最终验证报告 | 当前主会话模型 |
+| **`Coordinator`<br>总诊协调官** *(主会话)* | 识别意图、对主工作区做状态快照（`MAIN_DIFF_HASH`）、驱动守门员 `scripts/flow.py` 并维护其磁盘 `state.json` + `status.md` 账本、切分 Paseo 受管 worktree、派发与回收 Paseo 子会话、执行**无冲突**串行合入并重跑集成验证 | L1 原地编辑，L2 仅写隔离树，L3 只协调实施。不手工解合并冲突 | 用户诉求 → 角色派单指令、合入代码与最终验证报告 | 当前主会话模型 |
 | **`[Triage]`<br>本质分流官** | 顺因果链从**症状点 `X`** 逆向追到**不变量首次破坏源头 `Y`**，全仓普查同源漏点，拆分复合问题，定档并指定专项卡 | **只读约束**（提示词+`MAIN_DIFF_HASH` 双重核验；禁改代码、禁在主目录跑产生副产物的构建） | 报错栈/日志/现象 → **《本质诊断与派单卡》**（含禁贴膏药红线） | 主会话 |
 | **`[Explorer]`**<br>正交探路与调研员 | 查资料或对照源码。Gear 2 比较局部渐进、结构重构和边界外移三种方案，Gear 3 对照外部路线与内部真实样本。 | **只读约束** | 调研问题 → 证据或候选方案 | 主会话或受委派的 Explorer |
 | **`[Red-Team]`<br>独立红队证伪官** | 对照最新源码/字节码专门**证伪候选方案**（查主干重复、搜隐藏绕过入口、算端到端真上限），或对真实硬样本做**事前验尸** | **只读约束** | 候选方案 + 原始代码路径 → 可构造反例清单与淘汰裁决 | **必须独立于所有实际设计作者** |
 | **`[Worker]`<br>隔离执行员** | `1 Worker = 1 独立分支 = 1 独立 Worktree`；首步先动态实证根因假设（**推翻假设有权带数据退单重诊**），再完成源头修复 + 反例单测（或轻量 PoC 探针）并在隔离分支完成提交 | **仅限在受管 worktree（`--workspace <id> --cwd <wt>`）与隔离本地包缓存内读写**；禁碰主工作区、禁写全局缓存、禁 `git push` | 派单卡 + 独立 worktree → 干净的隔离分支提交（commits）、反例测试与原始日志 | 按任务复杂度选强编码 / 强推理模型 |
-| **`[Reviewer]`<br>双视角独立审查与审计官** | 负责方案双预审、对隔离分支已提交 `git diff <SLICE_BASE>...HEAD` 做双后审（*视角 A 审语义/并发/退化守恒 · 视角 B 审反例覆盖/产物纯净度*）及探针/基准原始数据强制终审 | **只读约束**（提示词+主工作区/隔离树双快照核验；直接读取隔离分支原件、diff 与日志，禁听摘要） | 已提交分支 diff + 原始测试/基准日志 → `PASS` 或附反例证据的 `BLOCKING` | **必须独立于所有参与实现的会话** |
+| **`[Reviewer]`<br>双视角独立审查与审计官** | L2 单审，L3 负责方案双预审、对隔离分支已提交 `git diff <SLICE_BASE>...HEAD` 做双后审（*视角 A 审语义/并发/退化守恒 · 视角 B 审反例覆盖/产物纯净度*）及探针/基准原始数据强制终审 | **只读约束**（提示词+主工作区/隔离树双快照核验；直接读取隔离分支原件、diff 与日志，禁听摘要） | 已提交分支 diff + 原始测试/基准日志 → `PASS` 或附反例证据的 `BLOCKING` | **必须独立于所有参与实现的会话** |
 
 ### 各角色在三档执行流中的出场配合表
 
 | 档位 | 命中的问题本质 | 出场的 Paseo 角色与协同拓扑 | 人工停顿次数 |
 | :--- | :--- | :--- | :---: |
-| **Gear 1 · 源头快修** | 根因唯一明确、无多路线架构取舍 | 协调官 → `1 个隔离 [Worker]` → `1 个独立 [Reviewer]` → 无冲突串行合入 | **`0` 次** *(2 轮未清零或现跨层耦合自动熔断升入 Gear 2)* |
-| **Gear 2 · 深度攻坚 (`1 → N`)** | 隐蔽性能瓶颈、系统性漏误报、跨模块或跨上游二方库权衡 | 协调官比较三种方案 → `独立 [Red-Team]` → **[拍板]** → `2 个预审 [Reviewer]` → `1–2 个隔离 [Worker]` → `2 个独立后审 [Reviewer]`（+ 数据审计）→ 无冲突串行合入 | **`1` 次** *(在幸存方案对比表处拍板)* |
+| **Gear 1** | L2 或普通风险兼容入口 | 隔离主会话作者（兼容入口为独立 Worker）→ 一名独立 Reviewer → 无冲突合入 | 0 次，连续两轮未解决则升档 |
+| **Gear 2 · 深度攻坚 (`1 → N`)** | 隐蔽性能瓶颈、系统性漏误报、高风险跨模块或上游权衡 | 协调官比较三种方案 → `独立 [Red-Team]` → **[拍板]** → `2 个预审 [Reviewer]` → `1–2 个隔离 [Worker]` → `2 个独立后审 [Reviewer]`（+ 数据审计）→ 无冲突串行合入 | **`1` 次** *(在幸存方案对比表处拍板)* |
 | **Gear 3 · 探索立项 (`0 → 1`)** | 现有体系空白、技术路线未定、需验证核心假设 | 协调官对照内外证据 → `独立 [Red-Team]` → **[停顿 1]** → `隔离 [Worker-Spike]` + `独立 [Reviewer-Audit]` → **[停顿 2：Go / Pivot / Kill]** *(Go 后丢弃草稿探针并转入 Gear 2 后半段)* | **`2` 次** *(定 PoC 契约 & Go/Kill 裁决)* |
 
 ---
@@ -75,16 +86,16 @@
 | 5 | **带病 / 有冲突合入，或合并 `spike` / `probe` 分支** | `integrate` 要求 `kind == production`、`REVIEW_PASSED`、`0` 个未决 blocker 且有固定 `approved_head_sha`，先试合并，冲突则中止为 `NEEDS_REBASE`。 |
 | 6 | **篡改已冻结的压测/规约考卷，或拿脏目录/旧日志充数** | `lock-harness` 锁定隔离树内 `bench/`、`specs/` 与 `autoresearch.json` 的 SHA-256 清单，并将内层 `record-cycle` 多轮试错与外层 2 轮封顶解耦；`enter-review` 与 `integrate` 硬拦截任何考卷字节改动，且强制要求绑定当前 `HEAD` 的干净树（`git_dirty == false`）通过凭据。 |
 
-逃生口始终有界：`--re-triage` 是合规改道方式；`--user-override "<理由>"` 只能跳过**工作流顺序 / 路由**，永远不能绕过派单资格规则、干净已提交审批规则、`spike`/`probe` 不可合入或无冲突合入。
+L2 和 L3 禁用 `--user-override`。仅兼容流程可按授权跳过路由顺序，保留全部身份、审查、测试、合入和验收门禁。
 
 ---
 
 ## 守门员驱动的生命周期与原生 Worktree 隔离
 
-所有涉及代码改动的档位均遵循统一的五步协议，每个关键节点都经 `scripts/flow.py` 过闸——即使候选方案最终被证伪撤回，主工作区和全局依赖缓存（如 `~/.m2`、虚拟环境）也始终保持原状零污染：
+受管任务按以下五步通过 `scripts/flow.py`。L2 跳过子 Worker 创建与登记，直接用主会话真实 UUID 和模型执行 `assign-worker`，按原有权限写入隔离树。
 
 1. **快照与隔离**：`init` → `triage` →（Gear 2：`record-explore` → `record-redteam` → `align` → `record-prereview`；Gear 3：`record-explore` → `record-redteam` → `align --spike-hypothesis ... --spike-samples ... --go-criteria ...`，通过后直达 `EXECUTION_READY`，**无需** `record-prereview`）→ `isolate` 基于明确的 `BASE_SHA` 创建 Paseo 原生受管 worktree（Gear 3 使用 `isolate --kind spike`）。
-2. **派发**：`paseo run --workspace <workspaceId> --cwd <wt> ...` 携带创建标签 → `register-agent` → `assign-worker --slice <id> --model <provider/model> --agent-id <uuid>` → 下发实施任务。
+2. **子 Worker 派发**：`paseo run --workspace <workspaceId> --cwd <wt> ...` 携带创建标签 → `register-agent` → `assign-worker --slice <id> --model <provider/model> --agent-id <uuid>` → 下发实施任务。
 3. **实现与提交**：先实证根因假设 → 在源头 `Y` 修复 → 反例测试 → 干净提交（`record-verify-fail` 记账失败轮次）。
 4. **独立审查**：`register-agent` → `enter-review --slice <id> --reviewer-model <provider/model> --reviewer-agent-id <uuid>`（资格及干净提交检查）→ `record-review`（Gear 2：视角 `A` 与 `B` 在同一 `wt_head_sha` 上），上限 2 轮。
 5. **合入或丢弃**：`integrate` / `mark-rebased` → `verify-integration`（归档 workspace、删除临时分支）· `decide-spike` · `discard-slice`。
@@ -92,7 +103,7 @@
 ```mermaid
 sequenceDiagram
     actor User as 用户
-    participant Coord as Coordinator（主工作区只读锚点）
+    participant Coord as Coordinator（主会话）
     participant Gate as 守门员（scripts/flow.py）
     participant Explorer as [Explorer]
     participant Red as [Red-Team]
@@ -112,6 +123,9 @@ sequenceDiagram
         Coord-->>User: 返回建议
     end
     Note over Coord: 仅在获授权实施后继续
+    break L1 日常
+        Coord->>Coord: 核对起点，原地修改验证
+    end
     Coord->>Gate: 按需 init + triage（症状点 X、源头 Y、档位、风险和依据）
     opt Gear 2 或 Gear 3
         Coord->>Gate: record-explore（实际方案作者）
@@ -125,19 +139,28 @@ sequenceDiagram
     end
     Coord->>Gate: isolate --slice --branch（paseo workspace create，基于 BASE_SHA branch-off）
     Gate-->>Coord: workspaceId + 受管 worktree 的 cwd
-    Coord->>Worker: 带标签绑定工作区与工作树，仅确认就绪
-    Coord->>Gate: register-agent + assign-worker（核验会话和资格）
-    Coord->>Worker: 派单卡 + 专项纪律卡
-    Worker->>Worker: 1. 先动态实证根因假设（不成立则带数据退单重诊）<br/>2. 在源头 Y 实现 + 反例单测 + 干净 git commit
-    Worker-->>Coord: 已提交隔离分支 + 原始测试日志
+    alt L2
+        Coord->>Gate: assign-worker 绑定主会话
+        Coord->>Coord: 隔离实施，测试并提交
+    else 独立 Worker
+        Coord->>Worker: 带标签绑定工作区与工作树，仅确认就绪
+        Coord->>Gate: register-agent + assign-worker（核验会话和资格）
+        Coord->>Worker: 派单卡 + 专项纪律卡
+        Worker->>Worker: 1. 先动态实证根因假设（不成立则带数据退单重诊）<br/>2. 在源头 Y 实现 + 反例单测 + 干净 git commit
+        Worker-->>Coord: 已提交隔离分支 + 原始测试日志
+    end
     Coord->>Gate: 登记独立审查人并 enter-review（资格、干净已提交、主工作区快照未变）
     Gate-->>Coord: 通过，已记录 wt_head_sha
     Coord->>Rev: 审查原始 git diff SLICE_BASE...HEAD + 中立问题
     loop 直至 0 BLOCKING（上限 2 轮；Gear 1 未过一律自动升入 Gear 2）
         Rev-->>Coord: BLOCKING + 具体可构造反例
         Coord->>Gate: record-review BLOCKING（轮次计数 +1）
-        Coord->>Worker: 在受管 worktree 修复提交并重跑测试
-        Worker-->>Coord: 更新后的分支提交与原始日志
+        alt L2
+            Coord->>Coord: 隔离修订提交并复验
+        else 独立 Worker
+            Coord->>Worker: 在受管 worktree 修复提交并重跑测试
+            Worker-->>Coord: 更新后的分支提交与原始日志
+        end
         Coord->>Gate: enter-review（必须是新的 HEAD）
     end
     Rev-->>Coord: PASS（Gear 2：视角 A 与 B 在同一 wt_head_sha 上）
@@ -238,7 +261,7 @@ python3 scripts/install.py --lang zh-CN --skills repo-hardening,oss-showcase,rel
 
 在 Fleet 的角色页新增或复制一份配置来使用新模型。把配置加入相应职责的候选列表，调整优先级后发布并同步。协调、分诊、探索、反证、开发、审查六类职责可以复用原有的八份配置。[role-routes.json](skills/paseo-engineering/role-routes.json) 按优先级记录配置 ID，界面展示排序不影响选型。各设备使用本机覆盖后的实际 provider/model、模式和推理强度。独立安装可先修改源文件中的候选顺序。`--check` 和 `--prompt-only` 都核验四个入口，保留 Fleet 已安装的候选顺序。
 
-派单前，在已安装的技能目录运行[候选选择程序](skills/paseo-engineering/references/child-ledger.md#role-selection)。先用 `python3 -B scripts/select_roles.py --role worker --json` 选择开发与审查组合。为 `reviewer` 和 `redteam` 选型时加上 `--counterpart provider/model`，分别传入实际开发者和设计者的路线。优先寻找可行的跨族组合，其次按 Worker 和 Reviewer 各自的候选顺序选择。若首选开发者无法匹配跨族审查员，而第二位可以，就选第二位。
+仅在派子会话前，在已安装的技能目录运行[候选选择程序](skills/paseo-engineering/references/child-ledger.md#role-selection)。L2 直接为 reviewer 选型，传主会话实际作者路线。委派实施时先用 `python3 -B scripts/select_roles.py --role worker --json` 选择开发与审查组合。为 `reviewer` 和 `redteam` 选型时加上 `--counterpart provider/model`，分别传入实际开发者和设计者的路线。优先寻找可行的跨族组合，其次按 Worker 和 Reviewer 各自的候选顺序选择。若首选开发者无法匹配跨族审查员，而第二位可以，就选第二位。
 
 返回 `selected` 时自动采用选中的配置创建新会话。若模式尚未核实，先通过 MCP 确认准确的模式 ID。不得提高权限，实质工作前必须登记。返回 `wait` 时等待，查看 `reason` 和 `skipped` 了解原因。复用 CLI 的批量读数，仅用 `list_profiles` 等 MCP 工具补查缺项，不发推理探针。选型结果不授予派单权限，也不会改变已有会话的身份。
 
@@ -250,7 +273,7 @@ python3 scripts/install.py --lang zh-CN --skills repo-hardening,oss-showcase,rel
 
 每次降级派单前向用户披露原因、风险、额度池、来源、证据时间、过期或重置时间以及会话和模型。用 `--disclosure "<披露内容>"` 传入[对应检查点](skills/paseo-engineering/SKILL.md#dispatch-policy)，写进台账和最终报告。重试或条件变化时重新核验，额度恢复后回归跨族。
 
-独立安装用 `python3 -B scripts/install.py --lang zh-CN --dry-run` 预览，去掉 `--dry-run` 应用，再执行 `python3 -B scripts/install.py --lang zh-CN --check` 自检。各步保持相同语言和目录参数。Fleet 用户先在主控机预览并应用经审查的共享包。安装器保留 Fleet 管理的技能和角色。若还使用工程提示块，运行 `python3 -B scripts/install.py --lang zh-CN --prompt-only` 后执行 `--check`。在 Fleet 另行核对共享提示和个人覆盖，确保两处版本兼容。如已延迟重载，执行 `paseo reload` 并新建会话验证。支持恢复的 Codex 会话可在空闲后执行 `paseo agent reload <id>`，下一轮核对新规则。带 v1 派单标记的台账重新核验后可接续，无标记的旧台账不自动取得例外。回滚时通过原渠道应用保存的旧版本，只按备份恢复未被后来改动的受影响配置，重载并复查。不要直接修改版本化发布目录。
+独立安装用 `python3 -B scripts/install.py --lang zh-CN --dry-run` 预览，去掉 `--dry-run` 应用，再执行 `python3 -B scripts/install.py --lang zh-CN --check` 自检。各步保持相同语言和目录参数。Fleet 用户先在主控机预览并应用经审查的共享包。安装器保留 Fleet 管理的技能和角色。若还使用工程提示块，运行 `python3 -B scripts/install.py --lang zh-CN --prompt-only` 后执行 `--check`。在 Fleet 另行核对共享提示和个人覆盖，确保两处版本兼容。如已延迟重载，执行 `paseo reload` 并新建会话验证。支持恢复的 Codex 会话可在空闲后执行 `paseo agent reload <id>`，下一轮核对新规则。带 v1 派单标记的台账重新核验后可接续，无标记的旧台账不自动取得例外。回滚时通过原渠道应用保存的旧版本，只按备份恢复未被后来改动的受影响配置，重载并复查。不要直接修改版本化发布目录。 安装和自检会拒绝残缺、重叠或过期的共享提示。保留用户内容，先修复受管来源。
 
 ---
 

@@ -13,7 +13,7 @@ Manage six duty lists on Fleet’s Roles page. Add or duplicate a profile to con
 | Worker | `worker` | `paseo_eng_worker_codex`, `paseo_eng_worker_gemini` |
 | Reviewer | `reviewer` | `paseo_eng_reviewer_gemini`, `paseo_eng_reviewer_codex` |
 
-Run the selector on the target host before assigning substantive work. The commands below are relative to the installed skill directory. Substitute the exact verified provider/model of the counterpart. For an existing primary session, preserve its identity. Do not create a replacement to change its model.
+L1 skips selection and usage reads. For L2 skip Worker creation and registration. Use the verified primary author as the Reviewer counterpart and record the primary through [assignment](../SKILL.md#43-the-five-steps). For child roles run the selector on the target host before assigning substantive work. The commands below are relative to the installed skill directory. Substitute the exact verified provider/model of the counterpart. For an existing primary session, preserve its identity. Do not create a replacement to change its model.
 
 ```sh
 python3 -B scripts/select_roles.py --role worker --json

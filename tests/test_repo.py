@@ -303,7 +303,7 @@ class RepoValidationTest(unittest.TestCase):
                     "version": 1,
                     "daemon": {
                         "listen": "127.0.0.1:6767",
-                        "appendSystemPrompt": "<!-- paseo-engineering:start -->\nbroken unclosed\n<!-- paseo-shared:start -->\nexisting shared rule\n<!-- paseo-shared:end -->",
+                        "appendSystemPrompt": "<!-- paseo-engineering:start -->\nold\n<!-- paseo-engineering:end -->\n<!-- paseo-shared:start -->\nexisting shared rule\n<!-- paseo-shared:end -->",
                         "agentProfiles": [
                             {"id": "paseo_eng_redteam_claude", "provider": "antigravity", "model": "claude-opus-5-5"},
                             {"id": "paseo_eng_worker_claude", "provider": "antigravity", "model": "claude-opus-5-5"},
@@ -530,6 +530,51 @@ class RepoValidationTest(unittest.TestCase):
                 (state / "installed.json").write_text('{"skills": null}')
                 self.assertEqual(1, install.main(args))
                 self.assertEqual(installed, cfg.read_bytes())
+
+    def test_risk_prompt_conflicts_and_install_order(self):
+        for lang, suffix, ban in (("en", "", "The Coordinator never writes production code."),
+                                  ("zh-CN", ".zh-CN", "协调官严禁写业务代码或手工解冲突。")):
+            manifest = json.loads((REPO_ROOT / f"profiles{suffix}.json").read_bytes())
+            body = manifest["append_system_prompt"].replace("{{SKILL_PATH:paseo-engineering}}",
+                                                            "bundle/skills/paseo-engineering/SKILL.md")
+            shared = f"<!-- paseo-shared:start -->\n{body}\nOther skill.\n<!-- paseo-shared:end -->"
+            for first in (True, False):
+                with self.subTest(lang=lang, shared_first=first), tempfile.TemporaryDirectory() as tmp:
+                    home = Path(tmp).resolve()
+                    cfg = home / ".paseo" / "config.json"
+                    cfg.parent.mkdir()
+                    args = ["--lang", lang, "--home", str(home), "--no-reload", "--skills", "paseo-engineering"]
+                    custom = "Personal instructions."
+                    bad = [install.BLOCK_START + ban, ban + install.BLOCK_END,
+                           "<!-- paseo-engineering:star -->" + ban + install.BLOCK_END,
+                           "<!-- paseo-shared:start -->" + ban,
+                           shared.replace(body, "old/paseo-engineering/SKILL.md review-policy.json "
+                                          "role-routes.json select_roles.py"),
+                           shared.replace("L1", "old"), shared.replace("Other skill.", ban),
+                           install.BLOCK_START + shared + install.BLOCK_END, ban]
+                    for text in bad:
+                        initial = json.dumps({"daemon": {"appendSystemPrompt": custom + text}}).encode()
+                        cfg.write_bytes(initial)
+                        self.assertEqual(install.main(args), 1)
+                        self.assertEqual(cfg.read_bytes(), initial)
+                        self.assertFalse((cfg.parent / "skills").exists())
+                    cfg.write_text(json.dumps({"daemon": {"appendSystemPrompt": custom + (shared if first else "")}}))
+                    self.assertEqual(install.main(args), 0)
+                    data = json.loads(cfg.read_bytes())
+                    if not first:
+                        data["daemon"]["appendSystemPrompt"] += shared
+                        cfg.write_text(json.dumps(data))
+                    self.assertEqual(install.main(args), 0)
+                    self.assertEqual(install.main(args + ["--check"]), 0)
+                    prompt = data["daemon"]["appendSystemPrompt"]
+                    self.assertIn(custom, prompt)
+                    for text in bad:
+                        data["daemon"]["appendSystemPrompt"] = prompt + text
+                        conflict = json.dumps(data).encode()
+                        cfg.write_bytes(conflict)
+                        for option in ("--check", "--prompt-only"):
+                            self.assertEqual(install.main(args + [option]), 1)
+                            self.assertEqual(cfg.read_bytes(), conflict)
 
     def test_engineering_prompt_dedup_and_nested_block_protection(self) -> None:
         old = f"{install.BLOCK_START}old{install.BLOCK_END}"

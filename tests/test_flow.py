@@ -294,7 +294,7 @@ class FlowTestBase(unittest.TestCase):
     def gear1_ready(self, slices="main-fix"):
         self.flow("init", "--repo", str(self.repo))
         self.flow("triage", "--symptom", "api returns 41", "--root", "answer() constant", "--gear", "1",
-                  "--slices", slices)
+                  "--risk", "ordinary", "--risk-reason", "local output", "--slices", slices)
 
     def implement(self, sid, branch, worker=WORKER, rel="app.py", content=None, backend="paseo"):
         self.flow("isolate", "--slice", sid, "--branch", branch, "--backend", backend)
@@ -306,7 +306,7 @@ class FlowTestBase(unittest.TestCase):
 
     def use_legacy_ledger(self):
         old = self.state()
-        del old["review_policy"], old["rejected_heads"], old["dispatch_policy"]
+        del old["review_policy"], old["rejected_heads"], old["dispatch_policy"], old["level"]
         flow.write_private(self.run_dir / "state.json", json.dumps(old))
 
     def gear2_ready(self, slices="a,b", *, legacy=False):
@@ -878,7 +878,8 @@ class GearOneFlowTest(FlowTestBase):
         self.reject("init", "--repo", str(self.repo), contains="already exists")
         self.reject("triage", "--symptom", " ", "--root", "x", "--gear", "1")
         self.reject("triage", "--symptom", "same", "--root", "same", "--gear", "1", contains="same-site")
-        self.flow("triage", "--symptom", "same", "--root", "same", "--gear", "1", "--same-site-justified", "config typo")
+        self.flow("triage", "--symptom", "same", "--root", "same", "--gear", "1", "--same-site-justified", "config typo",
+                  "--risk", "ordinary", "--risk-reason", "typo")
         self.reject("triage", "--symptom", "a", "--root", "b", "--gear", "2", contains="--re-triage")
         self.reject("init", "--repo", str(self.repo), glob=["--run-dir", str(self.repo / "inner")])
 
@@ -1503,7 +1504,7 @@ class GearTwoFlowTest(FlowTestBase):
 
     def test_user_override_only_bypasses_routing(self) -> None:
         self.flow("init", "--repo", str(self.repo))
-        self.flow("triage", "--symptom", "s", "--root", "r", "--gear", "2")
+        self.flow("triage", "--symptom", "s", "--root", "r", "--gear", "2", "--risk", "ordinary", "--risk-reason", "output only")
         self.reject("isolate", "--slice", "a", "--branch", "feat/a")
         self.reject("isolate", "--slice", "a", "--branch", "feat/a", "--user-override", "   ")
         self.flow("isolate", "--slice", "a", "--branch", "feat/a", "--user-override", "user said run directly")
@@ -1877,7 +1878,7 @@ class PostReviewHardeningTest(FlowTestBase):
 
     def test_user_override_ledger_cannot_bypass_physical_gates(self) -> None:
         self.flow("init", "--repo", str(self.repo))
-        self.flow("triage", "--symptom", "s", "--root", "r", "--gear", "2")
+        self.flow("triage", "--symptom", "s", "--root", "r", "--gear", "2", "--risk", "ordinary", "--risk-reason", "output only")
         self.flow("isolate", "--slice", "a", "--branch", "feat/a", "--user-override", "user said run directly")
         self.flow("assign-worker", "--slice", "a", "--model", WORKER)
         self.commit(self.wt("a"), "app.py", "def answer():\n    return 42\n")
@@ -1905,7 +1906,7 @@ class PostReviewHardeningTest(FlowTestBase):
 
         self.run_dir = self.tmp / "run-spike"
         self.flow("init", "--repo", str(self.repo))
-        self.flow("triage", "--symptom", "s", "--root", "r", "--gear", "3")
+        self.flow("triage", "--symptom", "s", "--root", "r", "--gear", "3", "--risk", "ordinary", "--risk-reason", "output only")
         self.flow("record-explore", "--author-models", WORKER, "--summary", "recon")
         self.flow("align", "--slices", "a", "--spike-hypothesis", "h", "--spike-samples", "s", "--go-criteria", "g",
                   "--user-override", "skip premortem per user")
@@ -2078,7 +2079,8 @@ class CrossPlatformAndSecurityHardeningTest(FlowTestBase):
         saved_status = status_path.read_bytes()
         status_path.unlink()
         self.symlink_or_skip(victim, status_path)
-        self.reject("triage", "--symptom", "s", "--root", "r", "--gear", "1", contains="symlink")
+        self.reject("triage", "--symptom", "s", "--root", "r", "--gear", "1",
+                    "--risk", "ordinary", "--risk-reason", "local output", contains="symlink")
         self.assertEqual(victim.read_text(encoding="utf-8"), "untouched\n")
         status_path.unlink()
         status_path.write_bytes(saved_status)
@@ -2194,7 +2196,7 @@ class CrossPlatformAndSecurityHardeningTest(FlowTestBase):
         summary = "根因修复：消除 Windows cp1252 控制台编码崩溃"
         self.flow("init", "--repo", str(cjk_repo))
         self.flow("triage", "--symptom", "中文摘要输出失败", "--root", "标准输出未配置 UTF-8",
-                  "--gear", "1", "--slices", "cjk-fix", "--summary", summary)
+                  "--gear", "1", "--risk", "ordinary", "--risk-reason", "local output", "--slices", "cjk-fix", "--summary", summary)
         self.flow("isolate", "--slice", "cjk-fix", "--branch", "fix/中文分支",
                   "--backend", "git", "--worktree-dir", str(cjk_wt))
         self.assertEqual(self.state()["triage"]["summary"], summary)

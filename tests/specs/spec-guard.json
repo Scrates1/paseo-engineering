@@ -27,6 +27,20 @@
       "config": "tests/specs/ReviewLiveness.cfg",
       "mode": "liveness",
       "minDistinctStates": 60
+    },
+    {
+      "label": "Risk",
+      "spec": "tests/specs/Risk.tla",
+      "config": "tests/specs/Risk.cfg",
+      "mode": "safety",
+      "minDistinctStates": 12
+    },
+    {
+      "label": "RiskLiveness",
+      "spec": "tests/specs/Risk.tla",
+      "config": "tests/specs/RiskLiveness.cfg",
+      "mode": "liveness",
+      "minDistinctStates": 12
     }
   ],
   "brokenMutations": [
@@ -149,6 +163,46 @@
       "expectedExitCode": 12,
       "expectedStatus": "invariant",
       "expectedProperty": "Approved"
+    },
+    {
+      "label": "RiskBrokenAuthor",
+      "spec": "tests/specs/Risk.tla",
+      "config": "tests/specs/RiskBrokenAuthor.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "BoundAuthor"
+    },
+    {
+      "label": "RiskBrokenReview",
+      "spec": "tests/specs/Risk.tla",
+      "config": "tests/specs/RiskBrokenReview.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "Independent"
+    },
+    {
+      "label": "RiskBrokenFloor",
+      "spec": "tests/specs/Risk.tla",
+      "config": "tests/specs/RiskBrokenFloor.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "Protected"
+    },
+    {
+      "label": "RiskBrokenSeal",
+      "spec": "tests/specs/Risk.tla",
+      "config": "tests/specs/RiskBrokenSeal.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "Protected"
+    },
+    {
+      "label": "RiskBrokenVersion",
+      "spec": "tests/specs/Risk.tla",
+      "config": "tests/specs/RiskBrokenVersion.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "Signed"
     }
   ],
   "traces": [
@@ -197,6 +251,45 @@
         "Recover",
         "Reopen",
         "Merge"
+      ]
+    },
+    {
+      "label": "Primary author verify",
+      "spec": "tests/specs/Risk.tla",
+      "config": "tests/specs/Risk.cfg",
+      "producerCmd": "python -B tests/trace_risk.py verify",
+      "requiredActions": [
+        "Bind",
+        "Open",
+        "Approve",
+        "Revise",
+        "Merge",
+        "Verify"
+      ]
+    },
+    {
+      "label": "Primary author early",
+      "spec": "tests/specs/Risk.tla",
+      "config": "tests/specs/Risk.cfg",
+      "producerCmd": "python -B tests/trace_risk.py early",
+      "requiredActions": [
+        "Bind",
+        "Open",
+        "Approve",
+        "Escalate"
+      ]
+    },
+    {
+      "label": "Primary author late",
+      "spec": "tests/specs/Risk.tla",
+      "config": "tests/specs/Risk.cfg",
+      "producerCmd": "python -B tests/trace_risk.py late",
+      "requiredActions": [
+        "Bind",
+        "Open",
+        "Approve",
+        "Merge",
+        "Seal"
       ]
     }
   ]

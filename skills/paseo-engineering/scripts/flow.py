@@ -742,6 +742,8 @@ def invalidate_credentials(st: Dict[str, Any], reason: str) -> None:
 
 
 def escalate_to_gear2(st: Dict[str, Any], sl: Dict[str, Any], reason: str) -> None:
+    block_single_review(st, reason)
+    st["level"] = "L3"
     invalidate_credentials(st, f"superseded by Gear 1 -> Gear 2 escalation ({reason})")
     sl["capped"] = True
     set_slice_state(sl, "MUST_ESCALATE_GEAR2", reason)
@@ -785,6 +787,13 @@ def dispatch_client(ctx, st):
 
 def check_dispatch(st, agent_id, role, sl=None):
     aid = non_empty(agent_id, "registered agent ID")
+    if role == "Worker" and st.get("level") == "L2":
+        if (aid != st.get("coordinator_id") or os.environ.get("PASEO_PARENT_AGENT_ID")
+                or st["gear"] != 1 or st["state"] != "EXECUTION_READY" or not st.get("verification_plan")
+                or st.get("risk", {}).get("level") != "ordinary" or not sl or sl["kind"] != "production"
+                or sl["epoch"] != st["alignment_epoch"] or sl["id"] not in st["aligned_slices"]):
+            raise FlowError("L2 requires the actual primary session on this isolated production slice")
+        return None
     if role == "Explorer" and aid == st.get("coordinator_id"):
         return None
     record = st.get("agents", {}).get(aid)
@@ -801,7 +810,10 @@ def participant(ctx, st, agent_id, role, model, *, sl=None):
     if record and record.get("registered_model", model) != model:
         raise FlowError("model differs from registered route")
     client = dispatch_client(ctx, st)
-    return evidence.identity(client, agent_id.strip(), record)
+    actual = evidence.identity(client, agent_id.strip(), record)
+    if role == "Worker" and record is None:
+        evidence.verified_model(client, model)
+    return actual
 
 
 def dispatch_family(model):
@@ -809,6 +821,15 @@ def dispatch_family(model):
         return evidence.family(model)
     except ValueError as exc:
         raise FlowError(f"HARD GATE #2: ineligible provider/model ({exc})") from None
+
+
+def participant_entry(st, actual, role):
+    entry = dict(actual, role=role)
+    if role == "Explorer" and actual["agent_id"] == st.get("coordinator_id"):
+        previous = st.get("participants", {}).get(actual["agent_id"])
+        if previous == dict(actual, role="PrimaryAuthor"):
+            return previous
+    return entry
 
 
 def actor(ctx, st, aid, role, model, *, sl=None):
@@ -822,7 +843,11 @@ def actor(ctx, st, aid, role, model, *, sl=None):
             or actual["family"] != family or (aid and actual["agent_id"] != aid.strip())):
         raise FlowError("agent identity, declared model or live session mismatch")
     people = st.setdefault("participants", {})
-    entry = dict(actual, role=role)
+    # The same primary can later contribute design evidence under L3.
+    # Never change its recorded implementation role or admit a reviewer alias.
+    if role == "Worker" and st.get("level") == "L2":
+        role = "PrimaryAuthor"
+    entry = participant_entry(st, actual, role)
     if any(x["session"] == actual["session"] and x != entry for x in people.values()):
         raise FlowError("independent runtime sessions required; role or agent alias conflict")
     if people.setdefault(actual["agent_id"], entry) != entry:
@@ -1024,6 +1049,8 @@ def cmd_register_agent(ctx, st, a):
     if a.agent_id in st.get("unregistered_ids", {}):
         raise FlowError("register before assigning the agent to a checkpoint")
     sl = get_slice(st, validate_id(a.slice)) if a.slice else None
+    if a.role == "Worker" and st.get("level") == "L2":
+        raise FlowError("L2 has no child Worker")
     if a.role == "Worker" and not sl:
         raise FlowError("Worker requires --slice")
     if sl and (sl["state"] in TERMINAL_SLICE_STATES or sl["state"] == "SUPERSEDED"
@@ -1353,6 +1380,7 @@ def cmd_init(ctx: Ctx, args: argparse.Namespace) -> Dict[str, Any]:
     snap = compute_repo_snapshot(repo_root)
     st: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
+        "level": "pending",
         "run_dir": str(ctx.run_dir),
         "task_token": str(uuid.uuid4()),
         "coordinator_id": os.environ.get("PASEO_AGENT_ID"),
@@ -1382,6 +1410,49 @@ def cmd_init(ctx: Ctx, args: argparse.Namespace) -> Dict[str, Any]:
     return st
 
 
+def guard_delivery(st, args):
+    # Never let a later slice or a retry of cleanup complete a single-reviewed
+    # delivery after escalation. Preserve the original ledger and checkouts.
+    if st["state"] == "DELIVERY_BLOCKED":
+        raise FlowError("delivery blocked; preserve evidence and rebuild the full task from initial_base_sha under L3")
+    if args.command != "triage" or not args.re_triage or st["state"] == "COMPLETED":
+        return
+    leaving_primary = st.get("level") == "L2" and args.gear != 1
+    if args.risk != "ordinary" or args.level == "L3" or leaving_primary:
+        block_single_review(st, args.risk_reason or "risk escalation", args.risk)
+
+
+def block_single_review(st, reason, risk="unknown"):
+    if any(s["state"] == "INTEGRATED" and set(s.get("merged_lenses", ())) != {"A", "B"}
+           for s in st["slices"].values()):
+        st["escalation"] = dict(at=now_iso(), from_state=st["state"], prior_risk=st.get("risk"), reason=reason)
+        st.update(state="DELIVERY_BLOCKED", level="L3", risk=dict(level=risk, reason=reason))
+        raise FlowError("single-review integration blocked; rebuild full L3 diff from initial_base_sha", save=True)
+
+
+def route_task(st, a, slices):
+    prior = st.get("level")
+    if a.level == "L2":
+        if (prior != "pending" or st["state"] != "INIT" or a.re_triage or st.get("slices")
+                or st.get("overrides") or st.get("review_policy") != "2+2" or not st.get("task_token")
+                or not st.get("agent_service") or a.gear != 1 or a.risk != "ordinary"):
+            raise FlowError("L2 requires a fresh coordinator ledger and explicit ordinary Gear 1")
+        bind_verification(st, a)
+        freeze_budget(st, slices)
+        st["level"] = "L2"
+        return
+    if a.verify_cmd is not None or a.verify_entry:
+        raise FlowError("bind verification at triage only for L2")
+    protected = (prior in ("L2", "L3") or a.level == "L3" or a.risk != "ordinary"
+                 or (st.get("risk") or {}).get("level") == "high")
+    if a.gear == 1 and (protected or st.get("gear") in (2, 3)):
+        raise FlowError("protected work requires Gear 2 production or Gear 3 exploration")
+    if protected:
+        st["level"] = "L3"
+    elif prior == "pending":
+        st["level"] = "compat"
+
+
 def cmd_triage(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
     if st["state"] == "COMPLETED":
         raise FlowError("task already COMPLETED; start a new task id")
@@ -1399,6 +1470,7 @@ def cmd_triage(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
         _reject_closed_slice_ids(st, slices)
     else:
         slices = []
+    route_task(st, a, slices)
     if st["state"] != "INIT":
         invalidate_credentials(st, "re-triage")
     else:
@@ -1489,19 +1561,22 @@ def require_discovery_receipt(st):
     if st.get("gear") not in (2, 3):
         return
     entries = st.get("redteam", {}).get("entries", [])
-    if not entries and st.get("overrides"):
+    if not entries and st.get("overrides") and st.get("level") != "L3":
         return  # Explicit routing skip. authorize() forbids fallback for the entire run.
     authors = st.get("explore", {}).get("authors", [])
     people = st.get("participants", {})
     challenge = entries[-1].get("identity") if entries else None
     if (not authors or not challenge or any(item.get("single_family_host") for item in entries)
             or people.get(challenge["agent_id"]) != dict(challenge, role="Red-Team")
-            or any(people.get(person["agent_id"]) != dict(person, role="Explorer") for person in authors)
+            or any(people.get(person["agent_id"]) != participant_entry(st, person, "Explorer") for person in authors)
             or challenge["session"] in {person["session"] for person in authors}):
         raise FlowError("unverified historical discovery; re-triage and register independent sessions")
 
 
 def cmd_align(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
+    _reject_closed_slice_ids(st, parse_csv(a.slices))
+    if a.user_override is not None and st.get("level") in ("L2", "L3"):
+        raise FlowError("managed risk levels prohibit --user-override")
     if a.verify_cmd is not None or a.verify_entry or a.slices is None:
         rerouted = st["gear"] == 1 and st.get("review_budget") and a.slices is None
         if not st.get("review_policy") or (st["gear"] != 2 and not rerouted):
@@ -1527,7 +1602,6 @@ def cmd_align(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
     slices = [validate_id(s) for s in parse_csv(a.slices)]
     if not slices:
         raise FlowError("--slices must list at least one slice id")
-    _reject_closed_slice_ids(st, slices)
     if st["gear"] == 3:
         st["spike"] = {
             "hypothesis": non_empty(a.spike_hypothesis, "--spike-hypothesis"),
@@ -1779,6 +1853,8 @@ def cmd_isolate(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
     override = None
     if a.user_override is not None:
         override = non_empty(a.user_override, "--user-override")
+    if override and st.get("level") in ("L2", "L3"):
+        raise FlowError("managed risk levels prohibit --user-override")
     _check_isolation_route(st, sid, kind, override)
     if kind != "probe":
         require_discovery_receipt(st)
@@ -1914,7 +1990,8 @@ def cmd_assign_worker(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> st
     owner = actor(ctx, st, a.agent_id, "Worker", full, sl=sl)
     fam = owner["family"]
     reviewers = []
-    if st.get("gear") == 2 and sl["kind"] == "production" and (st.get("prereview") or not st.get("overrides")):
+    if st.get("gear") == 2 and sl["kind"] == "production" and (
+            st.get("level") == "L3" or st.get("prereview") or not st.get("overrides")):
         reviewers = st.get("prereview", {}).get("identities", [])
         if len(reviewers) != 2:
             raise FlowError("verified dual pre-review required; re-triage unverified legacy approvals")
@@ -2733,11 +2810,14 @@ def cmd_discard_slice(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> st
 
 
 def next_commands(st: Dict[str, Any]) -> List[str]:
+    if st["state"] == "DELIVERY_BLOCKED":
+        return ["Preserve evidence. Rebuild full L3 diff from initial_base_sha."]
     if st.get("pending_cleanup"):
         return ["retry-cleanup"]
     s, gear = st["state"], st.get("gear")
     task_next = {
-        "INIT": ["triage --symptom <site> --root <site> --gear <1|2|3>"],
+        "INIT": ["triage --symptom <site> --root <site> --level <L2|L3> --gear <1|2|3> "
+                 "--risk <ordinary|high|unknown> --risk-reason <basis> [--verify-cmd <L2 suite>]"],
         "TRIAGED": ["record-explore --author-models <csv> --summary <text>"],
         "EXPLORED": ["record-redteam --agent-id <id> --model <m> --summary <text>", "isolate --kind probe ..."],
         "FALSIFIED": ["align --slices <csv>", "record-redteam --agent-id <id> --model <m> --summary <text>", "isolate --kind probe ..."],
@@ -2789,6 +2869,8 @@ def status_payload(st: Dict[str, Any]) -> Dict[str, Any]:
         "state": st["state"],
         "gear": st.get("gear"),
         "dispatch_policy": st.get("dispatch_policy"),
+        "level": st.get("level"), "escalation": st.get("escalation"),
+        "initial_base_sha": st.get("initial_base_sha"),
         "risk": st.get("risk"),
         "degradations": st.get("degradations", []),
         "participants": st.get("participants", {}),
@@ -2820,6 +2902,7 @@ def render_status(st: Dict[str, Any]) -> str:
         "# Gatekeeper status",
         "",
         f"- Task state: **{st['state']}** (gear {st.get('gear')})",
+        f"- Risk route: {st.get('level', 'legacy')}",
         f"- Repository: `{st['repo_root']}`",
         f"- Expected main HEAD: `{st['expected_main_head_sha']}`",
         f"- Aligned slices: {', '.join(st.get('aligned_slices', [])) or '-'}",
@@ -2912,6 +2995,9 @@ def _add_discovery_commands(sub):
     s.add_argument("--re-triage", action="store_true")
     s.add_argument("--risk", choices=("unknown", "ordinary", "high"), default="unknown")
     s.add_argument("--risk-reason")
+    s.add_argument("--level", choices=("L2", "L3"))
+    s.add_argument("--verify-cmd")
+    s.add_argument("--verify-entry", action="append", default=[])
 
     s = sub.add_parser("record-explore")
     s.add_argument("--author-models", required=True)
@@ -3116,6 +3202,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 verify_main(st)
                 if st.get("agents"):
                     agent_archive.check_coordinator(ctx, st)
+                guard_delivery(st, args)
                 if st.get("pending_cleanup") and args.command not in ("retry-cleanup", "finish-agent"):
                     raise FlowError("cleanup pending; run retry-cleanup")
                 if getattr(args, "single_family_host", False):

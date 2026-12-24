@@ -110,24 +110,42 @@ def link_or_copy(src: Path, dst: Path, copy_mode: bool, dry_run: bool) -> None:
     print(f"Copied {dst} <- {src}")
 
 
+def validate_prompt(prompt: str) -> None:
+    """Allow separate managed blocks only. Never guess the extent of user text."""
+    active = None
+    for marker in re.finditer(r"<!--\s*paseo-(engineering|shared)\b", prompt, re.I):
+        name = marker.group(1).lower()
+        token = f"<!-- paseo-{name}:{'end' if active else 'start'} -->"
+        if (active and name != active) or not prompt.startswith(token, marker.start()):
+            raise ValueError("Malformed or overlapping managed prompt markers")
+        active = None if active else name
+    if active:
+        raise ValueError("Unclosed managed prompt block")
+    # A complete standalone block is replaceable. Fleet and outside text are
+    # owned elsewhere. Require the actual localized body, allowing path expansion.
+    rest = BLOCK_RE.sub("", prompt)
+    if re.search(r"(?:coordinator|primary session)[^.\n]{0,50}(?:never|must not|cannot)[^.\n]{0,24}writ"
+                 r"|(?:协调官|主会话)[^。\n]{0,25}(?:禁|不得|不能)[^。\n]{0,12}写", rest, re.I):
+        raise ValueError("Conflicting coordinator instructions outside the standalone block")
+    for lang in ("en", "zh-CN"):
+        tpl = REPO_ROOT / "profiles" / f"paseo-profiles.{lang}.json"
+        body = json.loads(tpl.read_text(encoding="utf-8"))["appendSystemPromptTemplate"]
+        before, after = body[len(BLOCK_START):-len(BLOCK_END)].strip().split("{{SKILL_PATH}}")
+        path = r"(?:[^\r\n<>]*?paseo-engineering[/\\]SKILL\.md|\{\{SKILL_PATH:paseo-engineering\}\})"
+        rest = re.sub(re.escape(before) + path + re.escape(after), "", rest)
+    if re.search(r"paseo-engineering[/\\]SKILL\.md|SKILL_PATH:paseo-engineering|select_roles\.py"
+                 r"|Gear 1 (?:uses an isolated|由独立)", rest):
+        raise ValueError("Fleet engineering instructions are stale. Sync the matching bundle")
+
+
 def upsert_system_prompt(existing: str | None, managed_block: str) -> str:
     if not existing or not existing.strip():
         return managed_block
-    for shared in re.findall(r"<!-- paseo-shared:start -->(.*?)<!-- paseo-shared:end -->", existing, re.S):
-        if BLOCK_START in shared or BLOCK_END in shared:
-            raise ValueError("Engineering marker inside Fleet prompt")
-    matches = list(BLOCK_RE.finditer(existing))
-    if any("<!-- paseo-shared:" in m.group() or m.group().count(BLOCK_START) != 1 for m in matches):
-        raise ValueError("Refusing to replace overlapping managed prompt blocks")
-    if matches:
-        if existing.count(BLOCK_START) != len(matches) or existing.count(BLOCK_END) != len(matches):
-            raise ValueError("Ambiguous engineering prompt markers")
-        return BLOCK_RE.sub(lambda m: managed_block if m.start() == matches[0].start() else "", existing)
-    # Clean up any malformed/unclosed marker remnants before prepending
-    cleaned = existing.replace(BLOCK_START, "").replace(BLOCK_END, "").strip()
-    if not cleaned:
-        return managed_block
-    return managed_block + "\n\n" + cleaned
+    validate_prompt(existing)
+    first = BLOCK_RE.search(existing)
+    if first:
+        return BLOCK_RE.sub(lambda m: managed_block if m.start() == first.start() else "", existing)
+    return managed_block + "\n\n" + existing
 
 
 def upsert_profiles(existing: list[dict] | None, managed: list[dict]) -> list[dict]:
@@ -343,7 +361,8 @@ def role_routes(skill: Path) -> dict:
 def _review_files(skill: Path) -> dict:
     root = skill.resolve(strict=True)
     files = {}
-    for rel in ("SKILL.md", "references/child-ledger.md", "scripts/flow.py", "scripts/review_evidence.py",
+    for rel in ("SKILL.md", "references/child-ledger.md", "references/mode-deep-solve.md",
+                "scripts/flow.py", "scripts/review_evidence.py",
                 "scripts/agent_archive.py", "scripts/select_roles.py"):
         path = root / rel
         if path.resolve(strict=True) != path or not path.is_file():
@@ -381,11 +400,6 @@ def check_installed(user_home: Path, paseo_home: Path, lang: str, prompt_only: b
     prompt = daemon.get("appendSystemPrompt", "")
     if upsert_system_prompt(prompt, block) != prompt:
         raise ValueError("Engineering prompt is missing or stale")
-    shared = re.findall(r"<!-- paseo-shared:start -->(.*?)<!-- paseo-shared:end -->", prompt, re.S)
-    markers = ("review-policy.json", "role-routes.json", "select_roles.py")
-    if any("paseo-engineering/SKILL.md" in text.replace("\\", "/") and not all(m in text for m in markers)
-           for text in shared):
-        raise ValueError("Fleet engineering instructions are stale. Sync the matching bundle")
     if not prompt_only and upsert_profiles(daemon.get("agentProfiles"), tpl["agentProfiles"]) != daemon.get("agentProfiles"):
         raise ValueError("Standalone profiles differ from source")
     print("OK: review policy, role routes, four skill entries and engineering prompt match the selected source")
@@ -407,6 +421,12 @@ def install_selected(args, user_home: Path, paseo_home: Path, lang: str, selecte
             source = REPO_ROOT / "skills" / SKILL_NAME
             role_routes(source)
             _review_files(source)
+        if not args.no_paseo_config and not args.dry_run and (paseo_home / "config.json").exists():
+            # Reject an incompatible prompt before changing any skill entry.
+            _, ok = update_paseo_config(paseo_home, paseo_home / "skills" / SKILL_NAME / "SKILL.md",
+                                         lang, True, args.prompt_only or preserve_profiles)
+            if not ok:
+                return 1
     for skill_name in selected_skills:
         if args.prompt_only or skill_name in protected:
             print(f"Preserve existing skill {skill_name}")

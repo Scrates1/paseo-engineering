@@ -320,7 +320,8 @@ class FlowGate6AutoresearchIntegrationTest(unittest.TestCase):
 
             self.assertEqual(run_flow("init", "--repo", str(repo)), 0)
             self.assertEqual(
-                run_flow("triage", "--symptom", "bench/bench.sh", "--root", "src/pool.cpp", "--gear", "1", "--slices", "opt"),
+                run_flow("triage", "--symptom", "bench/bench.sh", "--root", "src/pool.cpp", "--gear", "1",
+                         "--risk", "ordinary", "--risk-reason", "receipt fixture", "--slices", "opt"),
                 0,
             )
             self.assertEqual(

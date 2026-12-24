@@ -45,6 +45,14 @@ class ReviewFixture(ArchiveFixture):
                      "--root", "summary formatting", "--risk", risk, "--risk-reason",
                      "output only" if risk == "ordinary" else "security boundary")
 
+    def legacy_high_gear1(self):
+        # An already-triaged ledger written before risk routing existed.
+        self.begin()
+        old = self.ledger()
+        del old["level"]
+        old["risk"] = dict(level="high", reason="security boundary")
+        flow.write_private(self.state_file, json.dumps(old))
+
     def registered(self, role, model, sid="fix", *, session=None, runtime=None):
         row = self.child(role, sid, model=model, session=session)
         if runtime:
@@ -63,7 +71,10 @@ class ReviewFixture(ArchiveFixture):
         return worker
 
     def gear1(self, model=WORKER, risk="ordinary"):
-        self.begin(risk=risk)
+        if risk == "high":
+            self.legacy_high_gear1()
+        else:
+            self.begin(risk=risk)
         self.survivor(model)
         self.implement_as(model, disclosure=HIGH_DISCLOSED if risk == "high" else DISCLOSED)
         return "fix", self.registered("Reviewer", model), model
@@ -795,7 +806,7 @@ class ReviewPolicyTests(ReviewFixture):
         self.complete()
 
     def test_unknown_reports_preserve_cross_family_review(self):
-        self.begin(risk="high")
+        self.legacy_high_gear1()
         self.usage(None, None)
         self.implement_as(WORKER, disclosure=())
         same = self.registered("Reviewer", WORKER)
@@ -807,12 +818,17 @@ class ReviewPolicyTests(ReviewFixture):
 
     def test_retriage_revokes_prior_authority(self):
         self.gear1()
-        self.command("triage", "--gear", "1", "--re-triage", "--slices", "new", "--symptom", "race",
+        self.command("triage", "--gear", "2", "--re-triage", "--slices", "new", "--symptom", "race",
                      "--root", "unsafe shared state", "--risk", "high", "--risk-reason", "concurrency")
         self.assertEqual(self.slice("fix")["state"], "SUPERSEDED")
         self.refused("integrate", "--slice", "fix")
         self.assertEqual(self.ledger()["risk"]["level"], "high")
+        self.usage(50, 50)
+        self.prepare_design()
+        self.command("align", "--slices", "new", "--verify-cmd", self.success)
+        self.pre_review()
         self.command("isolate", "--slice", "new", "--branch", "new", "--backend", "git")
+        self.usage()
         actor = self.registered("Worker", WORKER, "new")
         assign = ("assign-worker", "--slice", "new", "--model", WORKER, "--agent-id", actor)
         self.refused(*assign)
@@ -827,7 +843,7 @@ class ReviewPolicyTests(ReviewFixture):
         self.assertEqual(after["disclosure"], HIGH_DISCLOSED[1])
 
     def test_v1_bound_ledger_requires_fresh_evidence_and_strict_marker(self):
-        self.begin(risk="high")
+        self.legacy_high_gear1()
         self.command(*self.isolate)
         actor = self.registered("Worker", WORKER)
         assign = ("assign-worker", "--slice", "fix", "--model", WORKER, "--agent-id", actor)
@@ -862,6 +878,9 @@ class ReviewPolicyTests(ReviewFixture):
         self.ready()
         self.usage()
         self.command(*self.isolate)
+        state = self.ledger()
+        del state["risk"]
+        flow.write_private(self.state_file, json.dumps(state))
         actor = self.registered("Worker", WORKER)
         args = ("assign-worker", "--slice", "fix", "--model", WORKER, "--agent-id", actor)
         self.refused(*args, *DISCLOSED)

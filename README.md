@@ -21,7 +21,7 @@ Single-agent coding workflows—and naive homogeneous multi-agent swarms—fail 
 
 1. **Judge-and-Writer Conflict ("Small Task" Band-Aids)**: When a write-capable agent decides for itself whether a bug is "small," it has a built-in incentive to slap `if (x == null) return;` onto the crash site instead of tracing where the invariant actually broke upstream.
 2. **Same-Model Blind Spots & Self-Review**: When the same model proposes, implements, and reviews its own code, confirmation bias rationalizes away hidden invalidation paths, lock-order inversions, and low Amdahl ceilings.
-3. **Mismatched Ceremony**: Running 5-stage ceremony on a localized one-cause bug wastes 20 minutes; skipping throwaway PoC spikes on uncharted `0 → 1` ideas wastes days polishing unviable architectures.
+3. **Mismatched scope**. Routine fixes need a short feedback cycle. Unproven designs benefit from a disposable experiment before production work.
 
 A fourth failure follows: **rules written only in prompts get skipped under pressure**—a worker "reviews" itself, appends a commit after approval, or merges with a blocker still open.
 
@@ -29,27 +29,38 @@ The **Coordinator** keeps research and discussion in the current primary session
 
 For advice alone, report the recommendation and stop. Follow the implementation gates only after a decision and authorization. If new evidence overturns the decision, the primary session reassesses it.
 
----
+## Choose risk before Gear
+
+Answer questions directly and keep research read-only. Once authorized, resume any existing gates, authors and rejection history. Classify by impact and reversibility. Even a one-line permission change requires L3. For product work choose a user-visible outcome and a negative case first. Report code, synthetic checks, deployment and actual client acceptance separately.
+
+| Level | Scope | Implementation and verification |
+| --- | --- | --- |
+| L1 routine | Local, reversible low-risk code, docs, UI or tests | The primary captures starting HEAD and user edits, edits in place and runs required checks. No mandatory ledger, dispatch, isolation, selector or usage read |
+| L2 important | Bounded cross-module logic, core algorithms or business flows with established ordinary risk | Lock regression with `triage --level L2 --gear 1 --risk ordinary --risk-reason <basis> --verify-cmd "<full suite>"`. The primary implements in isolation. One independent Reviewer checks each revision. Repeat full checks after integration |
+| L3 high or unresolved | Migration, access, disclosure across boundaries, global configuration, concurrency, stateful protocols, destructive changes, major architecture or changes to validation controls | Use `--level L3` and Gear 2 for independent falsification, alignment, dual pre-review, isolated Worker, dual post-review, serial conflict-free integration and acceptance. Use Gear 3 first for exploration |
+
+On escalation stop writing and [preserve user edits and the full diff](skills/paseo-engineering/SKILL.md#escalation) from the true start. `DELIVERY_BLOCKED` stops delivery after single-review integration. Preserve evidence and stop if separation or full re-review is infeasible. L1 and cross-ledger continuity rely on session discipline without global enforcement.
+
 
 ## Six Specialized Agent Roles & Authority Boundaries
 
-Register local Explorers and record their findings or failures before cleanup, even for research alone. Count only actual design authors in `record-explore`. Checking sources alone does not confer authorship. Reserve the other family for Red-Team by default. Apply the [dispatch policy](skills/paseo-engineering/SKILL.md#dispatch-policy) to every role. Only Workers write production code.
+Register local Explorers and record their findings or failures before cleanup, even for research alone. Count only actual design authors in `record-explore`. Checking sources alone does not confer authorship. Reserve the other family for Red-Team by default. Apply the [dispatch policy](skills/paseo-engineering/SKILL.md#dispatch-policy) to every role. Among children only Workers write production code.
 
 | Role | Core Function (What It Does) | Workspace & Write Boundary | Input → Deliverable | Model-Family Pairing Rule |
 | :--- | :--- | :--- | :--- | :--- |
-| **`Coordinator`**<br>*(Primary Session)* | Grounds user intent, snapshots main checkout (`MAIN_DIFF_HASH`), drives the Gatekeeper (`scripts/flow.py`) and its on-disk `state.json` + `status.md` ledger, cuts Paseo-managed isolated worktrees, dispatches Paseo child sessions, performs **conflict-free** serial merges, and runs final integration checks. | Read-only anchor + conflict-free merge in main checkout. **Never writes feature/fix code or hand-edits merge conflicts.** | User request → Dispatch briefs, merged code & final verification report | Primary session model |
+| **`Coordinator`**<br>*(Primary Session)* | Grounds user intent, snapshots main checkout (`MAIN_DIFF_HASH`), drives the Gatekeeper (`scripts/flow.py`) and its on-disk `state.json` + `status.md` ledger, cuts Paseo-managed isolated worktrees, dispatches Paseo child sessions, performs **conflict-free** serial merges, and runs final integration checks. | Edit in place at L1, in isolation at L2 and coordinate implementation at L3. Never hand-edit merge conflicts. | User request → Dispatch briefs, merged code & final verification report | Primary session model |
 | **`[Triage]`**<br>*Essence Diagnostician* | Traces the causal chain backward from **symptom site `X`** to **first broken invariant `Y`**, sweeps the repo for sibling defects, slices compound tasks, and picks the execution gear + domain lenses. | **Read-only bound** (prompt + `MAIN_DIFF_HASH` verified; no file edits or artifact-emitting builds in main checkout). | Raw symptom / stack / logs → *Essence Triage & Dispatch Card* | Primary session |
 | **`[Explorer]`**<br>*Orthogonal Explorer* | Check references or compare source revisions. Compare incremental, structural and boundary changes in Gear 2 or external approaches and real samples in Gear 3. | **Read-only bound** | Research question → Evidence or candidate designs | Primary session or delegated Explorer |
 | **`[Red-Team]`**<br>*Adversarial Skeptic* | Attempts to **falsify** the proposed direction against live source/bytecode (duplication check, unguarded bypass entry points, true end-to-end ceiling) or runs a **Pre-Mortem** on real hard samples. | **Read-only bound**. | Candidate designs + raw repo paths → Constructible counterexamples & pruning list | **Independent from all design authors** |
 | **`[Worker]`**<br>*Isolated Implementer* | `1 Worker = 1 Branch = 1 Isolated Worktree`. Dynamically verifies the root-cause hypothesis first (**right to challenge & re-triage** if refuted), then writes root fixes + counterexample tests (or throwaway PoC spikes) and commits cleanly on the branch. | **Read/write strictly inside its managed worktree (`--workspace <id> --cwd <wt>`) & isolated local package cache**; never touches main checkout, global caches, or `git push`. | Dispatch card + isolated worktree → Clean branch commits, counterexample tests & raw logs | Strong coding / reasoning model matched to domain |
-| **`[Reviewer]`**<br>*Independent Auditor* | Runs Dual-Lens Pre-Review (design contract), Dual-Lens Post-Review on committed `git diff <SLICE_BASE>...HEAD` (*Lens A: semantics/concurrency* · *Lens B: counterexamples/artifact purity*), and mandatory raw PoC/benchmark data audits. | **Read-only bound** (prompt + main/worktree snapshot verified; audits raw worktree files, diffs & logs directly—never summaries). | Committed worktree diff + raw test/benchmark logs → `PASS` or evidence-backed `BLOCKING` | **Independent from all implementation participants** |
+| **`[Reviewer]`**<br>*Independent Auditor* | Runs single review at L2. At L3 runs Dual-Lens Pre-Review (design contract), Dual-Lens Post-Review on committed `git diff <SLICE_BASE>...HEAD` (*Lens A: semantics/concurrency* · *Lens B: counterexamples/artifact purity*), and mandatory raw PoC/benchmark data audits. | **Read-only bound** (prompt + main/worktree snapshot verified; audits raw worktree files, diffs & logs directly—never summaries). | Committed worktree diff + raw test/benchmark logs → `PASS` or evidence-backed `BLOCKING` | **Independent from all implementation participants** |
 
 ### Role Participation Across the Three Gears
 
 | Gear | Problem Essence | Active Roles & Paseo Topology | Human Stops |
 | :--- | :--- | :--- | :---: |
-| **Gear 1 · Fast Root Fix** | Single unambiguous root omission; zero architectural trade-offs | Coordinator → `1 Isolated [Worker]` → `1 Independent [Reviewer]` → Conflict-free serial merge | **`0`** *(auto-escalates to Gear 2 after 2 unresolved rounds)* |
-| **Gear 2 · Deep Solve (`1 → N`)** | Subtle bottlenecks, systemic bugs/FN/FP, cross-module or upstream library trade-offs | Coordinator compares three designs → `Independent [Red-Team]` → **[Stop]** → `2 Pre-[Reviewer]s` → `1–2 Isolated [Worker]s` → `2 Independent Post-[Reviewer]s` (+ Data Audit) → Conflict-free serial merge | **`1`** *(at surviving trade-off table)* |
+| **Gear 1** | L2 or ordinary compatibility entry | Isolated primary author (separate Worker on compatibility entry) → one independent Reviewer → conflict-free merge | 0, escalate after two unresolved rounds |
+| **Gear 2 · Deep Solve (`1 → N`)** | Subtle bottlenecks, systemic bugs/FN/FP, high-risk cross-module or upstream changes | Coordinator compares three designs → `Independent [Red-Team]` → **[Stop]** → `2 Pre-[Reviewer]s` → `1–2 Isolated [Worker]s` → `2 Independent Post-[Reviewer]s` (+ Data Audit) → Conflict-free serial merge | **`1`** *(at surviving trade-off table)* |
 | **Gear 3 · Explore & Spike (`0 → 1`)** | Uncharted capability or unproven R&D direction | Coordinator weighs external and internal evidence → `Independent [Red-Team]` → **[Stop 1]** → `Isolated [Worker-Spike]` + `Independent [Reviewer-Audit]` → **[Stop 2: Go / Pivot / Kill]** *(Go discards draft spike & enters Gear 2 Part 2)* | **`2`** *(Spike Contract & Go/Kill)* |
 
 ---
@@ -75,16 +86,16 @@ Prompts alone cannot stop a tired agent from skipping a gate. Paseo Engineering 
 | 5 | **Merging a sick or conflicting slice, or a `spike` / `probe` branch** | `integrate` demands `kind == production`, `REVIEW_PASSED`, `0` open blockers and a pinned `approved_head_sha`, dry-runs the merge, and aborts to `NEEDS_REBASE` on conflict. |
 | 6 | **Tampering with a frozen benchmark/spec harness, or submitting dirty/stale receipts** | `lock-harness` pins the SHA-256 manifest of `bench/`, `specs/`, and `autoresearch.json` inside the worktree while decoupling inner `record-cycle` trials from the 2-round cap; `enter-review` and `integrate` reject any byte change to locked paths and demand a clean-tree (`git_dirty == false`) passing receipt bound to `HEAD`. |
 
-Escape hatches stay bounded: `--re-triage` changes course legitimately, and `--user-override "<reason>"` may skip only **workflow order / routing**—never the dispatch policy, the clean-approved-commit rule, `spike`/`probe` non-mergeability, or conflict-free merging.
+L2 and L3 prohibit `--user-override`. Only compatibility runs can skip routing order with authorization. All identity, review, test and integration gates still apply.
 
 ---
 
 ## Gatekeeper-Driven Lifecycle & Native Worktree Isolation
 
-All code-producing gears follow one five-step protocol, with each checkpoint passing through `scripts/flow.py`—so your main checkout and global caches (`~/.m2`, virtualenvs) remain untouched even when an experiment is discarded:
+Managed work uses these five steps through `scripts/flow.py`. At L2 skip child Worker creation and registration. Pass the primary’s real UUID and model to `assign-worker` and write only in isolation with existing access.
 
 1. **Snapshot & Isolate**: `init` → `triage` → (Gear 2: `record-explore` → `record-redteam` → `align` → `record-prereview`; Gear 3: `record-explore` → `record-redteam` → `align --spike-hypothesis ... --spike-samples ... --go-criteria ...`, going straight to `EXECUTION_READY` with **no** `record-prereview`) → `isolate` cuts a Paseo-native managed worktree pinned to the explicit `BASE_SHA` (Gear 3 uses `isolate --kind spike`).
-2. **Dispatch**: `paseo run --workspace <workspaceId> --cwd <wt> ...` with creation labels → `register-agent` → `assign-worker --slice <id> --model <provider/model> --agent-id <uuid>` → implementation brief.
+2. **Child Worker dispatch**: `paseo run --workspace <workspaceId> --cwd <wt> ...` with creation labels → `register-agent` → `assign-worker --slice <id> --model <provider/model> --agent-id <uuid>` → implementation brief.
 3. **Implement & Commit**: verify the root hypothesis → fix at root `Y` → counterexample tests → clean commits (`record-verify-fail` logs failed rounds).
 4. **Independent review** via `register-agent` → `enter-review --slice <id> --reviewer-model <provider/model> --reviewer-agent-id <uuid>` (eligibility and clean commit) → `record-review` (Gear 2: lenses `A` and `B` on the same `wt_head_sha`), capped at 2 rounds.
 5. **Integrate or Discard**: `integrate` / `mark-rebased` → `verify-integration` (archives workspaces, deletes temp branches) · `decide-spike` · `discard-slice`.
@@ -112,6 +123,9 @@ sequenceDiagram
         Coord-->>User: Recommendation
     end
     Note over Coord: Proceed only with implementation authorization
+    break L1 routine
+        Coord->>Coord: Check baseline, edit and verify in place
+    end
     Coord->>Gate: init if needed + triage (symptom X, root Y, gear, risk and reason)
     opt Gear 2 or Gear 3
         Coord->>Gate: record-explore (actual design authors)
@@ -125,19 +139,28 @@ sequenceDiagram
     end
     Coord->>Gate: isolate --slice --branch (paseo workspace create, branch-off BASE_SHA)
     Gate-->>Coord: workspaceId + managed worktree cwd
-    Coord->>Worker: Labeled session in workspace and worktree, readiness only
-    Coord->>Gate: register-agent + assign-worker (verify session and eligibility)
-    Coord->>Worker: Dispatch Card + Lens
-    Worker->>Worker: 1. Verify root hypothesis (re-triage if refuted)<br/>2. Fix at root Y + counterexample tests + clean git commit
-    Worker-->>Coord: Committed slice branch + raw test logs
+    alt L2
+        Coord->>Gate: assign-worker binds primary author
+        Coord->>Coord: Implement, test and commit in isolation
+    else Delegated Worker
+        Coord->>Worker: Labeled session in workspace and worktree, readiness only
+        Coord->>Gate: register-agent + assign-worker (verify session and eligibility)
+        Coord->>Worker: Dispatch Card + Lens
+        Worker->>Worker: 1. Verify root hypothesis (re-triage if refuted)<br/>2. Fix at root Y + counterexample tests + clean git commit
+        Worker-->>Coord: Committed slice branch + raw test logs
+    end
     Coord->>Gate: Register independent reviewer and enter-review (eligible, clean commit, main snapshot intact)
     Gate-->>Coord: OK, wt_head_sha recorded
     Coord->>Rev: Review raw git diff SLICE_BASE...HEAD + neutral questions
     loop Until 0 BLOCKING (max 2 rounds; Gear 1 auto-escalates to Gear 2)
         Rev-->>Coord: BLOCKING + constructible counterexample
         Coord->>Gate: record-review BLOCKING (round counter++)
-        Coord->>Worker: Commit fix in managed worktree & re-run tests
-        Worker-->>Coord: Updated branch commits & raw logs
+        alt L2
+            Coord->>Coord: Revise, commit and retest in isolation
+        else Delegated Worker
+            Coord->>Worker: Commit fix in managed worktree & re-run tests
+            Worker-->>Coord: Updated branch commits & raw logs
+        end
         Coord->>Gate: enter-review (new HEAD required)
     end
     Rev-->>Coord: PASS (Gear 2: lens A and B on same wt_head_sha)
@@ -238,7 +261,7 @@ Set the quota policy in [`skills/paseo-engineering/review-policy.json`](skills/p
 
 On Fleet’s Roles page, add or duplicate a profile for a new model, add it to the relevant duty, set its priority, publish and sync. The six duties share the eight existing profiles. Each list in [role-routes.json](skills/paseo-engineering/role-routes.json) references profile IDs in priority order. Display order is independent. Each device resolves the effective provider/model, mode and reasoning effort using its local overrides. Standalone users can edit the source lists before installation. Both `--check` and `--prompt-only` validate all four entries and preserve Fleet’s installed candidate order.
 
-Before assigning work, run the [selector](skills/paseo-engineering/references/child-ledger.md#role-selection) from the installed skill directory. Start with `python3 -B scripts/select_roles.py --role worker --json`. For `reviewer` and `redteam` add `--counterpart provider/model` using the actual Worker or design author. The selector tries viable cross-family pairs first, then Worker priority and Reviewer priority. If the first Worker has no cross-family Reviewer but a second Worker does, it chooses the second Worker.
+Only before child dispatch, run the [selector](skills/paseo-engineering/references/child-ledger.md#role-selection) from the installed skill directory. For L2 select the reviewer directly with the actual primary author route. For delegated implementation start with `python3 -B scripts/select_roles.py --role worker --json`. For `reviewer` and `redteam` add `--counterpart provider/model` using the actual Worker or design author. The selector tries viable cross-family pairs first, then Worker priority and Reviewer priority. If the first Worker has no cross-family Reviewer but a second Worker does, it chooses the second Worker.
 
 Use `selected` automatically for the next session. Verify any unresolved mode via MCP before creation, never increase access and register the session before work. On `wait`, check `reason` and `skipped`. Reuse the CLI batch and use `list_profiles` or other MCP tools only for missing details. Never run inference probes. A selection cannot authorize dispatch or change an existing session’s identity.
 
@@ -250,7 +273,7 @@ Either Gemini or Codex/OpenAI can implement. The other family reviews by default
 
 Before every fallback, disclose the reason, risk, pool, source, observation time, expiry or reset, and session/model assignments. Pass the notice as `--disclosure "<notice>"` at the applicable [checkpoint](skills/paseo-engineering/SKILL.md#dispatch-policy) and include it in the ledger and final report. Recheck on retries or changes. Return to cross-family review on recovery.
 
-For standalone installations preview with `python3 -B scripts/install.py --lang en --dry-run`, apply without `--dry-run`, then run `python3 -B scripts/install.py --lang en --check`. Use your actual language and home flags throughout. For Fleet, preview and apply the reviewed bundle through the Hub first. The installer preserves Fleet-managed skills and profiles. On hosts also using the engineering block, run `python3 -B scripts/install.py --lang en --prompt-only` and then `--check`. Verify the shared block and private overrides separately in Fleet. Keep both sources at compatible revisions. Run `paseo reload` if deferred. Verify a new session. For a resumable Codex thread, wait until it is idle and run `paseo agent reload <id>` to refresh its instructions. Verify the next turn uses the new policy. A v1 dispatch ledger can continue after fresh checks. Unmarked ledgers do not gain fallback access. For rollback, apply the saved previous revision through the same channels, restore only unchanged affected settings from backup, reload and recheck. Never edit a versioned release directory.
+For standalone installations preview with `python3 -B scripts/install.py --lang en --dry-run`, apply without `--dry-run`, then run `python3 -B scripts/install.py --lang en --check`. Use your actual language and home flags throughout. For Fleet, preview and apply the reviewed bundle through the Hub first. The installer preserves Fleet-managed skills and profiles. On hosts also using the engineering block, run `python3 -B scripts/install.py --lang en --prompt-only` and then `--check`. Verify the shared block and private overrides separately in Fleet. Keep both sources at compatible revisions. Run `paseo reload` if deferred. Verify a new session. For a resumable Codex thread, wait until it is idle and run `paseo agent reload <id>` to refresh its instructions. Verify the next turn uses the new policy. A v1 dispatch ledger can continue after fresh checks. Unmarked ledgers do not gain fallback access. For rollback, apply the saved previous revision through the same channels, restore only unchanged affected settings from backup, reload and recheck. Never edit a versioned release directory. Installation and self-check reject malformed, overlapping or stale shared instructions. Repair the managed source and preserve user content.
 
 ---
 

@@ -1,6 +1,6 @@
 # Gear 2 · Deep Engineering Solve (1 → N: Complex Problems in Existing Systems)
 
-Use for subtle root causes, multi-path architectural trade-offs, cross-module or upstream dependency changes, recurring regressions, or strict performance/precision targets. Apply the active domain lenses.
+Use after [risk classification](../SKILL.md#risk-before-gear) for L3 production or escalation. Apply the active domain lenses.
 
 ## Part 1: Discovery, Independent Falsification & Alignment
 
@@ -28,7 +28,7 @@ For advice alone, stop with the recommendation. Once the Coordinator has decided
 ### Step 4 · Trade-off Synthesis & Human Alignment (Single Default Stop)
 
 - Prune falsified options (logging one-line rejection reasons) and present a concise table: **Root Location (incl. cross-repo) | Mechanism | Expected Ceiling | Red-Team Verified Risks & Trade-offs**.
-- **Pause once for user alignment** (proceed autonomously if pre-authorized, recording `align --auto-authorized`; drop back to Gear 1 via `triage --re-triage` if falsification proves a trivial omission). Record the agreed slices with `align --slices <csv> --summary <card> --verify-cmd '<full suite>' [--verify-entry <path> ...]` (`FALSIFIED` → `ALIGNED`).
+- **Pause once for user alignment** (proceed autonomously if pre-authorized, recording `align --auto-authorized`). Keep the protected route even if falsification reveals a small omission. Record the agreed slices with `align --slices <csv> --summary <card> --verify-cmd '<full suite>' [--verify-entry <path> ...]` (`FALSIFIED` → `ALIGNED`).
 
 ---
 
@@ -68,7 +68,7 @@ Include automated counterexamples for every trap from Step 3 and Stage 1 alongsi
 
 ### Review limits
 
-New runs freeze a shared budget of four distinct rejected production HEADs per initial Gear 2 production slice, including upgrades. Each open production review reserves one slot until PASS or rejection. Reassignment, discard, rebase, renaming, splitting and re-triage cannot replenish it. Verification failures and inner experiments spend no review slots. Never resubmit a rejected HEAD.
+New runs freeze a shared budget of four distinct rejected production HEADs per initial production slice at L2 triage or Gear 2 alignment. Upgrades retain that budget. Each open production review reserves one slot until PASS or rejection. Reassignment, discard, rebase, renaming, splitting and re-triage cannot replenish it. Verification failures and inner experiments spend no review slots. Never resubmit a rejected HEAD.
 
 At the second rejection, stop on the clean rejected HEAD. The coordinator may authorize rounds three and four once if an independent eligible reviewer (either original reviewer is eligible) documents successful replay of all historical counterexamples, unchanged scope and acceptance, no major regression, declining residual risk, remaining resources and a specific next fix. Otherwise re-triage or discard. Use the following arguments with `flow.py`:
 

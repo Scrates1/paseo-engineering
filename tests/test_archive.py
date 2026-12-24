@@ -417,7 +417,8 @@ class ArchiveTests(ArchiveFixture):
     def test_task_and_epoch_isolation(self):
         self.ready()
         first = self.child("Explorer")
-        self.command("triage", "--gear", "1", "--symptom", "X", "--root", "Z", "--re-triage")
+        self.command("triage", "--gear", "1", "--symptom", "X", "--root", "Z", "--re-triage",
+                     "--risk", "ordinary", "--risk-reason", "output only")
         self.register(first, expected=2)
         second = self.child("Explorer")
         self.register(second)

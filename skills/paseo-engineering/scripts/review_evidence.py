@@ -146,7 +146,11 @@ def _coordinator(client, agent_id):
     _require(client.st["coordinator_id"] == agent_id, "not this coordinator")
     rows = [r for r in _dispatch_rows(client) if r.get("id") == agent_id]
     _require(len(rows) == 1, "coordinator missing or ambiguous")
-    return rows[0], client.read("inspect", agent_id)
+    detail = client.read("inspect", agent_id)
+    if client.st.get("level") == "L2":
+        _require(not detail.get("ParentAgentId") and not rows[0].get("labels", {}).get("paseo.parent-agent-id"),
+                 "child cannot act as primary author")
+    return rows[0], detail
 
 
 def _catalog(client):
