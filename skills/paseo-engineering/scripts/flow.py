@@ -828,6 +828,10 @@ def actor(ctx, st, aid, role, model, *, sl=None):
     if (not actual.get("session") or not actual.get("agent_id") or actual["model"] != model
             or actual["family"] != family or (aid and actual["agent_id"] != aid.strip())):
         raise FlowError("agent identity, declared model or live session mismatch")
+    # Slice reviews and extension reports share the same profile binding.
+    expected = sl.get("reviewer_profile_id") if role == "Reviewer" and sl is not None else None
+    if expected and expected != actual.get("profile_id"):
+        raise FlowError("reviewer differs from the assigned profile")
     people = st.setdefault("participants", {})
     entry = dict(actual, role=role)
     if any(x["session"] == actual["session"] and x != entry for x in people.values()):
@@ -2265,8 +2269,6 @@ def cmd_enter_review(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str
         raise FlowError("assign-worker must be recorded before review")
     reviewer = non_empty(a.reviewer_model, "--reviewer-model")
     person = actor(ctx, st, a.reviewer_agent_id, "Reviewer", reviewer, sl=sl)
-    if sl.get("reviewer_profile_id") and sl["reviewer_profile_id"] != person.get("profile_id"):
-        raise FlowError("reviewer differs from the assigned profile")
     rev_fam = person["family"]
     if sl.setdefault("lens_history", {}).setdefault(person["session"], lens) != lens:
         raise FlowError("independent sessions required for distinct review lenses")
