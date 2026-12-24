@@ -398,6 +398,8 @@ class RepoValidationTest(unittest.TestCase):
             legacy = json.loads((REPO_ROOT / f"profiles/paseo-profiles.{locale}.json").read_text(encoding="utf-8"))
             for prompt in (manifest["append_system_prompt"], legacy["appendSystemPromptTemplate"]):
                 self.assertEqual(prompt.count("list_profiles"), 1)
+                for marker in ("--planned-worker-profile-id", "--reviewer-profile-id", "register-agent --profile-id"):
+                    self.assertIn(marker, prompt)
             self.assertIn("list_profiles", (REPO_ROOT / f"README{suffix}.md").read_text(encoding="utf-8"))
 
     def test_role_pool_and_gemini_transport_guidance(self) -> None:
@@ -420,7 +422,9 @@ class RepoValidationTest(unittest.TestCase):
 
     def test_ordered_routes_and_selector_are_shared_by_both_installers(self):
         skill = REPO_ROOT / "skills/paseo-engineering"
-        roles = install.role_routes(skill)["roles"]
+        routes = install.role_routes(skill)
+        self.assertEqual(routes.get("modelCandidates", {}), {})
+        roles = routes["roles"]
         self.assertEqual(set(roles), {"coordinator", "triage", "explorer", "redteam", "worker", "reviewer"})
         for suffix, locale in (("", "en"), (".zh-CN", "zh-CN")):
             manifest = json.loads((REPO_ROOT / f"profiles{suffix}.json").read_bytes())
@@ -433,8 +437,65 @@ class RepoValidationTest(unittest.TestCase):
                          (REPO_ROOT / f"README{suffix}.md").read_text(encoding="utf-8"),
                          (skill / "SKILL.md").read_text(encoding="utf-8"),
                          (skill / "references/child-ledger.md").read_text(encoding="utf-8")):
-                for marker in ("role-routes.json", "select_roles.py", "--role", "--counterpart", "--json"):
+                for marker in ("role-routes.json", "select_roles.py", "--role", "--counterpart", "--json",
+                               "modelCandidates", "--profile-id", "--counterpart-profile-id",
+                               "register-agent", "modeVerified"):
                     self.assertIn(marker, text)
+
+    def test_model_candidates_preserve_device_default_and_reject_corrupt_overlays(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            paseo = home / ".paseo"
+            cfg = paseo / "config.json"
+            name = "paseo-engineering"
+            args = ["--home", str(home), "--skills", name, "--copy", "--no-reload"]
+            write = install.write_file_atomic_mode
+            write(cfg, "{}", 0o600)
+            self.assertEqual(install.main(args), 0)
+            write(paseo / "shared-config/installed.json", json.dumps({"skills": [name]}), 0o600)
+            roots = (paseo, home / ".agents", home / ".codex", home / ".gemini/config")
+            paths = [root / "skills" / name / "role-routes.json" for root in roots]
+            routes = json.loads(paths[0].read_bytes())
+            key = routes["roles"]["worker"][0]
+            first = {"provider": "codex", "model": "gpt-6.3-astra", "thinkingOptionId": "high"}
+            other = {"provider": "gemini", "model": "gemini-4-carbon", "thinkingOptionId": "low"}
+            data = json.loads(cfg.read_bytes())
+            daemon = data["daemon"]
+            profile = next(row for row in daemon["agentProfiles"] if row["id"] == key)
+            profile.update(other)  # A valid device override can also match a later alternative.
+            write(cfg, json.dumps(data), 0o600)
+
+            def apply(choices, expected):
+                before = cfg.read_bytes()
+                text = json.dumps(dict(routes, modelCandidates=choices))
+                for path in paths:
+                    write(path, text, 0o644)
+                for option in ("--check", "--prompt-only"):
+                    self.assertEqual(install.main(args + [option]), expected)
+                    self.assertEqual(cfg.read_bytes(), before)
+                    self.assertTrue(all(path.read_text() == text for path in paths))
+
+            apply({key: [first, other]}, 0)
+            apply({key: [first]}, 0)
+            for invalid in ([], {key: []}, {key: [first, first]}, {key: [dict(other, modeId="admin")]},
+                            {"missing": [first]}, {key: [dict(first, thinkingOptionId=0)]}):
+                with self.subTest(invalid=invalid):
+                    apply(invalid, 1)
+            daemon["agentProfiles"].append(dict(profile))
+            write(cfg, json.dumps(data), 0o600)
+            apply({key: [first]}, 1)
+            daemon["agentProfiles"].pop()
+            shared = ("<!-- paseo-shared:start -->paseo-engineering/SKILL.md "
+                      "review-policy.json role-routes.json select_roles.py<!-- paseo-shared:end -->")
+            body = daemon["appendSystemPrompt"]
+            daemon["appendSystemPrompt"] += shared
+            write(cfg, json.dumps(data), 0o600)
+            apply({key: [first]}, 1)
+            template = json.loads((REPO_ROOT / "profiles.json").read_bytes())["append_system_prompt"]
+            fleet = template.replace("{{SKILL_PATH:paseo-engineering}}", "paseo-engineering/SKILL.md")
+            daemon["appendSystemPrompt"] = body + f"<!-- paseo-shared:start -->{fleet}<!-- paseo-shared:end -->"
+            write(cfg, json.dumps(data), 0o600)
+            apply({key: [first, other]}, 0)
 
     def test_route_overrides_are_validated_before_any_prompt_write(self):
         with tempfile.TemporaryDirectory() as tmp:

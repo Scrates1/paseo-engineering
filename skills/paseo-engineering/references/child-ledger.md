@@ -2,9 +2,13 @@
 
 ## Role selection
 
-Manage six duty lists on Fleet’s Roles page. Add or duplicate a profile to configure another model. Add the profile to a duty, reorder the candidates, publish and sync. The order in `role-routes.json` controls selection independently of the display order. Each list holds 1–50 unique profile IDs. The same profile may serve different duties in separate sessions. Keep the eight existing profiles and resolve their effective settings on each device, including local overrides. Never infer family or ability from a profile name, suffix or model tier.
+In Fleet, open **Shared Configuration → Agent Roles**, select a profile and use **Model candidates → Add model**. Edit, reorder or remove entries, or choose **Use only this model**. Publish and sync. The first model is the profile default. An effective device override replaces it and removes any matching alternative. Reordering preserves the profile’s prompt, mode and permissions.
 
-| Duty | CLI role | Default candidates in order |
+In `role-routes.json` v1, optional `modelCandidates` defaults to `{}`. Each profile ID maps to a complete ordered list of 1–50 unique combinations of `provider`, `model` and optional `thinkingOptionId`. A missing reasoning option on an alternative uses the provider default. Never borrow an option from another candidate or infer family or ability from a name.
+
+**Duty mapping** (`roles`) lists 1–50 distinct profile IDs per duty. Map any new profile before automatic dispatch. A specified profile must be mapped to the duty. Without a specified profile, use only the first mapped profile if it has a model list, even a single entry. Otherwise follow the legacy mapping order, expanding each profile’s own choices. Display order is independent. To allow quota fallback in either direction keep qualified Gemini and Codex candidates for **each** of Worker and Reviewer.
+
+| Duty | CLI role | Default mapping of the eight profiles |
 | --- | --- | --- |
 | Coordinator | `coordinator` | `paseo_eng_coordinator`, `paseo_eng_reviewer_codex` |
 | Triage | `triage` | `paseo_eng_triage`, `paseo_eng_reviewer_codex` |
@@ -13,18 +17,18 @@ Manage six duty lists on Fleet’s Roles page. Add or duplicate a profile to con
 | Worker | `worker` | `paseo_eng_worker_codex`, `paseo_eng_worker_gemini` |
 | Reviewer | `reviewer` | `paseo_eng_reviewer_gemini`, `paseo_eng_reviewer_codex` |
 
-Run the selector on the target host before assigning substantive work. The commands below are relative to the installed skill directory. Substitute the exact verified provider/model of the counterpart. For an existing primary session, preserve its identity. Do not create a replacement to change its model.
+Run the read-only selector on the target host before assigning substantive work. Omit `--profile-id` to follow the duty mapping. Use `--profile-id ID` to select within a specific profile. The Worker command also accepts `--counterpart-profile-id ID` to specify the Reviewer profile. For Red-Team supply an author profile ID only for a mapped Explorer. The commands below are relative to the installed skill directory. Substitute the exact verified provider/model of the counterpart. For an existing primary session, preserve its identity. Do not create a replacement to change its model.
 
 ```sh
 python3 -B scripts/select_roles.py --role worker --json
-python3 -B scripts/select_roles.py --role reviewer --counterpart "$WORKER_ROUTE" --json
+python3 -B scripts/select_roles.py --role reviewer --counterpart "$WORKER_ROUTE" --counterpart-profile-id "$WORKER_PROFILE_ID" --json
 python3 -B scripts/select_roles.py --role redteam --counterpart "$AUTHOR_ROUTE" --json
 ```
 
 1. For a new Worker, read `selected` and the proposed `reviewer` together. The selector first looks for a viable cross-family pair, then follows Worker order and Reviewer order. If a Reviewer is already fixed, pass that Reviewer’s route with `--counterpart` to the Worker command. For an actual Reviewer or Red-Team assignment always supply the counterpart. Check against **all** authors and roles in the ledger, even if the selector checked one.
 2. Exit 0 with `status=selected` means use the returned candidate automatically, subject to the [dispatch policy](../SKILL.md#dispatch-policy). Exit 2 with `status=wait` means stop. Inspect `reason` and `skipped`. Never improvise a substitute after any error. Retry only with a new decision. A role-only result without a peer does not establish an eligible review pair.
 3. The CLI reads live profiles, catalogs and usage once per decision, sharing results across candidates. It refreshes on expiration, depletion or a potential same-family exception. Reuse the completed reads. Only supplement missing data via MCP `list_profiles`, `list_providers`, `list_models` or `inspect_provider` as needed. When looking up MCP usage, match `usageReportIds` to reports by ID. Do not poll, launch probes or rewrite profiles.
-4. Use the selected `id` for the profile, `provider`, `model` and `thinkingOptionId` for creation and the full `route` for the ledger. Apply `modeId` only if verified. If `modeVerified` is false, verify `requestedModeId` or the provider default against exact MCP mode IDs first. Respect task permissions, never elevate access and wait on uncertainty. Preserve the duty’s instructions even when using a profile named for another duty. Create readiness-only sessions, then [register](#registration) them and verify actual identities before sending work.
+4. Use the selected `id` for the profile, `provider`, `model` and `thinkingOptionId` for creation and the full `route` for the ledger. The effective position `candidateIndex` helps explain skipped choices. Keep the returned settings together, including when the selected model differs from the profile default. Apply `modeId` only if verified. If `modeVerified` is false, verify `requestedModeId` or the provider default against exact MCP mode IDs first. Respect task permissions, never elevate access and wait on uncertainty. Preserve the duty’s instructions even when using a profile named for another duty. Create readiness-only sessions, then [register](#registration) them and verify actual identities before sending work.
 
 ### Quota and independence
 
@@ -47,19 +51,23 @@ The Coordinator records each direct **local** child immediately after creation, 
    | `flow-role` | `Triage`, `Explorer`, `Red-Team`, `Worker` or `Reviewer` |
    | `flow-slice` | `slices[<id>].dispatch_id` for slice assignments. Omit for task-level roles. |
 
-2. Immediately run `register-agent` for each child. Use the full UUID and server ID from the creation receipt. For every slice assignment, including external slice reviewers, pass the **slice key** as `--slice <id>`. Only the `flow-slice` label takes the dispatch UUID from `slices[<id>].dispatch_id`. For task-level roles omit both `--slice` and `flow-slice`.
+2. Immediately run `register-agent --profile-id ID` for each child with that child’s selected profile ID. Use the full UUID and server ID from the creation receipt. For every slice assignment, including external slice reviewers, pass the **slice key** as `--slice <id>`. Only the `flow-slice` label takes the dispatch UUID from `slices[<id>].dispatch_id`. For task-level roles omit both `--slice` and `flow-slice`.
 
    Workers require a slice and its exact checkout and workspace. Keep task-level reviewers outside disposable workspaces. Never infer ownership from titles, project membership, directories or old assignment IDs. Never relabel a reused session. Use a fresh child across tasks or dispatch generations. A failed registration needs investigation before continuing. Preserve and report unverifiable, remote or unsupported sessions.
 
    ```bash
-   python3 <skill-dir>/scripts/flow.py --task-id <task> register-agent --role Red-Team --agent-id <uuid> --server-id <local-server>
-   python3 <skill-dir>/scripts/flow.py --task-id <task> register-agent --role Worker --slice <id> --agent-id <uuid> --server-id <local-server>
-   python3 <skill-dir>/scripts/flow.py --task-id <task> register-agent --role Reviewer --slice <id> --agent-id <uuid> --server-id <local-server>
+   python3 <skill-dir>/scripts/flow.py --task-id <task> register-agent --profile-id <profile-id> --role Red-Team --agent-id <uuid> --server-id <local-server>
+   python3 <skill-dir>/scripts/flow.py --task-id <task> register-agent --profile-id <profile-id> --role Worker --slice <id> --agent-id <uuid> --server-id <local-server>
+   python3 <skill-dir>/scripts/flow.py --task-id <task> register-agent --profile-id <profile-id> --role Reviewer --slice <id> --agent-id <uuid> --server-id <local-server>
    ```
 
 Create a new session with a readiness-only prompt. Register immediately, even if the provider has not attached its native session yet. Wait for verifiable metadata before assigning work. The daemon ID must agree with the service, task, epoch, role, slice, workspace, checkout, provider/model and underlying runtime session. Never substitute a manually supplied ID, a label change or the same session behind another model. Keep private provider records local.
 
-Pass the actual design author IDs in model order to `record-explore --author-agent-ids` (the default single author is the Coordinator). Supply the registered Red-Team ID to `record-redteam --agent-id`. After alignment register two different task Reviewers for `record-prereview --reviewer-a-agent-id <a> --reviewer-b-agent-id <b>`. Register Workers and post-reviewers against each slice and pass the IDs to `assign-worker --agent-id` and `enter-review --reviewer-agent-id`. Follow the [dispatch policy](../SKILL.md#dispatch-policy) before every substantive turn, including retries and the notice before any quota fallback. Never disclose account identifiers, credentials or raw reports.
+Pass the actual design author IDs in model order to `record-explore --author-agent-ids` (the default single author is the Coordinator). Supply the registered Red-Team ID to `record-redteam --agent-id`. After alignment register two different task Reviewers for `record-prereview --reviewer-a-agent-id <a> --reviewer-b-agent-id <b>`. Register Workers and post-reviewers against each slice and pass the IDs to `assign-worker --agent-id` and `enter-review --reviewer-agent-id`.
+
+When a plan specifies a profile, bind the Worker in `record-prereview --planned-worker-profile-id ID` and the Reviewer in `assign-worker --reviewer-profile-id ID` as applicable. These IDs constrain later Worker assignments and review sessions. Preserve independent A/B sessions even when the profile is identical. Verify that the actual provider, model, thinking option and mode match one effective candidate for the registered profile. Stop on a mismatch.
+
+Follow the [dispatch policy](../SKILL.md#dispatch-policy) before every substantive turn, including retries and the notice before any quota fallback. Never disclose account identifiers, credentials or raw reports.
 
 ## Release checkpoints
 

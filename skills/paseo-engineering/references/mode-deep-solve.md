@@ -48,7 +48,7 @@ Draft a falsifiable implementation spec (scope, acceptance tests, non-goals, all
 
 - **`[Reviewer-Pre-A]` (Semantics & Invariants)**: Behavioral equivalence, state lifecycle, concurrency safety, exception/degradation conservation, compatibility.
 - **`[Reviewer-Pre-B]` (Verifiability & Isolation)**: Counterexample test effectiveness, worktree/package-cache zero-pollution plan, fairness of empirical comparisons.
-- **Entry Gate**: Fold all evidence-backed `BLOCKING` items into the revised spec, then record it with `record-prereview --reviewer-a-model <m1> --reviewer-a-agent-id <id1> --reviewer-b-model <m2> --reviewer-b-agent-id <id2> --planned-worker-models <csv> --blockers <n>`. The Gatekeeper moves `ALIGNED` → `EXECUTION_READY` only when `blockers == 0` and **both** reviewers independently qualify against every planned `[Worker]`.
+- **Entry Gate**: Fold all evidence-backed `BLOCKING` items into the revised spec, then record it with `record-prereview --reviewer-a-model <m1> --reviewer-a-agent-id <id1> --reviewer-b-model <m2> --reviewer-b-agent-id <id2> --planned-worker-models <csv> --blockers <n>`. Add `--planned-worker-profile-id ID` if the plan specifies a Worker profile. The Gatekeeper moves `ALIGNED` → `EXECUTION_READY` only when `blockers == 0` and **both** reviewers independently qualify against every planned `[Worker]`.
 
 ### Stage 2 · Isolated Worktree Implementation (Paseo `[Worker]` Sessions)
 
