@@ -372,7 +372,8 @@ def _review_files(skill: Path) -> dict:
     files = {}
     for rel in ("SKILL.md", "references/child-ledger.md", "references/mode-deep-solve.md",
                 "scripts/flow.py", "scripts/review_evidence.py",
-                "scripts/agent_archive.py", "scripts/select_roles.py"):
+                "scripts/agent_archive.py", "scripts/select_roles.py", "scripts/quota_cache.py", "scripts/quota_status.py",
+                "scripts/deepseek_quota.py", "scripts/worker_assessment.py"):
         path = root / rel
         if path.resolve(strict=True) != path or not path.is_file():
             raise ValueError(f"Missing or redirected review file at {path}")

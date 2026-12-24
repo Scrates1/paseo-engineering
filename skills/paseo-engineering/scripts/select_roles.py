@@ -116,7 +116,7 @@ def _skips(rows, chosen, reason):
 
 def _empty(role):
     return dict(status="wait", role=role, selected=None, reviewer=None, reason="unverified_inputs", skipped=[],
-                fallback=False, requires_disclosure=False, refreshed=False, quota={})
+                fallback=False, requires_refresh=False, requires_disclosure=False, refreshed=False, quota={})
 
 
 def recommend(ctx, role, counterpart=None, refresh=False):
@@ -126,12 +126,9 @@ def recommend(ctx, role, counterpart=None, refresh=False):
         if role not in ("worker", "reviewer", "redteam"):
             raise ValueError("no counterpart for this role")
         evidence.verified_model(client, counterpart)
-    for force in (refresh, True):
-        quota = flow.quota_snapshot(ctx, {}, refresh=force)
-        rows, pairs = _options(client, quota, role, counterpart)
-        pair = next((p for p in pairs if _different(p)), None)
-        if pair or not pairs or getattr(ctx, "refreshed", False):
-            break
+    quota = flow.quota_snapshot(ctx, {}, refresh=refresh)
+    rows, pairs = _options(client, quota, role, counterpart)
+    pair = next((p for p in pairs if _different(p)), None)
     result.update(refreshed=getattr(ctx, "refreshed", False), quota=quota)
     chosen = {}
     if pair:
@@ -151,6 +148,8 @@ def recommend(ctx, role, counterpart=None, refresh=False):
             result["reviewer"] = _public(peer)
     else:
         result["reason"] = "no_verified_pair" if pairs or role == "worker" else "no_eligible_profile"
+        if pairs and not refresh and flow.policy_enabled():
+            result.update(requires_refresh=True, reason="refresh_required")
     result["skipped"] = _skips(rows, chosen, result["reason"])
     return result
 
@@ -162,7 +161,7 @@ def main(argv=None):
     parser.add_argument("--refresh", action="store_true")
     parser.add_argument("--json", action="store_true", required=True)
     args = parser.parse_args(argv)
-    ctx = flow.Ctx(Path.cwd(), None)
+    ctx = flow.Ctx(Path.cwd(), os.environ.get("PASEO_HOME"))
     ctx.dispatch_client = LocalCatalog(ctx)
     try:
         if os.environ.get("PASEO_HOST"):

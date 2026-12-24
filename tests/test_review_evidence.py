@@ -1,5 +1,7 @@
 """Offline contract tests for the provider registry and usage adapters."""
 import json
+import os
+from unittest.mock import patch
 import tempfile
 import unittest
 import uuid
@@ -137,15 +139,20 @@ class EvidenceTests(unittest.TestCase):
                      fetchedAt=(self.now - timedelta(seconds=1)).isoformat())
         conflicting = self.entry("codex", ("weekly", 50))
         for latest in ([cached[1]], [prior, cached[1]], [conflicting, cached[1]]):
-            client = SimpleNamespace(_review_catalog={"codex": {"gpt-test"}, "antigravity": {"gemini-test", "o9"}})
-            client.read = lambda *args: latest if "--refresh" in args else cached
             with self.assertRaises(flow.FlowError):
-                flow.quota_snapshot(SimpleNamespace(dispatch_client=client), {})
+                self.compare_reports(cached[0], next((e for e in latest if e["sourceId"] == "codex"), None))
 
     def compare_reports(self, previous, current):
-        client = SimpleNamespace(_review_catalog={"codex": {"gpt-test"}})
-        client.read = lambda *args: [current if "--refresh" in args else previous]
-        return flow.quota_snapshot(SimpleNamespace(dispatch_client=client), {})["openai"]["state"]
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, HOME=home, PASEO_HOST=""):
+            device = flow.quota_cache.Device(Path(home).resolve(), evidence)
+            record = {"samples": {}}
+            device.observe(record, previous, "codex", at=self.now, started=None)
+            if current is None:
+                current = {}
+            try:
+                return device.observe(record, current, "codex", at=self.now, started=None)["state"]
+            except (ValueError, KeyError) as exc:
+                raise flow.FlowError("unconfirmed") from exc
 
     def test_each_zero_window_must_be_rechecked_before_its_reset(self):
         for age in (1, 300):

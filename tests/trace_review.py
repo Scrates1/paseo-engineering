@@ -36,8 +36,8 @@ def drive(t, output, risk):
         if action == "Reopen":
             t.assertFalse(batch)
         else:
-            expected = ["usage", "--refresh", "--json"] if state["same"] else ["usage", "--json"]
-            t.assertEqual(batch, [expected])
+            expected = [["usage", "--refresh", "--json"]] if state["same"] else []
+            t.assertEqual(batch, expected)
         state["refreshed"] = ["usage", "--refresh", "--json"] in batch
         sl = t.slice(sid)
         state["stage"] = {"IMPLEMENTING": 0, "IN_REVIEW": 1, "REVIEW_PASSED": 2, "INTEGRATED": 4}[sl["state"]]

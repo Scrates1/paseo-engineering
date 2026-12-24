@@ -41,6 +41,48 @@
       "config": "tests/specs/RiskLiveness.cfg",
       "mode": "liveness",
       "minDistinctStates": 12
+    },
+    {
+      "label": "Quota",
+      "spec": "tests/specs/Quota.tla",
+      "config": "tests/specs/Quota.cfg",
+      "mode": "safety",
+      "minDistinctStates": 20
+    },
+    {
+      "label": "QuotaLiveness",
+      "spec": "tests/specs/Quota.tla",
+      "config": "tests/specs/QuotaLiveness.cfg",
+      "mode": "liveness",
+      "minDistinctStates": 20
+    },
+    {
+      "label": "QuotaAccount",
+      "spec": "tests/specs/QuotaAccount.tla",
+      "config": "tests/specs/QuotaAccount.cfg",
+      "mode": "safety",
+      "minDistinctStates": 8
+    },
+    {
+      "label": "QuotaAccountLiveness",
+      "spec": "tests/specs/QuotaAccount.tla",
+      "config": "tests/specs/QuotaAccountLiveness.cfg",
+      "mode": "liveness",
+      "minDistinctStates": 8
+    },
+    {
+      "label": "Balance",
+      "spec": "tests/specs/Balance.tla",
+      "config": "tests/specs/Balance.cfg",
+      "mode": "safety",
+      "minDistinctStates": 10
+    },
+    {
+      "label": "BalanceLiveness",
+      "spec": "tests/specs/Balance.tla",
+      "config": "tests/specs/BalanceLiveness.cfg",
+      "mode": "liveness",
+      "minDistinctStates": 10
     }
   ],
   "brokenMutations": [
@@ -211,6 +253,134 @@
       "expectedExitCode": 12,
       "expectedStatus": "invariant",
       "expectedProperty": "CleanupProtected"
+    },
+    {
+      "label": "QuotaBrokenHit",
+      "spec": "tests/specs/Quota.tla",
+      "config": "tests/specs/QuotaBrokenHit.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "SingleRead"
+    },
+    {
+      "label": "QuotaBrokenProof",
+      "spec": "tests/specs/Quota.tla",
+      "config": "tests/specs/QuotaBrokenProof.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "ForcedOnly"
+    },
+    {
+      "label": "QuotaBrokenZero",
+      "spec": "tests/specs/Quota.tla",
+      "config": "tests/specs/QuotaBrokenZero.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "KeepZero"
+    },
+    {
+      "label": "QuotaBrokenLogin",
+      "spec": "tests/specs/Quota.tla",
+      "config": "tests/specs/QuotaBrokenLogin.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "LoginScoped"
+    },
+    {
+      "label": "QuotaBrokenReplay",
+      "spec": "tests/specs/Quota.tla",
+      "config": "tests/specs/QuotaBrokenReplay.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "LoginScoped"
+    },
+    {
+      "label": "QuotaBrokenElapsed",
+      "spec": "tests/specs/Quota.tla",
+      "config": "tests/specs/QuotaBrokenElapsed.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "KeepZero"
+    },
+    {
+      "label": "QuotaAccountBrokenReturn",
+      "spec": "tests/specs/QuotaAccount.tla",
+      "config": "tests/specs/QuotaAccountBrokenReturn.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "AccountScoped"
+    },
+    {
+      "label": "QuotaAccountBrokenProjection",
+      "spec": "tests/specs/QuotaAccount.tla",
+      "config": "tests/specs/QuotaAccountBrokenProjection.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "SameView"
+    },
+    {
+      "label": "QuotaAccountBrokenAuthorization",
+      "spec": "tests/specs/QuotaAccount.tla",
+      "config": "tests/specs/QuotaAccountBrokenAuthorization.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "CompleteOnly"
+    },
+    {
+      "label": "QuotaAccountBrokenMixed",
+      "spec": "tests/specs/QuotaAccount.tla",
+      "config": "tests/specs/QuotaAccountBrokenMixed.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "ProtectMixed"
+    },
+    {
+      "label": "QuotaAccountBrokenNeutral",
+      "spec": "tests/specs/QuotaAccount.tla",
+      "config": "tests/specs/QuotaAccountBrokenNeutral.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "NeutralSibling"
+    },
+    {
+      "label": "BalanceBrokenMerge",
+      "spec": "tests/specs/Balance.tla",
+      "config": "tests/specs/BalanceBrokenMerge.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "OwnRequest"
+    },
+    {
+      "label": "BalanceBrokenWrite",
+      "spec": "tests/specs/Balance.tla",
+      "config": "tests/specs/BalanceBrokenWrite.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "NoOldWrite"
+    },
+    {
+      "label": "BalanceBrokenCooldown",
+      "spec": "tests/specs/Balance.tla",
+      "config": "tests/specs/BalanceBrokenCooldown.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "PersistentCooldown"
+    },
+    {
+      "label": "BalanceBrokenExpiry",
+      "spec": "tests/specs/Balance.tla",
+      "config": "tests/specs/BalanceBrokenExpiry.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "ExpiredHidden"
+    },
+    {
+      "label": "BalanceBrokenFailure",
+      "spec": "tests/specs/Balance.tla",
+      "config": "tests/specs/BalanceBrokenFailure.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "FailClosed"
     }
   ],
   "traces": [
@@ -310,6 +480,58 @@
         "Escalate",
         "ObserveGuard",
         "Discard"
+      ]
+    },
+    {
+      "label": "Device quota recheck and recovery",
+      "spec": "tests/specs/Quota.tla",
+      "config": "tests/specs/Quota.cfg",
+      "producerCmd": "python -B tests/trace_quota.py",
+      "requiredActions": [
+        "Queue",
+        "Load",
+        "Hit",
+        "Reject",
+        "Confirm",
+        "Invalidate",
+        "Replay",
+        "ElapsedSibling"
+      ]
+    },
+    {
+      "label": "Quota account round trip and login renewal",
+      "spec": "tests/specs/QuotaAccount.tla",
+      "config": "tests/specs/QuotaAccount.cfg",
+      "producerCmd": "python -B tests/trace_account.py",
+      "requiredActions": [
+        "Duplicate",
+        "Switch",
+        "CheckOther",
+        "ReturnPartial",
+        "RotateLogin",
+        "Recover",
+        "Mixed",
+        "RetryPartial",
+        "Neutral",
+        "VerifyNeutral"
+      ]
+    },
+    {
+      "label": "Direct balance cooldown and credential rotation",
+      "spec": "tests/specs/Balance.tla",
+      "config": "tests/specs/Balance.cfg",
+      "producerCmd": "python -B tests/trace_balance.py",
+      "requiredActions": [
+        "Begin",
+        "Rotate",
+        "Queue",
+        "Discard",
+        "TakeOver",
+        "Success",
+        "Failure",
+        "RetryBlocked",
+        "RetryReady",
+        "Expire"
       ]
     }
   ]

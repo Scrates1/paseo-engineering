@@ -71,7 +71,7 @@ def role_routes(path=None):
 def family(model):
     """Narrower than historical ledger recognition. No arbitrary forwards or auto routers."""
     _require(isinstance(model, str) and re.fullmatch(r"[a-z]+/[a-z0-9][a-z0-9._-]*", model)
-             and not re.search("claude|anthropic|opus|sonnet|haiku|fallback|orchestrator|auto", model),
+             and not re.search("claude|anthropic|opus|sonnet|haiku|deepseek|fallback|orchestrator|auto", model),
              "unverified or prohibited route")
     provider, leaf = model.split("/")
     if provider in ("google", "gemini", "antigravity") and re.fullmatch(r"gemini(-[a-z0-9._-]+)?", leaf):
@@ -395,7 +395,7 @@ def _window(w):
     return dict(id=w["id"], remainingPct=pct, resetsAt=reset)
 
 
-def _observation(entry, prefix, now, ttl):
+def _observation(entry, prefix, now, ttl, *, allow_empty=False):
     fetched, success = _utc(entry["fetchedAt"]), _utc(entry["successfulAt"])
     _require(fetched <= success <= now, "failed or future quota observation")
     report = entry["report"]
@@ -419,6 +419,8 @@ def _observation(entry, prefix, now, ttl):
                  "unmapped usage window")
         windows[name] = _window(w)
     active = [w for w in windows.values() if w]
+    if allow_empty and not active:
+        return None
     _require(active, "no active quota windows")
     state = "exhausted" if min(w["remainingPct"] for w in active) == 0 else "available"
     return dict(source=entry["sourceId"], pool=prefix.rstrip("-") or entry["sourceId"],
@@ -426,7 +428,10 @@ def _observation(entry, prefix, now, ttl):
 
 
 def _pool(entry, prefix, now, ttl):
-    observation = _observation(entry, prefix, now, ttl)
+    return freshness(_observation(entry, prefix, now, ttl), now, ttl)
+
+
+def freshness(observation, now, ttl):
     resets = [w["resetsAt"] for w in observation.get("windows", [])]
     if "resetsAt" in observation:
         resets.append(observation["resetsAt"])
@@ -481,6 +486,10 @@ def _summary(routes, entries, now, ttl):
             pools.append(_pool(matches[0], prefix, now, ttl))
         except (TypeError, ValueError, AttributeError, KeyError, OverflowError):
             pools.append(dict(source=source, state="unknown"))
+    return summarize(pools)
+
+
+def summarize(pools):
     providers = [p["source"] for p in pools if p["state"] == "available"]
     exhausted = pools and all(p["state"] == "exhausted" for p in pools)
     return dict(pools=pools, providers=providers,

@@ -51,6 +51,7 @@ def _load_helper(name):
 
 agent_archive = _load_helper("agent_archive")
 evidence = _load_helper("review_evidence")
+quota_cache = _load_helper("quota_cache")
 
 
 try:  # POSIX advisory locking; silently unavailable on Windows.
@@ -769,8 +770,11 @@ def agent_client(ctx, st):
         try:
             brief = args == ["usage", "--json"] or args == [*evidence.PROFILE_COMMAND, "--json"]
             timeout = 2 if brief else 30
-            return run_paseo(Ctx(ctx.run_dir, home), args, timeout=timeout)
-        except (FlowError, subprocess.TimeoutExpired):
+            data = run_paseo(Ctx(ctx.run_dir, home), args, timeout=timeout)
+            if args[0] == "usage":
+                json.loads(data, object_pairs_hook=evidence._unique)
+            return data
+        except (FlowError, subprocess.TimeoutExpired, ValueError, RecursionError):
             # CLI errors can include JSON and message content.
             raise agent_archive.Hold(f"paseo {args[0]} failed or timed out") from None
     client = agent_archive.LocalAgents(ctx, st, call)
@@ -871,36 +875,39 @@ def actor(ctx, st, aid, role, model, *, sl=None):
     return actual
 
 
-def read_quota(ctx, st, *, refresh):
-    try:
-        return evidence.quota(dispatch_client(ctx, st), refresh=refresh)
-    except (ValueError, agent_archive.Hold):
-        # A missing report alone never blocks an otherwise valid cross-family pair.
-        return {group: {"state": "unknown"} for group in ("google", "openai")}
+def device_read(device, client, routes, *, refresh):
+    def read(*args):
+        try:
+            return client.read(*args)
+        except agent_archive.Hold:
+            return None
 
-
-def check_exhausted_pools(cached, fresh):
-    """An inconclusive refresh cannot clear known depletion, even if a sibling route is available."""
-    for family, group in cached.items():
-        routes = {p["source"]: p for p in fresh.get(family, {}).get("pools", [])}
-        for pool in group.get("pools", []):
-            if pool["state"] == "exhausted" or pool.get("previous") == "exhausted":
-                confirmed = routes.get(pool["source"], {})
-                if not evidence.confirms_pool(pool, confirmed):
-                    raise FlowError("cannot confirm current status of a previously exhausted pool")
+    if fcntl is None and msvcrt is None:
+        raise FlowError("device locking unavailable")
+    with ledger_lock(device.root):
+        rows = device.run(read, routes, refresh=refresh)
+        device.save(write_private)
+        return rows
 
 
 def quota_snapshot(ctx, st, *, refresh=False):
-    """At most one cached read and one forced read in this command's private context."""
-    if not hasattr(ctx, "quota") and not refresh:
-        ctx.quota = read_quota(ctx, st, refresh=False)
-        refresh = any(pool["state"] == "exhausted" or pool.get("expired")
-                      for group in ctx.quota.values() for pool in group.get("pools", []))
-    if refresh and not getattr(ctx, "refreshed", False):
-        fresh = read_quota(ctx, st, refresh=True)
-        check_exhausted_pools(getattr(ctx, "quota", {}), fresh)
-        ctx.quota, ctx.refreshed = fresh, True
-    return ctx.quota
+    """Share a forced observation only within one ledger transition."""
+    if hasattr(ctx, "quota") and (not refresh or getattr(ctx, "refreshed", False)):
+        return ctx.quota
+    try:
+        client = dispatch_client(ctx, st)
+        groups = evidence._routes(evidence._catalog(client))
+        routes = {group: [(s, prefix.rstrip("-") or s) for s, prefix in items] for group, items in groups.items()}
+        device = quota_cache.Device(getattr(ctx, "paseo_home", None), evidence)
+        rows = device_read(device, client, sum(routes.values(), []), refresh=refresh)
+        if refresh and not rows:
+            raise FlowError("no fresh quota evidence")
+        ctx.quota = {group: evidence.summarize([rows.get(key, quota_cache.unknown(*key)) for key in keys])
+                     for group, keys in routes.items()}
+        ctx.refreshed = refresh
+        return ctx.quota
+    except (ValueError, TypeError, KeyError, AttributeError, OSError, OverflowError, agent_archive.Hold) as exc:
+        raise FlowError("cannot establish local quota state") from exc
 
 
 def policy_enabled():
@@ -936,10 +943,11 @@ def role_projection(ctx, st, quota, family, opposite, *, required, redteam):
     # A sole configured Reviewer can also use a depleted sibling of the Worker's pool.
     if not full and not any(p["state"] == "exhausted" for g in quota.values() for p in g.get("pools", [])):
         return None
-    if not getattr(ctx, "refreshed", False):
-        raise FlowError("role-based fallback requires fresh quota evidence")
     try:
-        return evidence.role_eligibility(dispatch_client(ctx, st), quota, family, opposite, redteam=redteam)
+        proof = evidence.role_eligibility(dispatch_client(ctx, st), quota, family, opposite, redteam=redteam)
+        if proof and not getattr(ctx, "refreshed", False):
+            raise FlowError("role-based fallback requires fresh quota evidence and --disclosure")
+        return proof
     except evidence.NoEligiblePair as exc:
         raise FlowError(str(exc)) from None
     except (agent_archive.Hold, ValueError, KeyError, TypeError, AttributeError):

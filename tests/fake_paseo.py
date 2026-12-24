@@ -1,4 +1,5 @@
 """Only used with a disposable HOME, fake server and synthetic metadata."""
+from datetime import datetime, timezone
 import json
 import os
 import subprocess
@@ -55,7 +56,7 @@ elif args == ["provider", "ls", "--json"]:
 elif args[:2] == ["provider", "models"]:
     assert args[3:] == ["--json"]
     result = [{"id": m} for m in {"codex": ["gpt-6.1-sol", "gpt-6.2-astra"],
-                                  "gemini": ["auto", "gemini-3.8-flash"],
+                                  "gemini": ["auto", "gemini-3.8-flash"], "deepseek": ["deepseek-flash"],
                                   "antigravity": ["gemini-4-neon", "gemini-4-carbon"]}[args[2]]]
     if "thinking" in state:
         for model in result:
@@ -69,10 +70,17 @@ elif args == ["daemon", "config", "get", "daemon.agentProfiles", "--json"]:
     result = {"value": state.get("profiles", profiles)}
 elif args == ["usage", "--json"]:
     result = state.get("cached_reports", state.get("reports", []))
-elif args == ["usage", "--refresh", "--json"]:
+elif args == ["usage", "--refresh", "--json"] or args[:2] == ["usage", "inspect"]:
     if state.get("refresh_fails"):
         sys.exit("refresh failure")
     result = state.get("reports", [])
+    stamp = datetime.now(timezone.utc).isoformat()
+    for report in result:
+        if not state.get("replay"):
+            report.update(fetchedAt=stamp, successfulAt=stamp)
+    if args[1] == "inspect":
+        assert args[3:] == ["--refresh", "--json"]
+        result = next((row for row in result if row["id"] == args[2]), None)
 elif args[0] == "inspect":
     assert args[2:] == ["--json"]
     row = next(r for r in rows if r["id"] == args[1])
