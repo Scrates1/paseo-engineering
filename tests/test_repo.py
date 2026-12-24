@@ -574,6 +574,29 @@ class RepoValidationTest(unittest.TestCase):
             with self.subTest(ban=ban), self.assertRaises(ValueError):
                 install.upsert_system_prompt("Personal. " + ban + " More.", "new")
 
+    def test_markdown_legacy_rules_in_shared_prompt(self):
+        for suffix, ban, scoped in (
+            ("", "The Coordinator never writes production code or resolves conflicts manually.",
+             "The Coordinator must not write production code\nduring L3."),
+            (".zh-CN", "协调官严禁写业务代码或手工解冲突。", "仅在 L3 时，\n主会话不得写业务代码。"),
+        ):
+            body = json.loads((REPO_ROOT / f"profiles{suffix}.json").read_bytes())["append_system_prompt"]
+            start = f"<!-- paseo-shared:start -->\n{body}\nPersonal notes without punctuation\n"
+            end = "\n<!-- paseo-shared:end -->"
+            wrapped = ban.replace("never ", "never\n  ").replace("严禁", "严禁\n  ")
+            for item in ("- " + ban, ban, wrapped, "* **" + wrapped + "**", "  + _" + ban + "_",
+                         "1. **" + ban[:-1] + "**" + ban[-1], "2) " + wrapped, "> - " + ban,
+                         "### " + ban, "（3）" + ban, "一、" + ban, "- [ ] " + ban, "• " + ban,
+                         "2）" + ban, "**- " + ban + "**", "1. " + wrapped.replace("\n", "  \r\n"),
+                         "> **" + wrapped.replace("\n", "\n> ") + "**", "- " + ban[:-1] + "\n- Other"):
+                with self.subTest(item=item), self.assertRaises(ValueError):
+                    install.upsert_system_prompt(start + item + end, "new")
+            for item in ("- **" + scoped + "**", "1) " + scoped, "> " + scoped.replace("\n", "\n> "),
+                         "* " + scoped.replace("\n", "  \r\n")):
+                prompt = start + item + end
+                with self.subTest(item=item):
+                    self.assertEqual(install.upsert_system_prompt(prompt, "new"), "new\n\n" + prompt)
+
     def test_risk_prompt_conflicts_and_install_order(self):
         for lang, suffix, ban in (("en", "", "The Coordinator never writes production code."),
                                   ("zh-CN", ".zh-CN", "协调官严禁写业务代码或手工解冲突。")):
@@ -581,6 +604,8 @@ class RepoValidationTest(unittest.TestCase):
             body = manifest["append_system_prompt"].replace("{{SKILL_PATH:paseo-engineering}}",
                                                             "bundle/skills/paseo-engineering/SKILL.md")
             shared = f"<!-- paseo-shared:start -->\n{body}\nOther skill.\n<!-- paseo-shared:end -->"
+            full_ban = ban if suffix else "The Coordinator never writes production code or resolves conflicts manually."
+            listed = shared.replace("Other skill.", "Notes\n- " + full_ban)
             old = f"bundle/paseo-engineering/SKILL.md {ban}"
             ambiguous = []
             for kind in ("engineering", "shared"):
@@ -606,7 +631,7 @@ class RepoValidationTest(unittest.TestCase):
                            "<!-- paseo-shared:start -->" + ban,
                            shared.replace(body, "old/paseo-engineering/SKILL.md review-policy.json "
                                           "role-routes.json select_roles.py"),
-                           shared.replace("L1", "old"), shared.replace("Other skill.", ban),
+                           shared.replace("L1", "old"), shared.replace("Other skill.", ban), listed,
                            install.BLOCK_START + shared + install.BLOCK_END, ban, broken, wrapped,
                            shared.replace("Other skill.", wrapped), broken.replace("engineering", "shared")] + ambiguous
                     for text in bad:

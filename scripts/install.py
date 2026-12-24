@@ -143,12 +143,26 @@ def _legacy_rule(sentence: str) -> bool:
             r"|Gear1由独立Gitworktree\[Worker\]实施并由独立\[Reviewer\]审查", text.replace(" ", "")))
 
 
+def _rule_candidates(text: str):
+    """Read Markdown layout for comparison only. Keep soft wraps within rules."""
+    text = re.sub(r"\*{2,}|[_`]+", "", text)
+    text = "\n".join(line.rstrip() for line in text.splitlines())
+    text = re.sub(r"(?m)^[ \t]*(?:>[ \t]*)+", "", text)
+    # A new item or heading ends the previous instruction even without a period.
+    marker = r"(?:[-+*•]|#{1,6}|\d+[.)])(?=[ \t])|[（(]\d+[）)]|[一二三四五六七八九十\d]+[、．）]"
+    text = re.sub(rf"(?m)^[ \t]*(?:{marker})[ \t]*(?:\[[ xX]\][ \t]+)?", "\n\n", text)
+    text = text.replace("*", "")
+    for sentence in re.split(r"[.。!?！？;；]|\n\s*\n|<!-- paseo-shared:(?:start|end) -->", text):
+        # A rule may follow an unpunctuated line. Preserve comma-led qualifications
+        # and all trailing text so a wrapped local condition stays part of the rule.
+        for start in re.finditer(r"\A|(?<![,，:：])\n", sentence):
+            yield sentence[start.end():]
+
+
 def validate_prompt(prompt: str) -> None:
     _validate_boundaries(prompt)
-    # Keep sentence boundaries between independently owned pieces of text.
     rest = BLOCK_RE.sub("\n\n", prompt)
-    sentences = re.split(r"[.。!?！？;；]|\n\s*\n|<!-- paseo-shared:(?:start|end) -->", rest)
-    if any(_legacy_rule(sentence) for sentence in sentences):
+    if any(_legacy_rule(sentence) for sentence in _rule_candidates(rest)):
         raise ValueError("Conflicting coordinator instructions outside the standalone block")
     # Fleet and outside text are owned elsewhere. Require the actual localized
     # body in shared instructions, allowing path expansion.
