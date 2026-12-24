@@ -25,7 +25,7 @@
 
 4. **只写在提示词里的规则，赶进度时必被跳过**：Worker 自己“审”自己、审批通过后偷偷追加提交、带着未清零的 blocker 合入。
 
-默认由**Gemini 协调官**在同一主会话持续负责调研和讨论。协调官可按需自行调研或委派 [Explorer] 独立只读取证，无需另行征求同意。主会话负责核验和整合证据、跟进追问并作出最终判断。复用已有证据，避免不必要的切换。尊重用户的模型偏好，无法原地使用 Gemini 时说明限制和实际模型，保留上下文。
+**协调官**在当前主会话中持续负责调研和讨论。协调官可按需自行调研或委派 [Explorer] 独立只读取证，无需另行征求同意。主会话负责核验和整合证据、跟进追问并作出最终判断。复用已有证据，避免不必要的切换。尊重用户的模型偏好，说明实际模型和切换限制，保留上下文。
 
 仅需建议时给出建议即止。方案确定且获授权实施后才进入实施流程。新证据推翻结论时，由主会话重新判断。
 
@@ -232,11 +232,19 @@ python3 scripts/install.py --lang zh-CN --skills repo-hardening,oss-showcase,rel
 
 ## 维护独立审查策略
 
-只改 [`skills/paseo-engineering/review-policy.json`](skills/paseo-engineering/review-policy.json)。安装器、角色模板和守门员都指向这份文件。v2 的 `quota_fallback` 统一控制普通和高风险任务的额度降级，`max_age_seconds` 限制额度证据的有效时长。按[登记说明](skills/paseo-engineering/references/child-ledger.md#registration)绑定真实会话。
+额度策略统一配置在 [`skills/paseo-engineering/review-policy.json`](skills/paseo-engineering/review-policy.json)。安装器、角色模板和守门员都指向这份文件。v2 的 `quota_fallback` 统一控制普通和高风险任务的额度降级，`max_age_seconds` 限制额度证据的有效时长。按[登记说明](skills/paseo-engineering/references/child-ledger.md#registration)绑定真实会话。
 
-在 [Paseo 角色配置](skills/paseo-engineering/references/child-ledger.md#role-selection) 中维护默认模型、推理强度和模式，保留各机器的覆盖设置。每批用 `list_profiles` 读取生效角色及关联用量，按服务商核对一次模型目录。无需试发推理请求、另起轮询服务或另建持久缓存。跨族检查优先使用守护进程的常规读数，每次降级及其重试都要重新刷新。
+### 按职责设置候选顺序
 
-先判断模型能否胜任角色，再看额度。仅部分池耗尽时，Paseo 按目录核实四个生效的 Worker 和 Reviewer 角色，用确切的 provider/model 确定合格额度池。例如，若这两个职责的 Gemini 池均已耗尽，Codex 有能力和额度承担两项职责，就可由不同 Codex 会话接手，无需用完角色之外的 Gemini CLI 型号余额。反向同理。合格池额度不明不能作为降级依据。[Gemini CLI 登记](skills/paseo-engineering/references/child-ledger.md#registration)单独核验原生会话，ACP 仅表示传输方式。
+在 Fleet 的角色页新增或复制一份配置来使用新模型。把配置加入相应职责的候选列表，调整优先级后发布并同步。协调、分诊、探索、反证、开发、审查六类职责可以复用原有的八份配置。[role-routes.json](skills/paseo-engineering/role-routes.json) 按优先级记录配置 ID，界面展示排序不影响选型。各设备使用本机覆盖后的实际 provider/model、模式和推理强度。独立安装可先修改源文件中的候选顺序。`--check` 和 `--prompt-only` 都核验四个入口，保留 Fleet 已安装的候选顺序。
+
+派单前，在已安装的技能目录运行[候选选择程序](skills/paseo-engineering/references/child-ledger.md#role-selection)。先用 `python3 -B scripts/select_roles.py --role worker --json` 选择开发与审查组合。为 `reviewer` 和 `redteam` 选型时加上 `--counterpart provider/model`，分别传入实际开发者和设计者的路线。优先寻找可行的跨族组合，其次按 Worker 和 Reviewer 各自的候选顺序选择。若首选开发者无法匹配跨族审查员，而第二位可以，就选第二位。
+
+返回 `selected` 时自动采用选中的配置创建新会话。若模式尚未核实，先通过 MCP 确认准确的模式 ID。不得提高权限，实质工作前必须登记。返回 `wait` 时等待，查看 `reason` 和 `skipped` 了解原因。复用 CLI 的批量读数，仅用 `list_profiles` 等 MCP 工具补查缺项，不发推理探针。选型结果不授予派单权限，也不会改变已有会话的身份。
+
+核实各职责的合格额度池。例如，Gemini 开发和审查候选的适用池均已耗尽，Codex 有能力和额度承担两项职责，就可由不同 Codex 会话接手，无需用完候选之外的 Gemini CLI 型号余额。反向同理。合格池额度不明不能作为降级依据。[Gemini CLI 登记](skills/paseo-engineering/references/child-ledger.md#registration)单独核验原生会话，ACP 仅表示传输方式。
+
+### 逐次核验派单资格
 
 默认由 Gemini 或 Codex/OpenAI 任一族实施，另一族审查。缺少额度报告不影响身份和资格可确认的跨族工作。风险与档位分开判断，使用 `triage --risk ordinary --risk-reason "<依据>"` 或将风险标为 `--risk high`。重大架构、安全和并发变更同样适用额度降级。策略开启时，确认 Gemini 所有适用额度池耗尽且 Codex 有余量，可由不同 Codex 会话实施和审查。反之可由不同 Gemini 会话承担。允许同一型号，双审 A/B 必须使用不同独立会话。设计人不得自证，参与过实现的会话不得换人后再审。风险或身份不明、数据缺失、只有一家在线或超时均不能据此降级。两族耗尽或无法确认合格配对时等待。
 

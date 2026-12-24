@@ -324,25 +324,54 @@ def fleet_ownership(home: Path) -> tuple[set[str], bool]:
     return skills, SKILL_NAME in skills or owns_profiles
 
 
-def review_policy(skill: Path) -> dict:
-    """Always execute the repository validator. Treat target installations as data only."""
+def _validator() -> dict:
+    """Execute only the repository validator. Treat all installed files as data."""
     validator = REPO_ROOT / "skills" / SKILL_NAME / "scripts" / "review_evidence.py"
     if validator.is_symlink() or not validator.is_file() or validator.resolve() != validator:
         raise ValueError("Missing or symlinked review policy validator")
-    return runpy.run_path(str(validator))["policy"](skill / "review-policy.json")
+    return runpy.run_path(str(validator))
+
+
+def review_policy(skill: Path) -> dict:
+    return _validator()["policy"](skill / "review-policy.json")
+
+
+def role_routes(skill: Path) -> dict:
+    return _validator()["role_routes"](skill / "role-routes.json")
+
+
+def _review_files(skill: Path) -> dict:
+    root = skill.resolve(strict=True)
+    files = {}
+    for rel in ("SKILL.md", "references/child-ledger.md", "scripts/flow.py", "scripts/review_evidence.py",
+                "scripts/agent_archive.py", "scripts/select_roles.py"):
+        path = root / rel
+        if path.resolve(strict=True) != path or not path.is_file():
+            raise ValueError(f"Missing or redirected review file at {path}")
+        files[rel] = path.read_bytes()
+    return files
+
+
+def verify_review_entries(user_home: Path, paseo_home: Path, fleet_managed: bool) -> None:
+    source = REPO_ROOT / "skills" / SKILL_NAME
+    policy, routes, files = review_policy(source), role_routes(source), _review_files(source)
+    if fleet_managed:
+        # A private Fleet overlay may reorder or replace the upstream candidates.
+        routes = role_routes(paseo_home / "skills" / SKILL_NAME)
+    for root in (paseo_home, user_home / ".gemini/config", user_home / ".codex", user_home / ".agents"):
+        entry = root / "skills" / SKILL_NAME
+        if review_policy(entry) != policy:
+            raise ValueError(f"Review policy differs from source at {entry}")
+        if role_routes(entry) != routes:
+            raise ValueError(f"Role routes differ from the selected installation at {entry}")
+        for rel, contents in _review_files(entry).items():
+            if contents != files[rel]:
+                raise ValueError(f"Stale review implementation at {entry / rel}")
 
 
 def check_installed(user_home: Path, paseo_home: Path, lang: str, prompt_only: bool) -> None:
     skill = paseo_home / "skills" / SKILL_NAME
-    source = REPO_ROOT / "skills" / SKILL_NAME
-    expected = review_policy(source)
-    for root in (paseo_home, user_home / ".gemini/config", user_home / ".codex", user_home / ".agents"):
-        entry = root / "skills" / SKILL_NAME
-        if review_policy(entry) != expected:
-            raise ValueError(f"Review policy differs from source at {entry}")
-        for rel in ("SKILL.md", "scripts/flow.py", "scripts/review_evidence.py", "scripts/agent_archive.py"):
-            if (entry / rel).read_bytes() != (source / rel).read_bytes():
-                raise ValueError(f"Stale review implementation at {entry / rel}")
+    verify_review_entries(user_home, paseo_home, SKILL_NAME in fleet_ownership(paseo_home)[0])
     cfg = paseo_home / "config.json"
     if cfg.is_symlink() or not cfg.is_file():
         raise ValueError("Missing or symlinked Paseo config")
@@ -353,11 +382,13 @@ def check_installed(user_home: Path, paseo_home: Path, lang: str, prompt_only: b
     if upsert_system_prompt(prompt, block) != prompt:
         raise ValueError("Engineering prompt is missing or stale")
     shared = re.findall(r"<!-- paseo-shared:start -->(.*?)<!-- paseo-shared:end -->", prompt, re.S)
-    if any("paseo-engineering/SKILL.md" in block and "review-policy.json" not in block for block in shared):
-        raise ValueError("Fleet engineering instructions predate the review policy. Sync the matching bundle")
+    markers = ("review-policy.json", "role-routes.json", "select_roles.py")
+    if any("paseo-engineering/SKILL.md" in text.replace("\\", "/") and not all(m in text for m in markers)
+           for text in shared):
+        raise ValueError("Fleet engineering instructions are stale. Sync the matching bundle")
     if not prompt_only and upsert_profiles(daemon.get("agentProfiles"), tpl["agentProfiles"]) != daemon.get("agentProfiles"):
         raise ValueError("Standalone profiles differ from source")
-    print("OK: review policy, four skill entries and engineering prompt match the selected source")
+    print("OK: review policy, role routes, four skill entries and engineering prompt match the selected source")
     if prompt_only:
         print("Profile ownership remains with Fleet or the user. Verify shared prompt and overrides in Fleet.")
 
@@ -371,12 +402,11 @@ def install_selected(args, user_home: Path, paseo_home: Path, lang: str, selecte
         policy = review_policy(REPO_ROOT / "skills" / SKILL_NAME)
         print(f"Review policy {json.dumps(policy, sort_keys=True)}")
         if args.prompt_only or SKILL_NAME in protected:
-            current = paseo_home / "skills" / SKILL_NAME
-            if review_policy(current) != policy:
-                raise ValueError("Install the matching skill through its owner before updating the prompt")
-            for rel in ("SKILL.md", "scripts/flow.py", "scripts/review_evidence.py"):
-                if (current / rel).read_bytes() != (REPO_ROOT / "skills" / SKILL_NAME / rel).read_bytes():
-                    raise ValueError(f"Install the matching {rel} before updating the prompt")
+            verify_review_entries(user_home, paseo_home, SKILL_NAME in protected)
+        else:
+            source = REPO_ROOT / "skills" / SKILL_NAME
+            role_routes(source)
+            _review_files(source)
     for skill_name in selected_skills:
         if args.prompt_only or skill_name in protected:
             print(f"Preserve existing skill {skill_name}")
@@ -427,7 +457,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-reload", action="store_true", help="Do not invoke 'paseo reload'")
     parser.add_argument("--dry-run", action="store_true", help="Print planned operations without writing files")
     parser.add_argument("--prompt-only", action="store_true", help="Update just the engineering prompt for an installed skill")
-    parser.add_argument("--check", action="store_true", help="Verify the installed review files, four entries and engineering block")
+    parser.add_argument("--check", action="store_true", help="Verify role routes, review files, four entries and engineering block")
     args = parser.parse_args(argv)
 
     lang = "zh-CN" if args.lang in ("zh", "zh-CN") else "en"
