@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Anonymous local Fleet projection. Only --refresh may contact the local daemon."""
+"""Anonymous Fleet projection. Only --refresh may contact the daemon and configured balance source."""
 
 import argparse
 import importlib.util
@@ -23,12 +23,20 @@ def main():
     result = dict(version=1, pools=[])
     try:
         device = flow.quota_cache.Device(None, flow.evidence)
+        balance = flow._load_helper("deepseek_quota").Balance(flow, device)
         if args.refresh:
+            try:
+                balance.refresh()
+            except (flow.FlowError, OSError, ValueError, RuntimeError):
+                balance = None  # Never expose a prior positive after a failed cache transaction.
             client = selector.LocalCatalog(flow.Ctx(Path.cwd(), str(device.home)))
             flow.device_read(device, client, [], refresh=True)
         else:
             device.load()
         result = device.public()
+        row = balance.view() if balance else None
+        if row:
+            result["pools"].append(row)
     except (flow.FlowError, OSError, ValueError, TypeError, KeyError, RuntimeError, AttributeError, OverflowError):
         print(json.dumps(result))
         return 2

@@ -46,7 +46,8 @@ class SelectionTests(ReviewFixture):
         scripts = root / "scripts"
         scripts.mkdir(parents=True)
         self.selector = scripts / "select_roles.py"
-        for name in ("flow.py", "select_roles.py", "quota_cache.py", "quota_status.py", "review_evidence.py", "agent_archive.py"):
+        for name in ("flow.py", "select_roles.py", "quota_cache.py", "quota_status.py", "review_evidence.py",
+                     "agent_archive.py", "deepseek_quota.py"):
             flow.write_private(scripts / name, Path(flow.__file__).with_name(name).read_text(encoding="utf-8"))
         self.config = root / "role-routes.json"
         self.policy = root / "review-policy.json"

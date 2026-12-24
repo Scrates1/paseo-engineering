@@ -55,6 +55,20 @@
       "config": "tests/specs/QuotaAccountLiveness.cfg",
       "mode": "liveness",
       "minDistinctStates": 8
+    },
+    {
+      "label": "Balance",
+      "spec": "tests/specs/Balance.tla",
+      "config": "tests/specs/Balance.cfg",
+      "mode": "safety",
+      "minDistinctStates": 10
+    },
+    {
+      "label": "BalanceLiveness",
+      "spec": "tests/specs/Balance.tla",
+      "config": "tests/specs/BalanceLiveness.cfg",
+      "mode": "liveness",
+      "minDistinctStates": 10
     }
   ],
   "brokenMutations": [
@@ -265,6 +279,38 @@
       "expectedExitCode": 12,
       "expectedStatus": "invariant",
       "expectedProperty": "NeutralSibling"
+    },
+    {
+      "label": "BalanceBrokenWrite",
+      "spec": "tests/specs/Balance.tla",
+      "config": "tests/specs/BalanceBrokenWrite.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "NoOldWrite"
+    },
+    {
+      "label": "BalanceBrokenCooldown",
+      "spec": "tests/specs/Balance.tla",
+      "config": "tests/specs/BalanceBrokenCooldown.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "PersistentCooldown"
+    },
+    {
+      "label": "BalanceBrokenExpiry",
+      "spec": "tests/specs/Balance.tla",
+      "config": "tests/specs/BalanceBrokenExpiry.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "ExpiredHidden"
+    },
+    {
+      "label": "BalanceBrokenFailure",
+      "spec": "tests/specs/Balance.tla",
+      "config": "tests/specs/BalanceBrokenFailure.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "FailClosed"
     }
   ],
   "traces": [
@@ -347,6 +393,22 @@
         "RetryPartial",
         "Neutral",
         "VerifyNeutral"
+      ]
+    },
+    {
+      "label": "Direct balance cooldown and credential rotation",
+      "spec": "tests/specs/Balance.tla",
+      "config": "tests/specs/Balance.cfg",
+      "producerCmd": "python -B tests/trace_balance.py",
+      "requiredActions": [
+        "Begin",
+        "Rotate",
+        "Discard",
+        "Success",
+        "Failure",
+        "RetryBlocked",
+        "RetryReady",
+        "Expire"
       ]
     }
   ]

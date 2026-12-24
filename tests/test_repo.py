@@ -63,6 +63,7 @@ EXPECTED_SKILL_SCRIPTS = {
     "paseo-engineering": {
         "flow.py", "agent_archive.py", "review_evidence.py", "select_roles.py", "agy_quota.py", "dispatch.py",
         "quota_cache.py", "quota_status.py", "watch_local.py", "watch_quota.py", "watch_timeline.py", "watchdog.py",
+        "deepseek_quota.py", "worker_assessment.py",
     },
     "autoresearch-loop": {"autoresearch_tool.py"},
     "formal-spec-guard": {"spec_guard.py"},
@@ -464,7 +465,9 @@ class RepoValidationTest(unittest.TestCase):
             before = cfg.read_bytes()
             stale = (REPO_ROOT / "skills" / name / "role-routes.json").read_bytes()
             for path, value in ((paths[1], stale), (paths[2], b"{}"),
-                                (entries[3] / "scripts/select_roles.py", b"raise RuntimeError()")):
+                                (entries[3] / "scripts/select_roles.py", b"raise RuntimeError()"),
+                                (entries[0] / "scripts/deepseek_quota.py", b"stale"),
+                                (entries[1] / "scripts/worker_assessment.py", b"stale")):
                 with self.subTest(target=path):
                     original = path.read_bytes()
                     path.write_bytes(value)

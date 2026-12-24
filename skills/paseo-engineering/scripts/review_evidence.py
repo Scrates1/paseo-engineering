@@ -71,7 +71,7 @@ def role_routes(path=None):
 def family(model):
     """Narrower than historical ledger recognition. No arbitrary forwards or auto routers."""
     _require(isinstance(model, str) and re.fullmatch(r"[a-z]+/[a-z0-9][a-z0-9._-]*", model)
-             and not re.search("claude|anthropic|opus|sonnet|haiku|fallback|orchestrator|auto", model),
+             and not re.search("claude|anthropic|opus|sonnet|haiku|deepseek|fallback|orchestrator|auto", model),
              "unverified or prohibited route")
     provider, leaf = model.split("/")
     if provider in ("google", "gemini", "antigravity") and re.fullmatch(r"gemini(-[a-z0-9._-]+)?", leaf):

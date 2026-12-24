@@ -56,7 +56,7 @@ elif args == ["provider", "ls", "--json"]:
 elif args[:2] == ["provider", "models"]:
     assert args[3:] == ["--json"]
     result = [{"id": m} for m in {"codex": ["gpt-6.1-sol", "gpt-6.2-astra"],
-                                  "gemini": ["auto", "gemini-3.8-flash"],
+                                  "gemini": ["auto", "gemini-3.8-flash"], "deepseek": ["deepseek-flash"],
                                   "antigravity": ["gemini-4-neon", "gemini-4-carbon"]}[args[2]]]
     if "thinking" in state:
         for model in result:
