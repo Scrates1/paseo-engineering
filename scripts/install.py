@@ -344,7 +344,7 @@ def _review_files(skill: Path) -> dict:
     root = skill.resolve(strict=True)
     files = {}
     for rel in ("SKILL.md", "references/child-ledger.md", "scripts/flow.py", "scripts/review_evidence.py",
-                "scripts/agent_archive.py", "scripts/select_roles.py"):
+                "scripts/agent_archive.py", "scripts/select_roles.py", "scripts/quota_cache.py", "scripts/quota_status.py"):
         path = root / rel
         if path.resolve(strict=True) != path or not path.is_file():
             raise ValueError(f"Missing or redirected review file at {path}")

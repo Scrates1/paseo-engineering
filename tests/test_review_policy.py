@@ -32,9 +32,9 @@ class ReviewFixture(ArchiveFixture):
             if remaining is None:
                 continue
             data = dict(id=window, remainingPct=remaining, usedPct=100 - remaining, resetsAt=reset.isoformat())
-            reports.append(dict(sourceId=source, fetchedAt=stamp, successfulAt=stamp,
+            reports.append(dict(id=source + ":local", sourceId=source, fetchedAt=stamp, successfulAt=stamp,
                                 report=dict(status="available", windows=[data])))
-        self.write(rows=self.rows(), reports=reports)
+        self.write(rows=self.rows(), reports=reports, replay=stale)
 
     def survivor(self, model):
         self.usage(50 if model == WORKER else 0, 0 if model == WORKER else 50)
@@ -116,7 +116,7 @@ class RoleProjectionTests(ReviewFixture):
         for source, limits in (("codex", [("weekly", codex)]), ("gemini", [("weekly", direct)]),
                                ("antigravity", [("gemini-weekly", agy), ("3p-weekly", third)])):
             windows = [dict(id=name, remainingPct=pct, resetsAt=reset) for name, pct in limits if pct is not None]
-            reports.append(dict(sourceId=source, fetchedAt=stamp, successfulAt=stamp,
+            reports.append(dict(id=source + ":local", sourceId=source, fetchedAt=stamp, successfulAt=stamp,
                                 report=dict(status="available", windows=windows)))
         self.reads = []
 
@@ -132,11 +132,16 @@ class RoleProjectionTests(ReviewFixture):
                 defaults.append(dict(defaults[1], id="paseo_eng_redteam_codex"))
                 return dict(value=profiles if profiles is not None else defaults)
             self.assertIn(args, (("usage",), ("usage", "--refresh")))
+            if "--refresh" in args:
+                fresh = datetime.now(timezone.utc).isoformat()
+                return [dict(row, fetchedAt=fresh, successfulAt=fresh) for row in reports]
             return reports
 
         self.st = dict(task_token="task", review_policy="2+2", dispatch_policy=2, alignment_epoch=1,
                        risk=dict(level="high", reason="architecture"))
-        self.ctx = SimpleNamespace(dispatch_client=SimpleNamespace(read=read))
+        home = self.tmp / str(uuid.uuid4())
+        home.mkdir()
+        self.ctx = SimpleNamespace(dispatch_client=SimpleNamespace(read=read), paseo_home=home)
 
     def dispatch(self, model, author=None, *, command="enter-review", notice=True):
         def person(value):
@@ -198,7 +203,7 @@ class RoleProjectionTests(ReviewFixture):
                     with self.assertRaisesRegex(flow.FlowError, "eligible review"):
                         self.dispatch(worker, command="assign-worker", notice=notice)
                     self.assertEqual(self.reads.count(tuple(self.config[:-1])), 1)
-                    self.assertEqual(self.reads.count(("usage", "--refresh")), 1)
+                    self.assertEqual(self.reads.count(("usage", "--refresh")), int(notice))
                     self.assertNotIn("degradations", self.st)
             self.projection(profiles=profiles, budgets=(50, 50, 50, 50))
             with patch.object(flow.evidence, "ROLE_ROUTES", path):
@@ -246,7 +251,7 @@ class RoleProjectionTests(ReviewFixture):
                         with self.assertRaisesRegex(flow.FlowError, "eligible review"):
                             self.dispatch(worker, command="assign-worker", notice=notice)
                         self.assertNotIn("degradations", self.st)
-                        self.assertEqual(self.reads.count(("usage", "--refresh")), 1)
+                        self.assertEqual(self.reads.count(("usage", "--refresh")), int(notice))
 
     def test_exhausted_reviewers_are_decisive_before_incomplete_worker_evidence(self):
         direct = "gemini/gemini-3.8-flash"
@@ -355,7 +360,7 @@ class RoleProjectionTests(ReviewFixture):
         self.begin()
         self.usage(50, 0)
         data = json.loads(self.data.read_bytes())
-        data["reports"].append(dict(data["reports"][0], sourceId="gemini"))
+        data["reports"].append(dict(data["reports"][0], id="gemini:local", sourceId="gemini"))
         self.write(**data, providers=["codex", "antigravity", "gemini"], profiles=active_profiles(), thinking=["high"])
         self.command(*self.isolate)
         worker = self.registered("Worker", WORKER, runtime=dict(thinkingOptionId="high"))
@@ -371,7 +376,7 @@ class RoleProjectionTests(ReviewFixture):
         self.passed()
         self.complete()
         self.assertEqual(self.calls("daemon"), [self.config] * 6)
-        self.assertEqual(self.calls("usage").count(["usage", "--refresh", "--json"]), 6)
+        self.assertEqual(self.calls("usage").count(["usage", "--refresh", "--json"]), 5)
         for receipt in self.ledger()["degradations"]:
             self.assertEqual(receipt["quota"]["google"]["state"], "available")
             self.assertEqual(receipt["eligibility"]["roles"]["google"]["reviewer"]["state"], "exhausted")
@@ -466,35 +471,45 @@ class UsageReadTests(ReviewFixture):
         aid = self.registered("Worker", worker)
         return ("assign-worker", "--slice", "fix", "--model", worker, "--agent-id", aid)
 
-    def test_normal_cross_family_uses_one_cached_read_per_command(self):
+    def test_normal_cross_family_reuses_device_snapshot(self):
         assign = self.assign()
         self.split_reports((50, 50), (0, 0))
         self.check_calls([self.cached], *assign)
         self.commit(self.wt("fix"), "change", "ready")
         cross = self.registered("Reviewer", REVIEWER)
-        self.check_calls([self.cached], *self.enter_args(cross, REVIEWER))
-        self.check_calls([self.cached], "record-review", "--slice", "fix", "--verdict", "PASS", "--blockers", "0")
-        self.check_calls([self.cached], "integrate", "--slice", "fix")
+        self.check_calls([], *self.enter_args(cross, REVIEWER))
+        self.check_calls([], "record-review", "--slice", "fix", "--verdict", "PASS", "--blockers", "0")
+        self.check_calls([], "integrate", "--slice", "fix")
         self.assertFalse(self.ledger().get("degradations"))
 
     def test_cached_exhaustion_needs_positive_route_recovery(self):
         assign = self.assign()
-        both = [self.cached, self.fresh]
-        for cached, fresh, options in (
-                ((0, 50), (0, 50), {}), ((0, 50), (None, 50), {}), ((0, 50), (50, 50), {"fail": True}),
-                ((50, 0), (50, None), {}), ((0, 50), (None, None), {"stale": True}),
-                ((0, 50), (None, None), {"expired": True}), ((50, 50), (0, 50), {"stale": True})):
-            self.split_reports(cached, fresh, **options)
-            self.check_calls(both, *assign, rejected=True)
+        self.split_reports((0, 50), (0, 50))
+        self.check_calls([self.cached], *assign, rejected=True)
+        for fresh, fail in (((None, 50), False), ((50, 50), True), ((None, None), False)):
+            self.split_reports((0, 50), fresh, fail=fail)
+            self.check_calls([], *assign, rejected=True)
+            self.check_calls([self.fresh], *assign, *DISCLOSED, rejected=True)
         self.split_reports((0, 50), (50, 50))
-        self.check_calls(both, *assign)
+        self.check_calls([self.fresh], *assign, *DISCLOSED)
+
+    def test_stale_zero_survives_ttl(self):
+        assign = self.assign()
+        self.split_reports((0, 50), (None, None), stale=True)
+        self.check_calls([self.cached, ["usage", "inspect", "antigravity:local", "--refresh", "--json"]],
+                         *assign, rejected=True)
 
     def test_unknown_cross_family_can_continue_without_exhaustion(self):
         assign = self.assign()
         self.split_reports((None, None), (None, None), fail=True)
         self.check_calls([self.cached], *assign)
+        self.check_calls([], *assign)
+
+    def test_stale_available_refreshes_only_due_reports(self):
+        assign = self.assign()
         self.split_reports((50, 50), (None, None), stale=True, fail=True)
-        self.check_calls([self.cached, self.fresh], *assign)
+        self.check_calls([self.cached] + [["usage", "inspect", key + ":local", "--refresh", "--json"]
+                                          for key in ("antigravity", "codex")], *assign)
 
     def test_only_cached_usage_has_a_short_timeout(self):
         assign = self.assign()
@@ -538,11 +553,11 @@ class UsageReadTests(ReviewFixture):
         self.command("align", "--slices", "fix", "--verify-cmd", self.success, "--auto-authorized")
         self.pre_review()
         self.implement_as(WORKER, disclosure=())
-        self.assertEqual(self.calls("usage"), [self.cached] * 3)
+        self.assertEqual(self.calls("usage"), [self.cached])
         for first, second in (("A", "B"), ("B", "A")):
             cross = self.registered("Reviewer", REVIEWER)
             same = self.registered("Reviewer", WORKER)
-            self.check_calls([self.cached], *self.enter_args(cross, REVIEWER, lens=first))
+            self.check_calls([], *self.enter_args(cross, REVIEWER, lens=first))
             self.passed(first)
             before = len(self.calls())
             self.check_calls([self.fresh], *self.enter_args(same, lens=second), *DISCLOSED, rejected=True)
@@ -553,6 +568,9 @@ class UsageReadTests(ReviewFixture):
             self.assertCountEqual([c[1] for c in calls if c[0] == "inspect"],
                                   [cross, same, self.slice("fix")["worker_agent_id"]])
             self.command("reopen-review", "--slice", "fix", "--reason", "quota changed")
+            self.split_reports((50, 50), (50, 50))
+            flow.quota_snapshot(flow.Ctx(self.run_dir, self.home), self.ledger(), refresh=True)
+            self.split_reports((50, 50), (50, 0))
 
     def forced_path(self, model, survivor):
         assign = self.assign(model)
@@ -718,6 +736,9 @@ class ReviewPolicyTests(ReviewFixture):
                 self.refused(*self.enter_args(reviewer), *DISCLOSED)
             self.usage(None, None)
             cross = self.registered("Reviewer", REVIEWER)
+            self.refused(*self.enter_args(cross, REVIEWER))
+            self.usage(50, 50)
+            flow.quota_snapshot(flow.Ctx(self.run_dir, self.home), self.ledger(), refresh=True)
             self.command(*self.enter_args(cross, REVIEWER))
             self.passed()
 

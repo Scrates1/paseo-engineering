@@ -240,7 +240,7 @@ python3 scripts/install.py --lang zh-CN --skills repo-hardening,oss-showcase,rel
 
 派单前，在已安装的技能目录运行[候选选择程序](skills/paseo-engineering/references/child-ledger.md#role-selection)。先用 `python3 -B scripts/select_roles.py --role worker --json` 选择开发与审查组合。为 `reviewer` 和 `redteam` 选型时加上 `--counterpart provider/model`，分别传入实际开发者和设计者的路线。优先寻找可行的跨族组合，其次按 Worker 和 Reviewer 各自的候选顺序选择。若首选开发者无法匹配跨族审查员，而第二位可以，就选第二位。
 
-返回 `selected` 时自动采用选中的配置创建新会话。若模式尚未核实，先通过 MCP 确认准确的模式 ID。不得提高权限，实质工作前必须登记。返回 `wait` 时等待，查看 `reason` 和 `skipped` 了解原因。复用 CLI 的批量读数，仅用 `list_profiles` 等 MCP 工具补查缺项，不发推理探针。选型结果不授予派单权限，也不会改变已有会话的身份。
+返回 `selected` 时自动采用选中的配置创建新会话。若模式尚未核实，先通过 MCP 确认准确的模式 ID。不得提高权限，实质工作前必须登记。返回 `requires_refresh=true` 时无需询问，自动给原命令加 `--refresh` 重跑一次。其余 `wait` 结果需等待，查看 `reason` 和 `skipped` 了解原因。复用 CLI 的批量读数，仅用 `list_profiles` 等 MCP 工具补查缺项，不发推理探针。选型结果不授予派单权限，也不会改变已有会话的身份。
 
 核实各职责的合格额度池。例如，Gemini 开发和审查候选的适用池均已耗尽，Codex 有能力和额度承担两项职责，就可由不同 Codex 会话接手，无需用完候选之外的 Gemini CLI 型号余额。反向同理。合格池额度不明不能作为降级依据。[Gemini CLI 登记](skills/paseo-engineering/references/child-ledger.md#registration)单独核验原生会话，ACP 仅表示传输方式。
 

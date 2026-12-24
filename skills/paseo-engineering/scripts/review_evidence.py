@@ -460,6 +460,10 @@ def _summary(routes, entries, now, ttl):
             pools.append(_pool(matches[0], prefix, now, ttl))
         except (TypeError, ValueError, AttributeError, KeyError, OverflowError):
             pools.append(dict(source=source, state="unknown"))
+    return summarize(pools)
+
+
+def summarize(pools):
     providers = [p["source"] for p in pools if p["state"] == "available"]
     exhausted = pools and all(p["state"] == "exhausted" for p in pools)
     return dict(pools=pools, providers=providers,

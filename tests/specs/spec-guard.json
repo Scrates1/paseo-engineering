@@ -27,6 +27,20 @@
       "config": "tests/specs/ReviewLiveness.cfg",
       "mode": "liveness",
       "minDistinctStates": 60
+    },
+    {
+      "label": "Quota",
+      "spec": "tests/specs/Quota.tla",
+      "config": "tests/specs/Quota.cfg",
+      "mode": "safety",
+      "minDistinctStates": 20
+    },
+    {
+      "label": "QuotaLiveness",
+      "spec": "tests/specs/Quota.tla",
+      "config": "tests/specs/QuotaLiveness.cfg",
+      "mode": "liveness",
+      "minDistinctStates": 20
     }
   ],
   "brokenMutations": [
@@ -149,6 +163,38 @@
       "expectedExitCode": 12,
       "expectedStatus": "invariant",
       "expectedProperty": "Approved"
+    },
+    {
+      "label": "QuotaBrokenHit",
+      "spec": "tests/specs/Quota.tla",
+      "config": "tests/specs/QuotaBrokenHit.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "SingleRead"
+    },
+    {
+      "label": "QuotaBrokenProof",
+      "spec": "tests/specs/Quota.tla",
+      "config": "tests/specs/QuotaBrokenProof.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "ForcedOnly"
+    },
+    {
+      "label": "QuotaBrokenZero",
+      "spec": "tests/specs/Quota.tla",
+      "config": "tests/specs/QuotaBrokenZero.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "KeepZero"
+    },
+    {
+      "label": "QuotaBrokenLogin",
+      "spec": "tests/specs/Quota.tla",
+      "config": "tests/specs/QuotaBrokenLogin.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "LoginScoped"
     }
   ],
   "traces": [
@@ -197,6 +243,20 @@
         "Recover",
         "Reopen",
         "Merge"
+      ]
+    },
+    {
+      "label": "Device quota recheck and recovery",
+      "spec": "tests/specs/Quota.tla",
+      "config": "tests/specs/Quota.cfg",
+      "producerCmd": "python -B tests/trace_quota.py",
+      "requiredActions": [
+        "Queue",
+        "Load",
+        "Hit",
+        "Reject",
+        "Confirm",
+        "Invalidate"
       ]
     }
   ]

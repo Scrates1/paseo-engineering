@@ -46,7 +46,7 @@ class SelectionTests(ReviewFixture):
         scripts = root / "scripts"
         scripts.mkdir(parents=True)
         self.selector = scripts / "select_roles.py"
-        for name in ("flow.py", "select_roles.py", "review_evidence.py", "agent_archive.py"):
+        for name in ("flow.py", "select_roles.py", "quota_cache.py", "quota_status.py", "review_evidence.py", "agent_archive.py"):
             flow.write_private(scripts / name, Path(flow.__file__).with_name(name).read_text(encoding="utf-8"))
         self.config = root / "role-routes.json"
         self.policy = root / "review-policy.json"
@@ -79,6 +79,22 @@ class SelectionTests(ReviewFixture):
         result = json.loads(process.stdout)
         self.assertEqual(result["status"], "wait" if expected else "selected")
         return result
+
+    def test_fleet_refresh_is_visible_to_selector_but_never_authorizes_it(self):
+        self.configure((50, 0))
+        status = [sys.executable, "-I", "-B", str(self.selector.with_name("quota_status.py")), "--json"]
+        self.assertEqual(json.loads(subprocess.check_output(status))["pools"], [])
+        self.assertFalse(self.calls("usage"))
+        manual = json.loads(subprocess.check_output(status + ["--refresh"]))
+        self.assertEqual(self.calls("usage"), [["usage", "--refresh", "--json"]])
+        self.assertEqual(json.loads(subprocess.check_output(status)), manual)
+        pending = self.select("worker", expected=2)
+        self.assertTrue(pending["requires_refresh"])
+        self.assertFalse(any(call[0] == "usage" for call in self.batch))
+        self.configure((50, 50))
+        subprocess.check_output(status + ["--refresh"])
+        self.assertFalse(self.select("worker")["fallback"])
+        self.assertFalse(any(call[0] == "usage" for call in self.batch))
 
     def test_pair_order_and_unsupported_choices(self):
         self.routes["roles"].update(worker=["missing", "bad-thinking", "primary", "backup"],
@@ -125,18 +141,23 @@ class SelectionTests(ReviewFixture):
         for budgets, provider, worker in (((50, 0), "codex", WORKER),
                                           ((0, 50), "antigravity", "antigravity/gemini-4-carbon")):
             self.configure(budgets)
+            if provider == "antigravity":
+                self.select("worker", "--refresh")
             for role, args in (("worker", ()), ("reviewer", ("--counterpart", worker)),
                                ("redteam", ("--counterpart", worker))):
-                result = self.select(role, *args)
+                pending = self.select(role, *args, expected=2)
+                self.assertTrue(pending["requires_refresh"])
+                self.assertNotIn(["usage", "--refresh", "--json"], self.batch)
+                result = self.select(role, *args, "--refresh")
                 self.assertEqual(result["selected"]["provider"], provider)
                 self.assertTrue(result["requires_disclosure"] and result["refreshed"])
                 self.assertIn(["usage", "--refresh", "--json"], self.batch)
                 self.assertTrue(result["eligibility"]["reason"])
             cached = json.loads(self.data.read_bytes())["reports"]
             self.configure((50, 50), cached_reports=cached)
-            self.assertFalse(self.select("worker")["fallback"])
+            self.assertFalse(self.select("worker", "--refresh")["fallback"])
             self.configure((None, None), cached_reports=cached, refresh_fails=True)
-            self.select("worker", expected=2)
+            self.select("worker", "--refresh", expected=2)
         self.configure((50, 0))
         flow.write_private(self.policy, json.dumps(dict(evidence.policy(), quota_fallback=False)))
         self.select("worker", "--refresh", expected=2)
@@ -157,8 +178,8 @@ class SelectionTests(ReviewFixture):
         self.routes["roles"].update(worker=["backup", "primary"], reviewer=["backup", "challenge", "primary"],
                                     redteam=["challenge", "primary"])
         self.configure((50, 0))
-        self.assertEqual(self.select("worker")["selected"]["id"], "backup")
-        self.assertEqual(self.select("redteam", "--counterpart", WORKER)["selected"]["id"], "challenge")
+        self.assertEqual(self.select("worker", "--refresh")["selected"]["id"], "backup")
+        self.assertEqual(self.select("redteam", "--counterpart", WORKER, "--refresh")["selected"]["id"], "challenge")
         with patch.object(evidence, "ROLE_ROUTES", self.config):
             self.begin("2")
             author = self.child("Explorer", model=WORKER)
