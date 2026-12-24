@@ -550,6 +550,30 @@ class RepoValidationTest(unittest.TestCase):
             with self.subTest(ban=ban), self.assertRaises(ValueError):
                 install.upsert_system_prompt(ban, "new")
 
+    def test_ambiguous_prompt_body_is_never_replaced(self):
+        for kind in ("engineering", "shared"):
+            start, end = (f"<!-- paseo-{kind}:{edge} -->" for edge in ("start", "end"))
+            for inner in ("<!-- unrelated -->", "<!--", "-->", "paseo_engineering:end", "paseo-\nshared:start"):
+                with self.subTest(kind=kind, inner=inner), self.assertRaises(ValueError):
+                    install.upsert_system_prompt(start + "A" + inner + "PERSONAL" + "B" + end, "new")
+        old = install.BLOCK_START + "old" + install.BLOCK_END
+        personal = "<!-- unrelated -->\n仅在 L3 时，主会话不得写业务代码。\n"
+        self.assertEqual(install.upsert_system_prompt(old + personal + old, "new"), "new" + personal)
+
+    def test_personal_prompt_limits_are_not_blanket_bans(self):
+        for rule in ("仅在 L3 时，主会话不得写业务代码。", "主会话不得写业务代码，除非获准。",
+                     "The Coordinator must not write production code during L3.",
+                     "仅在 L3 时，\n主会话不得写业务代码。",
+                     "The Coordinator must not write production code\nduring L3.",
+                     "For this task the Coordinator never writes production code.",
+                     "Gear 1 uses an isolated workspace for this project."):
+            with self.subTest(rule=rule):
+                self.assertEqual(install.upsert_system_prompt(rule, "new"), "new\n\n" + rule)
+        for ban in ("主会话不得写业务代码。", "The Coordinator must not write production code.",
+                    "The Coordinator never\nwrites production code or resolves conflicts manually."):
+            with self.subTest(ban=ban), self.assertRaises(ValueError):
+                install.upsert_system_prompt("Personal. " + ban + " More.", "new")
+
     def test_risk_prompt_conflicts_and_install_order(self):
         for lang, suffix, ban in (("en", "", "The Coordinator never writes production code."),
                                   ("zh-CN", ".zh-CN", "协调官严禁写业务代码或手工解冲突。")):
@@ -557,6 +581,13 @@ class RepoValidationTest(unittest.TestCase):
             body = manifest["append_system_prompt"].replace("{{SKILL_PATH:paseo-engineering}}",
                                                             "bundle/skills/paseo-engineering/SKILL.md")
             shared = f"<!-- paseo-shared:start -->\n{body}\nOther skill.\n<!-- paseo-shared:end -->"
+            old = f"bundle/paseo-engineering/SKILL.md {ban}"
+            ambiguous = []
+            for kind in ("engineering", "shared"):
+                start, end = (f"<!-- paseo-{kind}:{edge} -->" for edge in ("start", "end"))
+                for prefix in ("paseo_", "paseo-\n", ""):
+                    inner = (end + "PERSONAL" + start).replace("paseo-", prefix) if prefix else "PERSONAL"
+                    ambiguous.append(start + old + inner + old + end)
             for first in (True, False):
                 with self.subTest(lang=lang, shared_first=first), tempfile.TemporaryDirectory() as tmp:
                     home = Path(tmp).resolve()
@@ -565,6 +596,8 @@ class RepoValidationTest(unittest.TestCase):
                     args = ["--lang", lang, "--home", str(home), "--no-reload", "--skills", "paseo-engineering"]
                     custom = ("The Coordinator must not write to global configuration." if lang == "en"
                               else "主会话不得覆写用户未提交的文件。主会话不得写入全局配置。")
+                    custom += ("The Coordinator must not write production code during L3." if lang == "en"
+                               else "仅在 L3 时，主会话不得写业务代码。")
                     wrapped = ban.replace("never ", "never\n").replace("严禁", "严禁\n")
                     broken = (install.BLOCK_START + "old<!-- paseo-engineering_end -->PERSONAL"
                               "<!-- paseo-engineeringstart -->old" + install.BLOCK_END)
@@ -575,7 +608,7 @@ class RepoValidationTest(unittest.TestCase):
                                           "role-routes.json select_roles.py"),
                            shared.replace("L1", "old"), shared.replace("Other skill.", ban),
                            install.BLOCK_START + shared + install.BLOCK_END, ban, broken, wrapped,
-                           shared.replace("Other skill.", wrapped), broken.replace("engineering", "shared")]
+                           shared.replace("Other skill.", wrapped), broken.replace("engineering", "shared")] + ambiguous
                     for text in bad:
                         initial = json.dumps({"daemon": {"appendSystemPrompt": custom + text}}).encode()
                         cfg.write_bytes(initial)

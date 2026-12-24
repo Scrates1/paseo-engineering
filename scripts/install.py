@@ -110,30 +110,48 @@ def link_or_copy(src: Path, dst: Path, copy_mode: bool, dry_run: bool) -> None:
     print(f"Copied {dst} <- {src}")
 
 
+def _validate_boundaries(prompt: str) -> None:
+    """Only unambiguous, non-nested pairs can delimit replaceable text."""
+    pair = r"<!-- paseo-(engineering|shared):start -->(.*?)<!-- paseo-\1:end -->"
+    fragment = r"paseo[\W_]*(?:engineering|shared)"
+    orphan = rf"<!--\s*{fragment}|{fragment}[\W_]*(?:start|end)\s*-->"
+    # Each historical engineering template has one skill reference, even
+    # before installation. Two bodies can survive losing both inner markers.
+    skill = r"\{\{SKILL_PATH(?::paseo-engineering)?\}\}|paseo-engineering[/\\]SKILL\.md"
+    pos = 0
+    for block in re.finditer(pair, prompt, re.S):
+        if re.search(orphan, prompt[pos:block.start()], re.I):
+            raise ValueError("Unpaired managed prompt marker")
+        body = block.group(2)
+        if (re.search(rf"<!--|-->|{fragment}[\W_]*(?:start|end)", body, re.I)
+                or len(re.findall(skill, body, re.I)) > 1):
+            raise ValueError("Ambiguous managed prompt boundaries")
+        pos = block.end()
+    if re.search(orphan, prompt[pos:], re.I):
+        raise ValueError("Unpaired managed prompt marker")
+
+
+def _legacy_rule(sentence: str) -> bool:
+    """Recognize complete old directives, preserving scoped user instructions."""
+    text = " ".join(sentence.split())
+    return bool(re.fullmatch(
+        r"(?:the )?(?:coordinator|primary session) (?:never|must not|cannot) "
+        r"(?:directly )?writes? (?:production|business) code(?: or resolves conflicts manually)?"
+        r"|Gear 1 uses an isolated Git worktree \[Worker\] and an independent \[Reviewer\]", text, re.I)
+        or re.fullmatch(
+            r"(?:协调官|主会话)(?:严禁|禁止|不得|不能|禁)(?:直接)?(?:编写|写)(?:业务|生产)代码(?:或手工解(?:合并)?冲突)?"
+            r"|Gear1由独立Gitworktree\[Worker\]实施并由独立\[Reviewer\]审查", text.replace(" ", "")))
+
+
 def validate_prompt(prompt: str) -> None:
-    """Allow separate managed blocks only. Never guess the extent of user text."""
-    active = None
-    # Scan prefixes before matching complete blocks. Damaged inner delimiters
-    # (including a missing colon) must never make two blocks look like one.
-    markers = r"<!--\s*paseo-(engineering|shared)|paseo-(?:engineering|shared)[:_-]?(?:start|end)\s*-->"
-    for marker in re.finditer(markers, prompt, re.I):
-        name = (marker.group(1) or "").lower()
-        token = f"<!-- paseo-{name}:{'end' if active else 'start'} -->"
-        if (active and name != active) or not prompt.startswith(token, marker.start()):
-            raise ValueError("Malformed or overlapping managed prompt markers")
-        active = None if active else name
-    if active:
-        raise ValueError("Unclosed managed prompt block")
-    # A complete standalone block is replaceable. Fleet and outside text are
-    # owned elsewhere. Require the actual localized body, allowing path expansion.
-    rest = BLOCK_RE.sub("", prompt)
-    # Match the obsolete blanket rules across line wraps. Local restrictions
-    # on user files or configuration remain personal instructions.
-    if (re.search(r"\b(?:coordinator|primary session)\s+(?:never|must not|cannot)\s+"
-                  r"(?:directly\s+)?writes?\s+(?:production|business)\s+code\b", rest, re.I)
-            or re.search(r"(?:协调官|主会话)(?:严禁|禁止|不得|不能|禁)(?:直接)?(?:编写|写)(?:业务|生产)代码",
-                         re.sub(r"\s+", "", rest))):
+    _validate_boundaries(prompt)
+    # Keep sentence boundaries between independently owned pieces of text.
+    rest = BLOCK_RE.sub("\n\n", prompt)
+    sentences = re.split(r"[.。!?！？;；]|\n\s*\n|<!-- paseo-shared:(?:start|end) -->", rest)
+    if any(_legacy_rule(sentence) for sentence in sentences):
         raise ValueError("Conflicting coordinator instructions outside the standalone block")
+    # Fleet and outside text are owned elsewhere. Require the actual localized
+    # body in shared instructions, allowing path expansion.
     for lang in ("en", "zh-CN"):
         tpl = REPO_ROOT / "profiles" / f"paseo-profiles.{lang}.json"
         body = json.loads(tpl.read_text(encoding="utf-8"))["appendSystemPromptTemplate"]
@@ -141,9 +159,8 @@ def validate_prompt(prompt: str) -> None:
         path = r"(?:[^\r\n<>]*?paseo-engineering[/\\]SKILL\.md|\{\{SKILL_PATH:paseo-engineering\}\})"
         rest = re.sub(re.escape(before) + path + re.escape(after), "", rest)
     shared = re.findall(r"<!-- paseo-shared:start -->(.*?)<!-- paseo-shared:end -->", rest, re.S)
-    if (re.search(r"Gear\s+1\s+(?:uses an isolated|由独立)", rest)
-            or any(re.search(r"paseo-engineering[/\\]SKILL\.md|SKILL_PATH:paseo-engineering|select_roles\.py",
-                             block) for block in shared)):
+    if any(re.search(r"paseo-engineering[/\\]SKILL\.md|SKILL_PATH:paseo-engineering|select_roles\.py",
+                     block) for block in shared):
         raise ValueError("Fleet engineering instructions are stale. Sync the matching bundle")
 
 
