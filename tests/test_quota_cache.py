@@ -112,6 +112,76 @@ class DeviceTest(unittest.TestCase):
         self.assertNotIn(KEY, self.query(True))
         self.assertEqual(self.calls.count(("usage", "--refresh")), 6)
 
+    def test_bad_refresh_never_hides_binding_zero(self):
+        self.query()
+        self.time += timedelta(seconds=1)
+        row = self.report(80, 70)
+        for candidate in (dict(row, report={"status": "not_fetched"}, fetchedAt=None),
+                          dict(row, fetchedAt="bad"), dict(row, successfulAt=None),
+                          dict(row, id="another", report={"status": "error"})):
+            self.reply = [candidate]
+            self.assertFalse(self.query(True))
+            self.assertEqual(self.state(), "exhausted")
+            self.assertEqual(self.query()[KEY]["state"], "exhausted")
+        self.assertEqual(self.calls.count(("usage",)), 1)
+
+    def test_elapsed_sibling_allows_exclusion_only(self):
+        self.reply = [self.report(0, 80)]
+        self.reply[0]["report"]["windows"][1]["resetsAt"] = (self.time - timedelta(seconds=1)).isoformat()
+        self.assertFalse(self.query(True))
+        self.assertEqual(self.state(), "exhausted")
+        self.time += timedelta(seconds=1)
+        self.reply = [self.report(60, 0)]
+        self.reply[0]["report"]["windows"][0]["resetsAt"] = (self.time - timedelta(seconds=1)).isoformat()
+        self.assertFalse(self.query(True))
+        self.time += timedelta(hours=1)
+        self.assertEqual(self.state(), "exhausted")
+
+    def replay_after_backoff(self, expected):
+        read = self.read
+        with patch.object(self, "read", lambda *args: None if "inspect" in args else read(*args)):
+            for seconds in (0, 31, 32, 33):
+                self.time += timedelta(seconds=seconds)
+                self.assertEqual(self.query()[KEY]["state"], expected)
+                self.assertEqual(self.state(), expected)
+            self.assertFalse(self.query(True))
+            self.assertEqual(self.state(), expected)
+
+    def test_logout_and_failed_inspect_cannot_rebind_old_report(self):
+        self.login()
+        self.time += timedelta(seconds=10)
+        self.reply = [self.report(80, 60)]
+        self.assertEqual(self.query()[KEY]["state"], "available")
+        self.time += timedelta(seconds=1)
+        (self.home / "antigravity-oauth-token").unlink()
+        self.replay_after_backoff("unknown")
+        self.time += timedelta(seconds=1)
+        self.reply = [self.report(80, 60)]
+        self.assertEqual(self.query(True)[KEY]["state"], "available")
+
+    def test_account_switch_rejects_old_account_after_successive_failures(self):
+        self.reply = [self.report(80, 60)]
+        self.assertEqual(self.query()[KEY]["state"], "available")
+        original = self.reply
+        self.time += timedelta(seconds=1)
+        self.reply = [dict(self.report(), id="newB")]
+        self.assertFalse(self.query(True))
+        self.reply = original
+        self.replay_after_backoff("exhausted")
+        self.time += timedelta(seconds=1)
+        self.reply = [dict(self.report(80, 60), id="newB")]
+        self.assertEqual(self.query(True)[KEY]["state"], "available")
+
+    def test_account_change_to_unconfirmed_positive_requires_live_recheck(self):
+        self.reply = [self.report(80, 60)]
+        self.query()
+        original = self.reply
+        self.time += timedelta(seconds=1)
+        self.reply = [dict(self.report(50, 60), id="newB")]
+        self.assertFalse(self.query(True))
+        self.reply = original
+        self.replay_after_backoff("unknown")
+
     def test_expiry_and_login_refresh_the_exact_report(self):
         self.query()
         self.time += timedelta(seconds=121)

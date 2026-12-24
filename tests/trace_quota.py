@@ -37,6 +37,15 @@ def run(test):
     emit("Confirm", KEY in test.query(True))
     test.login()
     emit("Invalidate", invalid=True)
+    test.time += timedelta(seconds=31)
+    test.query()
+    emit("Replay", invalid=True)
+    test.time += timedelta(seconds=31)
+    test.query()
+    emit("Replay", invalid=True)
+    test.reply = [test.report(0, 80)]
+    test.reply[0]["report"]["windows"][1]["resetsAt"] = (test.time - timedelta(seconds=1)).isoformat()
+    emit("ElapsedSibling", KEY in test.query(True))
     flow.write_private(Path(os.environ["SPEC_GUARD_TRACE_PATH"]), "\n".join(lines) + "\n")
 
 

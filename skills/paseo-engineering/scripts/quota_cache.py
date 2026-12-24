@@ -122,9 +122,10 @@ class Device:
         parse = self.ev._utc
         windows = observation.get("windows", [])
         if observation["state"] == "exhausted":
+            limits = [parse(w["resetsAt"]) for w in windows if w["remainingPct"] == 0]
             if "resetsAt" in observation:
-                return parse(observation["resetsAt"])
-            return max(parse(w["resetsAt"]) for w in windows if w["remainingPct"] == 0)
+                limits.append(parse(observation["resetsAt"]))
+            return max(limits)
         expiry = parse(observation["fetchedAt"]) + timedelta(seconds=self.ttl)
         return min([expiry] + [parse(w["resetsAt"]) for w in windows if w["resetsAt"]])
 
@@ -140,9 +141,9 @@ class Device:
                 return empty
             expiry = self.expires(obs)
             fetched = self.ev._utc(obs["fetchedAt"])
-            if fetched > at or expiry <= at or record.get("ambiguous"):
+            if fetched > at or expiry <= at:
                 return empty
-            if pool in record["failed"] and obs["state"] != "exhausted":
+            if obs["state"] != "exhausted" and (pool in record["failed"] or record.get("ambiguous")):
                 return empty
             return dict(obs, expiresAt=utc(expiry))
         except INVALID:
@@ -154,6 +155,8 @@ class Device:
         for source in sorted(self.records):
             for pool in pools(source):
                 row = self.view(source, pool, at)
+                if self.records[source].get("ambiguous"):
+                    row = unknown(source, pool)
                 rows.append(dict(source=source, pool=pool, state=row["state"],
                                  fetchedAt=utc(self.ev._utc(row["fetchedAt"])) if "fetchedAt" in row else None,
                                  expiresAt=row.get("expiresAt")))
@@ -168,82 +171,122 @@ class Device:
             return False
         return self.view(source, pool, at)["state"] == "unknown"
 
+    def retain_zeros(self, record, pool, sample, at):
+        """An incomplete observation can add exclusions, never clear any or prove capacity."""
+        parse = self.ev._utc
+        previous = record["samples"].get(pool, {})
+        limits = {}
+        resets = []
+        for obs in (previous, sample):
+            if obs.get("resetsAt") and parse(obs["resetsAt"]) > at:
+                resets.append(parse(obs["resetsAt"]))
+            for w in obs.get("windows", []):
+                if w["remainingPct"] == 0 and parse(w["resetsAt"]) > at:
+                    prior = limits.get(w["id"])
+                    if not prior or parse(w["resetsAt"]) > parse(prior["resetsAt"]):
+                        limits[w["id"]] = w
+        if not limits and not resets:
+            return
+        guard = dict(source=sample["source"], pool=pool, state="exhausted", fetchedAt=sample["fetchedAt"],
+                     windows=list(limits.values()), maxAgeSeconds=self.ttl)
+        if resets:
+            guard["resetsAt"] = utc(max(resets))
+        record["samples"][pool] = guard
+
     def observe(self, record, entry, pool, *, at, started):
-        """Retain every outstanding zero, including zeros in an incomplete newer sample."""
+        """Only the exact newly fetched pool can supply proof."""
         source = entry["sourceId"]
         parse = self.ev._utc
         sample = self.ev._observation(entry, prefix(source, pool), at, self.ttl)
         fetched = parse(sample["fetchedAt"])
-        if started and fetched < started:
-            raise ValueError("not a new observation")
         previous = record["samples"].get(pool)
+        if started and (fetched < started or (previous and fetched <= parse(previous["fetchedAt"]))):
+            raise ValueError("replayed refresh")
         proof = self.ev._pool(entry, prefix(source, pool), at, self.ttl)
-        if started and (proof["state"] == "unknown" or
-                        (previous and fetched <= parse(previous["fetchedAt"]))):
-            raise ValueError("expired or replayed refresh")
-        if previous and proof["state"] == "unknown" and sample["state"] != "exhausted":
-            raise ValueError("stale recovery")
         if previous and not self.ev.confirms_pool(previous, sample):
             if fetched > parse(previous["fetchedAt"]):
-                missing = [w for w in previous.get("windows", []) if w["remainingPct"] == 0
-                           and parse(w["resetsAt"]) > fetched]
-                if sample["state"] == "exhausted" and "windows" in sample:
-                    missing += [w for w in sample["windows"] if w["remainingPct"] == 0]
-                limits = {w["id"]: w for w in sorted(missing, key=lambda w: parse(w["resetsAt"]))}
-                record["samples"][pool] = dict(source=source, pool=pool, state="exhausted",
-                                               fetchedAt=sample["fetchedAt"], windows=list(limits.values()),
-                                               maxAgeSeconds=self.ttl)
+                self.retain_zeros(record, pool, sample, at)
             raise ValueError("incomplete or conflicting observation")
-        # Validate every timestamp before publication. A reset of a sibling
-        # window cannot shorten an otherwise valid depletion interval.
-        self.expires(sample)
-        record["samples"][pool] = sample
         if proof["state"] == "unknown":
+            if previous or started:
+                self.retain_zeros(record, pool, sample, at)
+            else:
+                # A cold expired sample schedules an exact refresh on this read.
+                record["samples"][pool] = sample
             return None
+        record["samples"][pool] = sample
         return proof
+
+    def bind(self, record, entry, *, started, expected, at):
+        source = entry["sourceId"]
+        identity = account(entry)
+        fetched = self.ev._utc(entry["fetchedAt"])
+        if fetched > at or (started and fetched < started) or (expected and expected != identity):
+            raise ValueError("unverified response")
+        if (fetched.timestamp() * 1000 < self.login[source][1]
+                or (record.get("floor") and fetched < self.ev._utc(record["floor"]))):
+            record["retry"] = True
+            raise ValueError("observation predates login or account")
+        switched = record.get("account") and record["account"] != identity
+        if switched:
+            prior = [self.ev._utc(obs["fetchedAt"]) for obs in record["samples"].values()]
+            if not started or (prior and fetched <= max(prior)):
+                record["retry"] = True
+                raise ValueError("account needs a newer forced response")
+            # Do not replace a binding with an error or an invalid report.
+            if not any(self.valid_pool(entry, p, at) for p in pools(source)):
+                raise ValueError("unverified account change")
+            record.update(samples={}, floor=utc(fetched))
+        record["account"] = identity
+        return switched
+
+    def valid_pool(self, entry, pool, at):
+        try:
+            self.ev._observation(entry, prefix(entry["sourceId"], pool), at, self.ttl)
+            return True
+        except INVALID:
+            return False
 
     def update(self, source, entries, *, started=None, expected=None):
         at = now()
         old = self.records.get(source, {})
         changed = bool(old and old["device"] != self.keys[source])
         record = dict(device=self.keys[source], checked=utc(at), samples={}, failed=list(pools(source)))
-        if not changed:
-            record.update(samples=old.get("samples", {}), account=old.get("account"))
+        if changed:
+            record.update(floor=utc(started or request_time()), pending=True)
+        else:
+            record.update(samples=old.get("samples", {}), account=old.get("account"),
+                          floor=old.get("floor"), pending=old.get("pending", False))
         self.records[source] = record
         matches = [e for e in entries if isinstance(e, dict) and e.get("sourceId") == source]
         if len(matches) != 1:
             record["ambiguous"] = len(matches) > 1 or old.get("ambiguous", False)
             return {}
+        if record["pending"] and not started:
+            record["retry"] = True
+            return {}
         entry = matches[0]
         try:
-            identity = account(entry)
-            fetched = self.ev._utc(entry["fetchedAt"])
-            if not started and fetched.timestamp() * 1000 < self.login[source][1]:
-                record["ambiguous"] = True
-                return {}
+            switched = self.bind(record, entry, started=started, expected=expected, at=at)
         except INVALID:
-            record["ambiguous"] = True
             return {}
-        if expected and expected != identity:
-            record.update(ambiguous=True, account=expected)
-            return {}
-        if record.get("account") and record["account"] != identity:
-            prior = [self.ev._utc(obs["fetchedAt"]) for obs in record["samples"].values()]
-            if fetched > at or (started and fetched < started) or (prior and fetched <= max(prior)):
-                return {}
-            record.update(ambiguous=True, samples={}, account=identity)
-            return {}
-        record["account"] = identity
         proofs = {}
         for pool in pools(source):
             try:
                 proof = self.observe(record, entry, pool, at=at, started=started)
                 if proof:
                     proofs[pool] = proof
-                if proof or (not started and self.view(source, pool, at)["state"] == "exhausted"):
+                if proof or self.view(source, pool, at)["state"] == "exhausted":
                     record["failed"].remove(pool)
             except INVALID:
                 continue
+        if switched:
+            # The first response on a new account can exclude a depleted pool,
+            # but it cannot authorize fallback or establish usable capacity.
+            record.update(pending=True, failed=list(pools(source)))
+            return {}
+        if started and proofs:
+            record["pending"] = False
         return proofs
 
     def ordinary(self, read, routes):
@@ -270,7 +313,7 @@ class Device:
             retry = prior and any(s == source and p in prior["failed"] and p in record["failed"]
                                   for s, p in routes)
             cold = matches[0].get("report") == {"status": "not_fetched"}
-            if changed or expired or record.get("ambiguous") or retry or cold:
+            if changed or expired or record.get("retry") or retry or cold:
                 start = request_time()
                 latest = read("usage", "inspect", matches[0]["id"], "--refresh")
                 self.update(source, [latest], started=start, expected=identifier)
@@ -292,6 +335,7 @@ class Device:
                        and isinstance(e.get("sourceId"), str) and e["sourceId"] in self.keys)
         proofs = {(s, p): value for s in sorted(sources)
                   for p, value in self.update(s, entries, started=started).items()}
+        blocked.update(key for key in routes if self.view(*key, now())["state"] == "exhausted")
         return proofs if blocked.issubset(proofs) else {}
 
 

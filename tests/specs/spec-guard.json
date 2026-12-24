@@ -195,6 +195,22 @@
       "expectedExitCode": 12,
       "expectedStatus": "invariant",
       "expectedProperty": "LoginScoped"
+    },
+    {
+      "label": "QuotaBrokenReplay",
+      "spec": "tests/specs/Quota.tla",
+      "config": "tests/specs/QuotaBrokenReplay.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "LoginScoped"
+    },
+    {
+      "label": "QuotaBrokenElapsed",
+      "spec": "tests/specs/Quota.tla",
+      "config": "tests/specs/QuotaBrokenElapsed.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "KeepZero"
     }
   ],
   "traces": [
@@ -256,7 +272,9 @@
         "Hit",
         "Reject",
         "Confirm",
-        "Invalidate"
+        "Invalidate",
+        "Replay",
+        "ElapsedSibling"
       ]
     }
   ]
