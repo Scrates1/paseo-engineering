@@ -2,23 +2,35 @@
 
 ## Role selection
 
-1. For a batch of assignments on one host, use Paseo MCP `list_profiles` once. Match the intended responsibilities to unique active profile IDs and notes. Read the effective model, effort, mode and other settings, including host overrides. Do not infer the model family from an ID suffix. A missing or ambiguous entry needs verification before use. Keep user preferences and the required number of independent sessions.
-2. Use `list_providers` once, then `list_models` once per relevant enabled, available provider. Independent catalog reads can run together. Check exact model, mode and thinking option IDs. If necessary use `inspect_provider` for features. With CLI only, read `paseo daemon config get daemon.agentProfiles --json`, `paseo provider ls --json` and `paseo provider models <provider> --json`. Display names cannot prove IDs. Never guess a setting or silently raise permissions.
-3. Check role fit before comparing quota. Never infer capability from a model name. Match `usageReportIds` to the returned usage by ID, or use one `paseo usage --json` when working through the CLI. Reuse a shared pool across roles. Keep AGY Gemini and third-party pools separate. Pending, missing, stale, failed or conflicting reports give no fallback authority, even if they include previously successful windows. Respect retry and reset times. Do not poll or send inference requests. Availability, supported settings and remaining quota are separate checks.
-4. Select a suitable profile for each responsibility. If a default is unavailable, consider another verified, permitted configuration meeting the same requirements. Leave saved profiles intact. Pass resolved settings to creation and follow [registration](#registration). Recheck the live session in the [dispatch policy](../SKILL.md#dispatch-policy). On a changed candidate or retry, discard the previous batch. When fallback is needed, refresh the actual pools and disclose before dispatch. The Gatekeeper verifies independently at each decision.
+Manage six duty lists on Fleet’s Roles page. Add or duplicate a profile to configure another model. Add the profile to a duty, reorder the candidates, publish and sync. The order in `role-routes.json` controls selection independently of the display order. Each list holds 1–50 unique profile IDs. The same profile may serve different duties in separate sessions. Keep the eight existing profiles and resolve their effective settings on each device, including local overrides. Never infer family or ability from a profile name, suffix or model tier.
 
-### When pools differ
+| Duty | CLI role | Default candidates in order |
+| --- | --- | --- |
+| Coordinator | `coordinator` | `paseo_eng_coordinator`, `paseo_eng_reviewer_codex` |
+| Triage | `triage` | `paseo_eng_triage`, `paseo_eng_reviewer_codex` |
+| Explorer | `explorer` | `paseo_eng_explorer`, `paseo_eng_reviewer_codex` |
+| Red-Team | `redteam` | `paseo_eng_redteam_codex`, `paseo_eng_reviewer_gemini` |
+| Worker | `worker` | `paseo_eng_worker_codex`, `paseo_eng_worker_gemini` |
+| Reviewer | `reviewer` | `paseo_eng_reviewer_gemini`, `paseo_eng_reviewer_codex` |
 
-Keep evidence for all reported pools without account details. A known exhausted pool always blocks dispatch to that pool. When a whole family is exhausted, use the existing [dispatch policy](../SKILL.md#dispatch-policy). Ordinary cross-family checks need no extra profile read.
+Run the selector on the target host before assigning substantive work. The commands below are relative to the installed skill directory. Substitute the exact verified provider/model of the counterpart. For an existing primary session, preserve its identity. Do not create a replacement to change its model.
 
-For same-family decisions or Worker assignments where another pool masks exhaustion, the gate reads local `daemon.agentProfiles` at most once per command with a two-second timeout. It checks four unique profiles against the catalog, including any configured thinking options.
+```sh
+python3 -B scripts/select_roles.py --role worker --json
+python3 -B scripts/select_roles.py --role reviewer --counterpart "$WORKER_ROUTE" --json
+python3 -B scripts/select_roles.py --role redteam --counterpart "$AUTHOR_ROUTE" --json
+```
 
-| Responsibility | Active profile IDs |
-| --- | --- |
-| Implementation | `paseo_eng_worker_codex`, `paseo_eng_worker_gemini` |
-| Review | `paseo_eng_reviewer_codex`, `paseo_eng_reviewer_gemini` |
+1. For a new Worker, read `selected` and the proposed `reviewer` together. The selector first looks for a viable cross-family pair, then follows Worker order and Reviewer order. If a Reviewer is already fixed, pass that Reviewer’s route with `--counterpart` to the Worker command. For an actual Reviewer or Red-Team assignment always supply the counterpart. Check against **all** authors and roles in the ledger, even if the selector checked one.
+2. Exit 0 with `status=selected` means use the returned candidate automatically, subject to the [dispatch policy](../SKILL.md#dispatch-policy). Exit 2 with `status=wait` means stop. Inspect `reason` and `skipped`. Never improvise a substitute after any error. Retry only with a new decision. A role-only result without a peer does not establish an eligible review pair.
+3. The CLI reads live profiles, catalogs and usage once per decision, sharing results across candidates. It refreshes on expiration, depletion or a potential same-family exception. Reuse the completed reads. Only supplement missing data via MCP `list_profiles`, `list_providers`, `list_models` or `inspect_provider` as needed. When looking up MCP usage, match `usageReportIds` to reports by ID. Do not poll, launch probes or rewrite profiles.
+4. Use the selected `id` for the profile, `provider`, `model` and `thinkingOptionId` for creation and the full `route` for the ledger. Apply `modeId` only if verified. If `modeVerified` is false, verify `requestedModeId` or the provider default against exact MCP mode IDs first. Respect task permissions, never elevate access and wait on uncertainty. Preserve the duty’s instructions even when using a profile named for another duty. Create readiness-only sessions, then [register](#registration) them and verify actual identities before sending work.
 
-Resolve each family from the exact provider/model pair. Require both responsibilities in each family. Every pool serving these roles in one family must show verified exhaustion on refresh. The other family needs verified capacity and matching role assignments. A balance or unknown usage outside these roles cannot block that decision. Missing or ambiguous profiles, unsupported settings and unknown usage in a required pool cannot justify it. Record the qualifying roles alongside the raw evidence and disclose before dispatch.
+### Quota and independence
+
+A verified cross-family pair can proceed with missing usage. Never dispatch to a known depleted pool. Models sharing a pool share its state. AGY Gemini and third-party pools are separate. When `fallback` or `requires_disclosure` is true, check `refreshed` and `quota` and use `--refresh` if a fresh decision is needed. Only verified exhaustion across the other family’s eligible pools and verified capacity in the remaining family can qualify. For implementation and review check both duties. For Red-Team check the challenge candidates. A missing role, an offline provider, unknown usage or a failed refresh cannot prove exhaustion.
+
+Disclose each fallback before dispatch. Keep the original usage evidence and role matches without account details. The selector never creates a session or approves a dispatch. `flow.py` independently rechecks eligibility, risk and session separation at each gate. Recovery restores cross-family preference on subsequent assignments. Never switch identities in a running session.
 
 ## Registration
 

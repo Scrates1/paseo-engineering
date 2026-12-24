@@ -61,7 +61,7 @@ EXPECTED_SKILL_MD_FILES = {
 
 EXPECTED_SKILL_SCRIPTS = {
     "paseo-engineering": {
-        "flow.py", "agent_archive.py", "review_evidence.py", "agy_quota.py", "dispatch.py",
+        "flow.py", "agent_archive.py", "review_evidence.py", "select_roles.py", "agy_quota.py", "dispatch.py",
         "watch_local.py", "watch_quota.py", "watch_timeline.py", "watchdog.py",
     },
     "autoresearch-loop": {"autoresearch_tool.py"},
@@ -417,6 +417,66 @@ class RepoValidationTest(unittest.TestCase):
                 self.assertIn("Worker", text)
                 self.assertIn("Reviewer", text)
                 self.assertIn("provider/model", text)
+
+    def test_ordered_routes_and_selector_are_shared_by_both_installers(self):
+        skill = REPO_ROOT / "skills/paseo-engineering"
+        roles = install.role_routes(skill)["roles"]
+        self.assertEqual(set(roles), {"coordinator", "triage", "explorer", "redteam", "worker", "reviewer"})
+        for suffix, locale in (("", "en"), (".zh-CN", "zh-CN")):
+            manifest = json.loads((REPO_ROOT / f"profiles{suffix}.json").read_bytes())
+            legacy = json.loads((REPO_ROOT / f"profiles/paseo-profiles.{locale}.json").read_bytes())
+            ids = [row["id"] for row in manifest["profiles"]]
+            self.assertEqual(len(ids), 8)
+            for order in roles.values():
+                self.assertTrue(all(ids.count(key) == 1 for key in order))
+            for text in (manifest["append_system_prompt"], legacy["appendSystemPromptTemplate"],
+                         (REPO_ROOT / f"README{suffix}.md").read_text(encoding="utf-8"),
+                         (skill / "SKILL.md").read_text(encoding="utf-8"),
+                         (skill / "references/child-ledger.md").read_text(encoding="utf-8")):
+                for marker in ("role-routes.json", "select_roles.py", "--role", "--counterpart", "--json"):
+                    self.assertIn(marker, text)
+
+    def test_route_overrides_are_validated_before_any_prompt_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            paseo = home / ".paseo"
+            paseo.mkdir()
+            cfg = paseo / "config.json"
+            cfg.write_text("{}")
+            name = "paseo-engineering"
+            args = ["--home", str(home), "--skills", name, "--copy", "--no-reload"]
+            self.assertEqual(install.main(args), 0)
+            roots = (paseo, home / ".agents", home / ".codex", home / ".gemini/config")
+            entries = [root / "skills" / name for root in roots]
+            paths = [entry / "role-routes.json" for entry in entries]
+            routes = json.loads(paths[0].read_bytes())
+            routes["roles"]["worker"].reverse()
+            custom = json.dumps(routes).encode()
+            for path in paths:
+                path.write_bytes(custom)
+            self.assertEqual(install.main(args + ["--check"]), 1)
+            state = paseo / "shared-config"
+            state.mkdir()
+            (state / "installed.json").write_text(json.dumps({"skills": [name]}))
+            for option in ("--check", "--prompt-only"):
+                self.assertEqual(install.main(args + [option]), 0)
+                self.assertTrue(all(path.read_bytes() == custom for path in paths))
+            before = cfg.read_bytes()
+            stale = (REPO_ROOT / "skills" / name / "role-routes.json").read_bytes()
+            for path, value in ((paths[1], stale), (paths[2], b"{}"),
+                                (entries[3] / "scripts/select_roles.py", b"raise RuntimeError()")):
+                with self.subTest(target=path):
+                    original = path.read_bytes()
+                    path.write_bytes(value)
+                    self.assertEqual(install.main(args + ["--check"]), 1)
+                    self.assertEqual(install.main(args + ["--prompt-only"]), 1)
+                    self.assertEqual(cfg.read_bytes(), before)
+                    path.write_bytes(original)
+            for path in paths:
+                path.write_bytes(b'{"version":1,"roles":{}}')
+            self.assertEqual(install.main(args + ["--check"]), 1)
+            self.assertEqual(install.main(args + ["--prompt-only"]), 1)
+            self.assertEqual(cfg.read_bytes(), before)
 
     def test_fleet_preserves_managed_entries_roles_and_other_prompt(self) -> None:
         for lang in ("zh-CN", "en"):
