@@ -785,6 +785,24 @@ def dispatch_client(ctx, st):
     return ctx.dispatch_client
 
 
+def check_primary_owner(ctx, st):
+    """Pin the real task owner before isolation, independently of child registration."""
+    agent_archive.check_coordinator(ctx, st)
+    if os.environ.get("PASEO_PARENT_AGENT_ID"):
+        raise FlowError("child cannot act as task owner")
+    client = dispatch_client(ctx, st)
+    try:
+        owner = evidence.identity(client, st["coordinator_id"], None)
+        evidence.verified_model(client, owner["model"])
+    except ValueError as exc:
+        raise FlowError(f"cannot verify primary owner: {exc}") from None
+    previous = st.get("participants", {}).get(st["coordinator_id"])
+    if (st.setdefault("primary_identity", owner) != owner
+            or previous and previous != dict(owner, role=previous.get("role"))):
+        raise FlowError("primary owner session or model changed")
+    ctx.primary_owner = owner  # One CLI transition, like the dispatch client.
+
+
 def check_dispatch(st, agent_id, role, sl=None):
     aid = non_empty(agent_id, "registered agent ID")
     if role == "Worker" and st.get("level") == "L2":
@@ -809,11 +827,9 @@ def participant(ctx, st, agent_id, role, model, *, sl=None):
     record = check_dispatch(st, agent_id, role, sl)
     if record and record.get("registered_model", model) != model:
         raise FlowError("model differs from registered route")
-    client = dispatch_client(ctx, st)
-    actual = evidence.identity(client, agent_id.strip(), record)
-    if role == "Worker" and record is None:
-        evidence.verified_model(client, model)
-    return actual
+    if record is None and hasattr(ctx, "primary_owner"):
+        return ctx.primary_owner
+    return evidence.identity(dispatch_client(ctx, st), agent_id.strip(), record)
 
 
 def dispatch_family(model):
@@ -1123,8 +1139,9 @@ def cmd_retry_cleanup(ctx, st, a):
 
 def guarded_cleanup(st, workspace_id):
     # A failed or skipped registration does not make a managed workspace safe to remove.
-    # Plain Git slices without any registrations retain the offline workflow.
-    return bool(st.get("agents") or (workspace_id and st.get("task_token") and st.get("coordinator_id")))
+    # L2 can have no children. Its binding survives escalation, discard and retries.
+    return bool(st.get("agents") or "primary_identity" in st or st.get("level") == "L2"
+                or (workspace_id and st.get("task_token") and st.get("coordinator_id")))
 
 
 def request_cleanup(ctx, st, sl):
@@ -1471,6 +1488,8 @@ def cmd_triage(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str:
     else:
         slices = []
     route_task(st, a, slices)
+    if st.get("level") == "L2":
+        check_primary_owner(ctx, st)
     if st["state"] != "INIT":
         invalidate_credentials(st, "re-triage")
     else:
@@ -3200,7 +3219,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 # (HEAD + tracked/staged/untracked content) before anything else, leaving the ledger untouched
                 # on mismatch.
                 verify_main(st)
-                if st.get("agents"):
+                if "primary_identity" in st or st.get("level") == "L2":
+                    check_primary_owner(ctx, st)
+                elif st.get("agents"):
                     agent_archive.check_coordinator(ctx, st)
                 guard_delivery(st, args)
                 if st.get("pending_cleanup") and args.command not in ("retry-cleanup", "finish-agent"):

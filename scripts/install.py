@@ -113,8 +113,11 @@ def link_or_copy(src: Path, dst: Path, copy_mode: bool, dry_run: bool) -> None:
 def validate_prompt(prompt: str) -> None:
     """Allow separate managed blocks only. Never guess the extent of user text."""
     active = None
-    for marker in re.finditer(r"<!--\s*paseo-(engineering|shared)\b", prompt, re.I):
-        name = marker.group(1).lower()
+    # Scan prefixes before matching complete blocks. Damaged inner delimiters
+    # (including a missing colon) must never make two blocks look like one.
+    markers = r"<!--\s*paseo-(engineering|shared)|paseo-(?:engineering|shared)[:_-]?(?:start|end)\s*-->"
+    for marker in re.finditer(markers, prompt, re.I):
+        name = (marker.group(1) or "").lower()
         token = f"<!-- paseo-{name}:{'end' if active else 'start'} -->"
         if (active and name != active) or not prompt.startswith(token, marker.start()):
             raise ValueError("Malformed or overlapping managed prompt markers")
@@ -124,8 +127,12 @@ def validate_prompt(prompt: str) -> None:
     # A complete standalone block is replaceable. Fleet and outside text are
     # owned elsewhere. Require the actual localized body, allowing path expansion.
     rest = BLOCK_RE.sub("", prompt)
-    if re.search(r"(?:coordinator|primary session)[^.\n]{0,50}(?:never|must not|cannot)[^.\n]{0,24}writ"
-                 r"|(?:协调官|主会话)[^。\n]{0,25}(?:禁|不得|不能)[^。\n]{0,12}写", rest, re.I):
+    # Match the obsolete blanket rules across line wraps. Local restrictions
+    # on user files or configuration remain personal instructions.
+    if (re.search(r"\b(?:coordinator|primary session)\s+(?:never|must not|cannot)\s+"
+                  r"(?:directly\s+)?writes?\s+(?:production|business)\s+code\b", rest, re.I)
+            or re.search(r"(?:协调官|主会话)(?:严禁|禁止|不得|不能|禁)(?:直接)?(?:编写|写)(?:业务|生产)代码",
+                         re.sub(r"\s+", "", rest))):
         raise ValueError("Conflicting coordinator instructions outside the standalone block")
     for lang in ("en", "zh-CN"):
         tpl = REPO_ROOT / "profiles" / f"paseo-profiles.{lang}.json"
@@ -133,8 +140,10 @@ def validate_prompt(prompt: str) -> None:
         before, after = body[len(BLOCK_START):-len(BLOCK_END)].strip().split("{{SKILL_PATH}}")
         path = r"(?:[^\r\n<>]*?paseo-engineering[/\\]SKILL\.md|\{\{SKILL_PATH:paseo-engineering\}\})"
         rest = re.sub(re.escape(before) + path + re.escape(after), "", rest)
-    if re.search(r"paseo-engineering[/\\]SKILL\.md|SKILL_PATH:paseo-engineering|select_roles\.py"
-                 r"|Gear 1 (?:uses an isolated|由独立)", rest):
+    shared = re.findall(r"<!-- paseo-shared:start -->(.*?)<!-- paseo-shared:end -->", rest, re.S)
+    if (re.search(r"Gear\s+1\s+(?:uses an isolated|由独立)", rest)
+            or any(re.search(r"paseo-engineering[/\\]SKILL\.md|SKILL_PATH:paseo-engineering|select_roles\.py",
+                             block) for block in shared)):
         raise ValueError("Fleet engineering instructions are stale. Sync the matching bundle")
 
 

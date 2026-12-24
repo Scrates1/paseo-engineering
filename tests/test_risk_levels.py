@@ -44,6 +44,84 @@ class LevelFixture(ReviewFixture):
         self.command("integrate", "--slice", "fix")
 
 
+class PrimaryOwnership(LevelFixture):
+    discard = ("discard-slice", "--slice", "fix", "--reason", "withdraw")
+
+    def test_no_children_dirty_checkout_survives_escalation(self):
+        self.isolate_primary()
+        wt = self.wt("fix")
+        new = wt / "draft"
+        flow.write_private(new, "untracked user work")
+        self.refused(*self.discard)
+        self.assertEqual(new.read_text(), "untracked user work")
+        new.rename(self.tmp / "saved")
+        self.command(*self.assign)
+        tracked = wt / "app.py"
+        flow.write_private(tracked, "uncommitted work")
+        self.refused(*self.discard)
+        self.command(*self.high)
+        self.refused(*self.discard)
+        self.assertEqual(tracked.read_text(), "uncommitted work")
+        self.git(wt, "add", "app.py")
+        self.refused(*self.discard)
+        self.assertFalse(self.ledger().get("agents"))
+        self.assertEqual(self.slice("fix")["state"], "SUPERSEDED")
+
+    def test_wrong_owner_before_assignment_and_during_cleanup_retry(self):
+        self.isolate_primary()
+        wt = self.wt("fix")
+        with patch.dict(os.environ, PASEO_AGENT_ID=str(uuid.uuid4())):
+            self.refused(*self.high)
+            self.refused(*self.discard)
+        self.metadata(self.row, str(uuid.uuid4()))
+        self.refused(*self.discard)
+        self.metadata(self.row, self.native)
+        self.command(*self.high)
+        self.command("record-explore", "--author-models", WORKER, "--summary", "design only")
+        self.assertEqual(self.ledger()["participants"][PARENT]["role"], "Explorer")
+        self.child("Reviewer", "fix")  # Bystander, never registered.
+        self.command(*self.discard, expected=2)
+        self.assertEqual(self.ledger()["pending_cleanup"]["slices"], ["fix"])
+        self.write(rows=[self.row])
+        with patch.dict(os.environ, PASEO_AGENT_ID=str(uuid.uuid4())):
+            self.refused("retry-cleanup")
+        self.metadata(self.row, str(uuid.uuid4()))
+        self.refused("retry-cleanup")
+        self.metadata(self.row, self.native)
+        late = wt / "new"
+        flow.write_private(late, "late user work")
+        self.command("retry-cleanup", expected=2)
+        self.assertEqual(late.read_text(), "late user work")
+        late.rename(self.tmp / "saved")
+        self.command("retry-cleanup")
+        self.assertFalse(wt.exists() or self.ledger().get("pending_cleanup"))
+        self.assertFalse(self.calls("usage") or self.calls("archive"))
+
+    def test_conflicting_parent_signals_and_valid_primary(self):
+        self.isolate_primary()
+        path = self.metadata_path(self.row)
+        original = json.loads(path.read_bytes())
+        parent = {"paseo.parent-agent-id": str(uuid.uuid4())}
+        for labels in (parent, {"paseo.parent-server-id": "local"}, {"paseo.parent-agent-id": ""}, None):
+            with self.subTest(stored=labels):
+                flow.write_private(path, json.dumps(dict(original, labels=labels)))
+                self.refused(*self.assign)
+        flow.write_private(path, json.dumps(original))
+        for detail in ({"ParentAgentId": "other"}, {"ParentServerId": "local"}, {"ParentAgentId": False}):
+            self.write(rows=[self.row], detail=detail)
+            self.refused(*self.assign)
+        self.write(rows=[dict(self.row, labels=parent)], detail={"ParentAgentId": None})
+        self.refused(*self.assign)
+        self.write(rows=[self.row])
+        self.assertFalse(self.calls("usage"))
+        self.command(*self.assign)
+        flow.write_private(path, json.dumps(dict(original, labels=parent)))
+        self.refused(*self.discard)
+        flow.write_private(path, json.dumps(original))
+        self.command(*self.discard)
+        self.assertFalse(self.wt("fix").exists())
+
+
 class RiskLevels(LevelFixture):
     def test_l1_escalation_preserves_user_edits_and_reviews_whole_task(self):
         guide = (Path(flow.__file__).parents[1] / "SKILL.md").read_text(encoding="utf-8")

@@ -203,6 +203,14 @@
       "expectedExitCode": 12,
       "expectedStatus": "invariant",
       "expectedProperty": "Signed"
+    },
+    {
+      "label": "RiskBrokenCleanup",
+      "spec": "tests/specs/Risk.tla",
+      "config": "tests/specs/RiskBrokenCleanup.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "CleanupProtected"
     }
   ],
   "traces": [
@@ -290,6 +298,18 @@
         "Approve",
         "Merge",
         "Seal"
+      ]
+    },
+    {
+      "label": "Primary owner without children after escalation",
+      "spec": "tests/specs/Risk.tla",
+      "config": "tests/specs/Risk.cfg",
+      "producerCmd": "python -B tests/trace_risk.py cleanup",
+      "requiredActions": [
+        "Bind",
+        "Escalate",
+        "ObserveGuard",
+        "Discard"
       ]
     }
   ]

@@ -146,11 +146,26 @@ def _coordinator(client, agent_id):
     _require(client.st["coordinator_id"] == agent_id, "not this coordinator")
     rows = [r for r in _dispatch_rows(client) if r.get("id") == agent_id]
     _require(len(rows) == 1, "coordinator missing or ambiguous")
-    detail = client.read("inspect", agent_id)
-    if client.st.get("level") == "L2":
-        _require(not detail.get("ParentAgentId") and not rows[0].get("labels", {}).get("paseo.parent-agent-id"),
+    return rows[0], client.read("inspect", agent_id)
+
+
+def _check_primary(client, row, detail, stored):
+    # A parent marker in any source disqualifies the primary, even when an
+    # alias omits it from the other two views. Empty or malformed IDs fail too.
+    labels = row["labels"]
+    _require(isinstance(labels, dict) and labels == stored.get("labels", {})
+             and detail.get("Labels", labels) == detail.get("labels", labels) == labels
+             and not {"paseo.parent-agent-id", "paseo.parent-server-id"}.intersection(labels)
+             and detail["ParentAgentId"] is None, "unverified primary labels or parent")
+    for source in (row, detail, stored):
+        _require(all(source.get(key) is None for key in
+                     ("parentAgentId", "parentServerId", "ParentAgentId", "ParentServerId")),
                  "child cannot act as primary author")
-    return rows[0], detail
+    server = client.service["server"]
+    _require(row.get("serverId", server) == detail.get("ServerId", server) == server
+             and detail.get("WorkspaceId", row["workspaceId"]) == row["workspaceId"]
+             and Path(row["cwd"]).expanduser().resolve() == Path(detail["Cwd"]).expanduser().resolve(),
+             "primary service or workspace mismatch")
 
 
 def _catalog(client):
@@ -334,6 +349,8 @@ def identity(client, agent_id, record):
         full = provider + "/" + model
         group = family(full)
         stored = _stored(client.service["home"], agent_id)
+        if record is None and (client.st.get("level") == "L2" or "primary_identity" in client.st):
+            _check_primary(client, row, detail, stored)
         _require(stored["id"] == detail["Id"] == row["id"] == agent_id and row["provider"] == full
                  and row["archivedAt"] is None and detail["ArchivedAt"] is None
                  and row["updatedAt"] == detail["UpdatedAt"]

@@ -71,7 +71,7 @@ Pass the actual design author IDs in model order to `record-explore --author-age
 
 ## Archive safeguards
 
-Legacy ledgers and standalone runs initialized outside Paseo retain their original workspace cleanup behavior and do no child discovery. A new Coordinator run protects Paseo workspaces even if the first registration failed. With no child registrations, Git-only slices still support offline cleanup and automatic fallback.
+Legacy ledgers and standalone runs initialized outside Paseo retain their original workspace cleanup behavior and do no child discovery. A new Coordinator run protects Paseo workspaces even if the first registration failed. Git-only slices with no child registrations retain offline cleanup outside the primary-author route. L2 pins the live primary session at triage and verifies it on every state change, including after escalation and on cleanup retries. The listing, inspection and persisted identity must agree on a parentless session. Keep the primary outside disposable workspaces. Guarded checkout and bystander checks apply even before the first Reviewer registers.
 
 The adapter checks the live service, metadata fields, receipts and queue schema. Before each child archive, the Gatekeeper verifies the local daemon and service (`server-id` and `status --json`), direct parent, dispatch labels, workspace, stable `updatedAt`, inactive status, background count, pending permissions and a read-only SQLite recipient count. Only when both CLI and daemon report 0.20.2 may a `closed` session omit the entire `backgroundWork` key, with both inspections confirming `closed`. Explicit null or malformed summaries always block release.
 

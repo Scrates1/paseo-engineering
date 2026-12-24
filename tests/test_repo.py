@@ -531,6 +531,22 @@ class RepoValidationTest(unittest.TestCase):
                 self.assertEqual(1, install.main(args))
                 self.assertEqual(installed, cfg.read_bytes())
 
+    def test_prompt_inner_marker_damage_preserves_personal_rules(self):
+        for kind in ("engineering", "shared"):
+            start, end = (f"<!-- paseo-{kind}:{edge} -->" for edge in ("start", "end"))
+            for sep in ("_", "", "-"):
+                broken = start + "A" + end.replace(":", sep) + "PERSONAL" + start.replace(":", sep) + "B" + end
+                with self.subTest(kind=kind, sep=sep), self.assertRaises(ValueError):
+                    install.upsert_system_prompt(broken, "new")
+        for rule in ("主会话不得覆写用户未提交的文件。", "主会话不得写入全局配置。",
+                     "The Coordinator must not write to global configuration.",
+                     "The primary session must not overwrite user files.",
+                     "Read paseo-engineering/SKILL.md before using select_roles.py."):
+            self.assertEqual(install.upsert_system_prompt(rule, "new"), "new\n\n" + rule)
+        for ban in ("协调官严禁\n写业务代码或手工解冲突。", "The Coordinator never\nwrites production code."):
+            with self.subTest(ban=ban), self.assertRaises(ValueError):
+                install.upsert_system_prompt(ban, "new")
+
     def test_risk_prompt_conflicts_and_install_order(self):
         for lang, suffix, ban in (("en", "", "The Coordinator never writes production code."),
                                   ("zh-CN", ".zh-CN", "协调官严禁写业务代码或手工解冲突。")):
@@ -544,14 +560,19 @@ class RepoValidationTest(unittest.TestCase):
                     cfg = home / ".paseo" / "config.json"
                     cfg.parent.mkdir()
                     args = ["--lang", lang, "--home", str(home), "--no-reload", "--skills", "paseo-engineering"]
-                    custom = "Personal instructions."
+                    custom = ("The Coordinator must not write to global configuration." if lang == "en"
+                              else "主会话不得覆写用户未提交的文件。主会话不得写入全局配置。")
+                    wrapped = ban.replace("never ", "never\n").replace("严禁", "严禁\n")
+                    broken = (install.BLOCK_START + "old<!-- paseo-engineering_end -->PERSONAL"
+                              "<!-- paseo-engineeringstart -->old" + install.BLOCK_END)
                     bad = [install.BLOCK_START + ban, ban + install.BLOCK_END,
                            "<!-- paseo-engineering:star -->" + ban + install.BLOCK_END,
                            "<!-- paseo-shared:start -->" + ban,
                            shared.replace(body, "old/paseo-engineering/SKILL.md review-policy.json "
                                           "role-routes.json select_roles.py"),
                            shared.replace("L1", "old"), shared.replace("Other skill.", ban),
-                           install.BLOCK_START + shared + install.BLOCK_END, ban]
+                           install.BLOCK_START + shared + install.BLOCK_END, ban, broken, wrapped,
+                           shared.replace("Other skill.", wrapped), broken.replace("engineering", "shared")]
                     for text in bad:
                         initial = json.dumps({"daemon": {"appendSystemPrompt": custom + text}}).encode()
                         cfg.write_bytes(initial)

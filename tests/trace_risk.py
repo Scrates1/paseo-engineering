@@ -3,8 +3,27 @@ import json
 import os
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 from test_risk_levels import LevelFixture, REVIEWER, flow
+
+
+def cleanup(t, observe):
+    discard = ("discard-slice", "--slice", "fix", "--reason", "preserved")
+    t.command(*t.high)
+    observe("Escalate")
+    with patch.dict(os.environ, PASEO_AGENT_ID="12345678-1234-1234-1234-123456789aaa"):
+        t.refused(*discard)
+        observe("ObserveGuard")
+    late = t.wt("fix") / "late"
+    flow.write_private(late, "untracked")
+    t.refused(*discard)
+    observe("ObserveGuard")
+    late.rename(t.tmp / "saved")
+    observe("ObserveGuard")
+    t.command(*discard)
+    t.assertFalse(t.wt("fix").exists() or t.ledger().get("agents"))
+    observe("Discard")
 
 
 def drive(t, mode):
@@ -17,9 +36,15 @@ def drive(t, mode):
         owner = sl.get("worker_identity", {})
         reviewer = sl.get("review_identities", {}).get("default")
         stage = st["state"] if st["state"] in ("COMPLETED", "DELIVERY_BLOCKED") else sl["state"]
-        head = sl.get("integrated_sha") or t.git(t.wt("fix"), "rev-parse", "HEAD")
-        state = dict(stage=stage, level=st["level"],
-                     primary=owner.get("agent_id") == st["coordinator_id"] and
+        wt = t.wt("fix")
+        head = sl.get("integrated_sha") or sl.get("cleanup_head") or t.git(wt, "rev-parse", "HEAD")
+        guard = "ready"
+        if os.environ["PASEO_AGENT_ID"] != st["coordinator_id"]:
+            guard = "foreign"
+        elif wt.exists() and not flow.wt_is_clean(wt):
+            guard = "dirty"
+        state = dict(stage=stage, level=st["level"], guard=guard,
+                     primary=owner == st["primary_identity"] and owner.get("agent_id") == st["coordinator_id"] and
                      st["participants"][st["coordinator_id"]]["role"] == "PrimaryAuthor",
                      separate=bool(reviewer and reviewer["session"] != owner["session"]),
                      revised=bool(sl.get("withdrawn_reviews")), current=sl["approved_head_sha"] == head)
@@ -28,6 +53,14 @@ def drive(t, mode):
     observe()
     t.command(*t.assign)
     observe("Bind")
+    if mode == "cleanup":
+        cleanup(t, observe)
+    else:
+        review(t, mode, observe)
+    flow.write_private(Path(os.environ["SPEC_GUARD_TRACE_PATH"]), "\n".join(rows) + "\n")
+
+
+def review(t, mode, observe):
     t.commit(t.wt("fix"), "change", "first")
     reviewer = t.registered("Reviewer", REVIEWER)
     for revision in range(2 if mode == "verify" else 1):
@@ -54,7 +87,6 @@ def drive(t, mode):
         else:
             t.command("verify-integration", "--cmd", t.success)
             observe("Verify")
-    flow.write_private(Path(os.environ["SPEC_GUARD_TRACE_PATH"]), "\n".join(rows) + "\n")
 
 
 if __name__ == "__main__":
