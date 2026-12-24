@@ -182,6 +182,123 @@ class DeviceTest(unittest.TestCase):
         self.reply = original
         self.replay_after_backoff("unknown")
 
+    def advance(self, row):
+        self.time += timedelta(seconds=1)
+        self.reply = [dict(row, fetchedAt=self.time.isoformat(), successfulAt=self.time.isoformat())]
+        return self.query(True)
+
+    def test_returning_account_must_recheck_each_depleted_window(self):
+        self.query()
+        # Same report ID and label, distinct account key inside the descriptor.
+        other = dict(self.report(60, 70), account=dict(label="PERSONAL", key="SECOND"))
+        self.assertFalse(self.advance(other))
+        self.assertEqual(self.state(), "unknown")
+        self.assertEqual(self.advance(other)[KEY]["state"], "available")
+        self.assertNotIn("SECOND", self.device.path.read_text())
+        for row in (self.report(None, 80), self.report(70, None), self.report(None, 80)):
+            self.assertFalse(self.advance(row))
+            self.assertEqual(self.state(), "exhausted")
+        self.assertEqual(self.advance(self.report(60, 70))[KEY]["state"], "available")
+
+    def test_switch_does_not_require_an_unrelated_pool_on_either_account(self):
+        first = self.report(0, 60, None)
+        other = dict(self.report(80, 50, 33), id="other")
+        self.assertEqual(self.advance(first)[KEY]["state"], "exhausted")
+        self.assertFalse(self.advance(other))
+        self.assertEqual(self.advance(other)[KEY]["state"], "available")
+        for _ in range(3):
+            self.advance(first)
+            self.assertEqual(self.query()[KEY]["state"], "exhausted")
+        self.assertEqual(self.advance(first)[KEY]["state"], "exhausted")
+
+    def test_switch_away_from_depleted_third_party_pool_to_gemini_only(self):
+        third = (AGY, "3p")
+        first = self.report(80, 60, 0)
+        other = dict(self.report(80, 60, None), id="other")
+        self.assertEqual(self.advance(first)[third]["state"], "exhausted")
+        self.assertFalse(self.advance(other))
+        self.assertEqual(self.advance(other)[KEY]["state"], "available")
+        self.assertEqual(self.query(routes=[third])[third]["state"], "unknown")
+        self.assertFalse(self.advance(self.report(80, 60, None)))
+        self.assertEqual(self.query(routes=[third])[third]["state"], "exhausted")
+
+    def test_third_party_only_account_cannot_supply_gemini_evidence(self):
+        self.query()
+        other = dict(self.report(None, None, 50), id="other")
+        self.assertFalse(self.advance(other))
+        self.assertNotIn(KEY, self.advance(other))
+        self.assertEqual(self.state(), "unknown")
+        for _ in range(2):
+            self.assertFalse(self.advance(self.report(None, 70)))
+            self.assertEqual(self.state(), "exhausted")
+
+    def test_invalid_reset_cannot_replace_account(self):
+        self.reply = [self.report(0, 80)]
+        self.query()
+        error = dict(code="quota_exhausted", pool="gemini", resetsAt="not-a-date")
+        for row in (dict(self.report(), report=dict(status="error", error=error)),
+                    self.report(50, 50, 60)):
+            changed = dict(row, id="B")
+            if len(changed["report"].get("windows", [])) == 3:
+                changed["report"]["windows"][0]["resetsAt"] = "malformed"
+            self.assertFalse(self.advance(changed))
+            self.assertEqual(self.state(), "exhausted")
+            for _ in range(2):
+                self.assertFalse(self.advance(self.report(None, 70)))
+                self.assertEqual(self.state(), "exhausted")
+
+    def test_login_rotation_preserves_only_matching_zero_guards(self):
+        self.query()
+        self.time += timedelta(seconds=10)
+        self.login()
+        self.assertFalse(self.advance(self.report(None, 60)))
+        self.assertEqual(self.state(), "exhausted")
+        self.login()
+        self.assertFalse(self.advance(dict(self.report(60, 50), accountId="another")))
+        self.assertEqual(self.state(), "unknown")
+        self.assertEqual(self.advance(dict(self.report(60, 50), accountId="another"))[KEY]["state"], "available")
+        self.assertFalse(self.advance(self.report(60, None)))
+        self.assertEqual(self.state(), "exhausted")
+
+    def test_duplicate_report_preserves_identical_public_and_scheduling_exclusions(self):
+        # Keep the simulated clock behind the separate Fleet process.
+        self.time -= timedelta(seconds=10)
+        self.reply = [self.report()]
+        self.query()
+        self.time += timedelta(seconds=2)
+        self.reply = [self.report(50, 50), dict(self.report(50, 50), id="B")]
+        self.assertFalse(self.query(True))
+        current = self.query()[KEY]
+        public = json.loads(subprocess.check_output([sys.executable, "-I", "-B", str(STATUS), "--json"]))
+        row = public["pools"][0]
+        self.assertEqual(current["state"], "exhausted")
+        self.assertEqual(row["state"], current["state"])
+        self.assertEqual(row["expiresAt"], current["expiresAt"])
+
+    def test_inactive_limits_expire_and_cannot_be_copied_to_another_device(self):
+        self.query()
+        other = dict(self.report(60, 60), id="other")
+        self.advance(other)
+        device = cache.Device(None, flow.evidence)
+        device.load()
+        self.assertEqual(len(device.records[AGY]["guards"]), 1)
+        copy = self.home / "second"
+        copy.mkdir()
+        second = cache.Device(copy, flow.evidence)
+        second.root.mkdir(mode=0o700)
+        flow.write_private(second.path, self.device.path.read_text())
+        second.load()
+        self.assertFalse(second.records)
+        self.time += timedelta(seconds=1800)
+        self.advance(dict(self.report(60, 60), id="other"))
+        device.load()
+        saved = next(iter(device.records[AGY]["guards"].values()))
+        self.assertEqual([w["id"] for w in saved["gemini"]["windows"]], ["gemini-weekly"])
+        self.time += timedelta(seconds=5400)
+        self.advance(dict(self.report(60, 60), id="other"))
+        device.load()
+        self.assertFalse(device.records[AGY]["guards"])
+
     def test_expiry_and_login_refresh_the_exact_report(self):
         self.query()
         self.time += timedelta(seconds=121)

@@ -68,7 +68,19 @@ def account(entry):
     key = entry["id"]
     if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,255}", key):
         raise ValueError("invalid report ID")
-    return digest([key, entry.get("account"), entry.get("accountId"), entry.get("accountKey")])
+    # Hash the whole account descriptor. An opaque report ID can remain
+    # constant when a different login uses the same provider directory.
+    descriptor = entry.get("account")
+    if descriptor is not None and not isinstance(descriptor, (str, dict)):
+        raise ValueError("invalid account descriptor")
+    parts = [key, descriptor, entry.get("accountId"), entry.get("accountKey")]
+    for name in ("accountId", "accountKey", "loginId", "userId", "organizationId"):
+        value = entry.get(name)
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise ValueError("invalid account identifier")
+        if value and name not in ("accountId", "accountKey"):
+            parts.append([name, value])
+    return digest(parts)
 
 
 def unknown(source, pool):
@@ -90,6 +102,7 @@ class Device:
             raise ValueError("local service required")
         check_path(self.root, directory=True)
         check_path(self.root / ".lock")
+        self.scope = digest(metadata(self.home / "server-id"))
         self.records = {}
         self.original = None
         self.login = {s: device_key(self.home, s) for s in evidence.SOURCES}
@@ -103,7 +116,9 @@ class Device:
             doc = self.ev._read(self.path)
             if doc["version"] != 1 or doc["checksum"] != digest(doc["sources"]):
                 return
-            self.records = {s: row for s, row in doc["sources"].items() if s in self.keys}
+            self.records = {s: row for s, row in doc["sources"].items() if s in self.keys
+                            and (row.get("scope") == self.scope or
+                                 ("scope" not in row and row["device"] == self.keys[s]))}
             self.original = doc["checksum"]
         except INVALID:
             self.records = {}
@@ -113,6 +128,8 @@ class Device:
         check_path(self.path)
         if any(device_key(self.home, s) != stamp for s, stamp in self.login.items()):
             raise ValueError("login changed during quota read")
+        for record in self.records.values():
+            self.prune(record, now())
         checksum = digest(self.records)
         if checksum != self.original:
             write(self.path, json.dumps(dict(version=1, sources=self.records, checksum=checksum),
@@ -155,8 +172,6 @@ class Device:
         for source in sorted(self.records):
             for pool in pools(source):
                 row = self.view(source, pool, at)
-                if self.records[source].get("ambiguous"):
-                    row = unknown(source, pool)
                 rows.append(dict(source=source, pool=pool, state=row["state"],
                                  fetchedAt=utc(self.ev._utc(row["fetchedAt"])) if "fetchedAt" in row else None,
                                  expiresAt=row.get("expiresAt")))
@@ -192,6 +207,29 @@ class Device:
         if resets:
             guard["resetsAt"] = utc(max(resets))
         record["samples"][pool] = guard
+
+    def exclusions(self, samples, at):
+        # Inactive accounts never keep positive capacity, account descriptors,
+        # disabled windows or expired limits.
+        saved = {"samples": {}}
+        for pool, sample in samples.items():
+            if sample["state"] == "exhausted":
+                self.retain_zeros(saved, pool, sample, at)
+        return saved["samples"]
+
+    def prune(self, record, at):
+        guards = record.get("guards", {})
+        for identity in list(guards):
+            guards[identity] = self.exclusions(guards[identity], at)
+            if not guards[identity]:
+                del guards[identity]
+
+    def suspend(self, record, at):
+        identity = record.get("account")
+        saved = self.exclusions(record["samples"], at)
+        if identity and saved:
+            record["guards"][identity] = saved
+        record["samples"] = {}
 
     def observe(self, record, entry, pool, *, at, started):
         """Only the exact newly fetched pool can supply proof."""
@@ -229,34 +267,48 @@ class Device:
             raise ValueError("observation predates login or account")
         switched = record.get("account") and record["account"] != identity
         if switched:
-            prior = [self.ev._utc(obs["fetchedAt"]) for obs in record["samples"].values()]
+            active = record["samples"] or record["guards"].get(record["account"], {})
+            prior = [self.ev._utc(obs["fetchedAt"]) for obs in active.values()]
             if not started or (prior and fetched <= max(prior)):
                 record["retry"] = True
                 raise ValueError("account needs a newer forced response")
-            # Do not replace a binding with an error or an invalid report.
-            if not any(self.valid_pool(entry, p, at) for p in pools(source)):
-                raise ValueError("unverified account change")
-            record.update(samples={}, floor=utc(fetched))
+            # Validate every reported pool. The departing account's pool
+            # inventory has no bearing on the incoming account.
+            self.validate_switch(entry, at)
+            self.suspend(record, at)
+            record["floor"] = utc(fetched)
+        if identity in record["guards"]:
+            record["samples"] = record["guards"].pop(identity)
         record["account"] = identity
         return switched
 
-    def valid_pool(self, entry, pool, at):
-        try:
-            self.ev._observation(entry, prefix(entry["sourceId"], pool), at, self.ttl)
-            return True
-        except INVALID:
-            return False
+    def validate_switch(self, entry, at):
+        source = entry["sourceId"]
+        report = entry["report"]
+        needed = set()
+        if source != "antigravity":
+            needed.add(source)
+        elif report["status"] == "error":
+            needed.add(report["error"]["pool"])
+        else:
+            needed.update(w["id"].split("-", 1)[0] for w in report["windows"])
+        if not needed or not needed.issubset(pools(source)):
+            raise ValueError("unknown account pools")
+        for pool in needed:
+            proof = self.ev._pool(entry, prefix(source, pool), at, self.ttl)
+            if proof["state"] == "unknown":
+                raise ValueError("expired account change")
 
     def update(self, source, entries, *, started=None, expected=None):
         at = now()
         old = self.records.get(source, {})
         changed = bool(old and old["device"] != self.keys[source])
-        record = dict(device=self.keys[source], checked=utc(at), samples={}, failed=list(pools(source)))
+        record = dict(scope=self.scope, device=self.keys[source], checked=utc(at), failed=list(pools(source)),
+                      samples=old.get("samples", {}), account=old.get("account"), guards=old.get("guards", {}),
+                      floor=old.get("floor"), pending=old.get("pending", False))
         if changed:
+            self.suspend(record, at)
             record.update(floor=utc(started or request_time()), pending=True)
-        else:
-            record.update(samples=old.get("samples", {}), account=old.get("account"),
-                          floor=old.get("floor"), pending=old.get("pending", False))
         self.records[source] = record
         matches = [e for e in entries if isinstance(e, dict) and e.get("sourceId") == source]
         if len(matches) != 1:
@@ -280,6 +332,8 @@ class Device:
                     record["failed"].remove(pool)
             except INVALID:
                 continue
+        if not record["samples"]:
+            record["account"] = old.get("account")
         if switched:
             # The first response on a new account can exclude a depleted pool,
             # but it cannot authorize fallback or establish usable capacity.

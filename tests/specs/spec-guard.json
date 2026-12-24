@@ -41,6 +41,20 @@
       "config": "tests/specs/QuotaLiveness.cfg",
       "mode": "liveness",
       "minDistinctStates": 20
+    },
+    {
+      "label": "QuotaAccount",
+      "spec": "tests/specs/QuotaAccount.tla",
+      "config": "tests/specs/QuotaAccount.cfg",
+      "mode": "safety",
+      "minDistinctStates": 5
+    },
+    {
+      "label": "QuotaAccountLiveness",
+      "spec": "tests/specs/QuotaAccount.tla",
+      "config": "tests/specs/QuotaAccountLiveness.cfg",
+      "mode": "liveness",
+      "minDistinctStates": 5
     }
   ],
   "brokenMutations": [
@@ -211,6 +225,30 @@
       "expectedExitCode": 12,
       "expectedStatus": "invariant",
       "expectedProperty": "KeepZero"
+    },
+    {
+      "label": "QuotaAccountBrokenReturn",
+      "spec": "tests/specs/QuotaAccount.tla",
+      "config": "tests/specs/QuotaAccountBrokenReturn.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "AccountScoped"
+    },
+    {
+      "label": "QuotaAccountBrokenProjection",
+      "spec": "tests/specs/QuotaAccount.tla",
+      "config": "tests/specs/QuotaAccountBrokenProjection.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "SameView"
+    },
+    {
+      "label": "QuotaAccountBrokenAuthorization",
+      "spec": "tests/specs/QuotaAccount.tla",
+      "config": "tests/specs/QuotaAccountBrokenAuthorization.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "CompleteOnly"
     }
   ],
   "traces": [
@@ -275,6 +313,20 @@
         "Invalidate",
         "Replay",
         "ElapsedSibling"
+      ]
+    },
+    {
+      "label": "Quota account round trip and login renewal",
+      "spec": "tests/specs/QuotaAccount.tla",
+      "config": "tests/specs/QuotaAccount.cfg",
+      "producerCmd": "python -B tests/trace_account.py",
+      "requiredActions": [
+        "Duplicate",
+        "Switch",
+        "CheckOther",
+        "ReturnPartial",
+        "RotateLogin",
+        "Recover"
       ]
     }
   ]

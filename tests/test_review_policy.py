@@ -493,6 +493,26 @@ class UsageReadTests(ReviewFixture):
         self.split_reports((0, 50), (50, 50))
         self.check_calls([self.fresh], *assign, *DISCLOSED)
 
+    def test_real_authorization_rejects_partial_recovery_after_account_round_trip(self):
+        assign = self.assign() + DISCLOSED
+        self.usage(0, 0)
+        self.check_calls([self.fresh], *assign, rejected=True)
+        self.usage(50, 0)
+        data = json.loads(self.data.read_bytes())
+        codex = data["reports"][0]
+        codex["accountKey"] = "other"
+        self.write(**data)
+        self.check_calls([self.fresh], *assign, rejected=True)
+        del codex["accountKey"]
+        codex["report"]["windows"][0]["id"] = "5h"
+        self.write(**data)
+        for _ in range(2):
+            self.check_calls([self.fresh], *assign, rejected=True)
+        self.assertFalse(self.ledger().get("degradations"))
+        self.usage(50, 0)
+        self.check_calls([self.fresh], *assign)
+        self.assertEqual(len(self.ledger()["degradations"]), 1)
+
     def test_stale_zero_survives_ttl(self):
         assign = self.assign()
         self.split_reports((0, 50), (None, None), stale=True)
