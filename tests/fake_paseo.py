@@ -49,6 +49,9 @@ elif args == ["ls", "--global", "--all", "--json"]:
               else r for r in result]
 elif args == ["provider", "ls", "--json"]:
     result = [dict(provider=p, enabled="Enabled", status="available") for p in state.get("providers", ("codex", "antigravity"))]
+    if "defaultMode" in state:
+        for provider in result:
+            provider["defaultMode"] = state["defaultMode"]
 elif args[:2] == ["provider", "models"]:
     assert args[3:] == ["--json"]
     result = [{"id": m} for m in {"codex": ["gpt-6.1-sol", "gpt-6.2-astra"],
