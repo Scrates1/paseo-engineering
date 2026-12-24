@@ -166,7 +166,7 @@ class SelectionTests(ReviewFixture):
             self.command("record-explore", "--author-models", WORKER, "--author-agent-ids", author["id"],
                          "--summary", "choices")
             for model in (WORKER, "codex/gpt-6.2-astra"):
-                agent = self.registered("Red-Team", model, None)
+                agent = self.registered("Red-Team", model, None, runtime=dict(thinkingOptionId="high"))
                 args = ("record-redteam", "--model", model, "--agent-id", agent, "--summary", "analysis",
                         "--disclosure", "Separate reviewer using verified quota")
                 (self.refused if model == WORKER else self.command)(*args)

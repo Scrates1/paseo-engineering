@@ -289,10 +289,11 @@ def role_eligibility(client, quota, surviving, opposite, *, redteam=False):
     candidates = {}
     for role in (("redteam",) if redteam else ("reviewer", "worker")):
         candidates[role] = role_candidates(client, quota, role)
-        by_family = _by_family(candidates[role])
-        if role == "reviewer" and all(row["state"] == "exhausted" for row in by_family.values()):
-            raise NoEligiblePair("no eligible reviewer available in either family")
-        for group, details in by_family.items():
+        # A single-family list can still prove all configured reviewers are
+        # depleted. It cannot prove the two-family conditions for fallback.
+        if role == "reviewer" and candidates[role] and all(row["state"] == "exhausted" for row in candidates[role]):
+            raise NoEligiblePair("no eligible reviewer among selected profiles")
+        for group, details in _by_family(candidates[role]).items():
             roles[group][role] = details
     _require(all(isinstance(r, dict) for r in _profiles(client)), "malformed profiles")
     if roles[opposite]["redteam" if redteam else "reviewer"]["state"] == "available":
@@ -304,17 +305,15 @@ def role_eligibility(client, quota, surviving, opposite, *, redteam=False):
 
 
 def matches_role(eligibility, role, full, runtime=None):
-    """Historical authors and planned routes may not have live mode metadata."""
-    runtime = runtime or {}
+    """Only plans and historical records without a live participant pass runtime=None."""
     for row in eligibility["candidates"][role]:
         if row["state"] != "available" or row["model"] != full:
             continue
-        if (runtime.get("thinkingOptionId") is not None and row["thinkingOptionId"] is not None
-                and runtime["thinkingOptionId"] != row["thinkingOptionId"]):
-            continue
-        if (runtime.get("modeId") is not None and row["requestedModeId"] is not None
-                and runtime["modeId"] != row["requestedModeId"]):
-            continue
+        if runtime is not None:
+            if row["thinkingOptionId"] is not None and runtime.get("thinkingOptionId") != row["thinkingOptionId"]:
+                continue
+            if row["requestedModeId"] is not None and runtime.get("modeId") != row["requestedModeId"]:
+                continue
         return True
     return False
 

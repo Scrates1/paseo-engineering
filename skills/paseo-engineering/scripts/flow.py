@@ -891,9 +891,9 @@ def pool_exhausted(quota, person):
 def role_projection(ctx, st, quota, family, opposite, *, required, redteam):
     # Even a fully exhausted family proves nothing about which models were
     # selected on the remaining side. Ordinary cross-family work stays cheap.
-    group = quota.get(opposite, {})
-    full = group.get("state") == "exhausted"
-    if not full and not any(p["state"] == "exhausted" for p in group.get("pools", [])):
+    full = quota.get(opposite, {}).get("state") == "exhausted"
+    # A sole configured Reviewer can also use a depleted sibling of the Worker's pool.
+    if not full and not any(p["state"] == "exhausted" for g in quota.values() for p in g.get("pools", [])):
         return None
     if not getattr(ctx, "refreshed", False):
         raise FlowError("role-based fallback requires fresh quota evidence")

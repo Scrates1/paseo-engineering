@@ -45,8 +45,13 @@ class ReviewFixture(ArchiveFixture):
                      "--root", "summary formatting", "--risk", risk, "--risk-reason",
                      "output only" if risk == "ordinary" else "security boundary")
 
-    def registered(self, role, model, sid="fix", *, session=None):
+    def registered(self, role, model, sid="fix", *, session=None, runtime=None):
         row = self.child(role, sid, model=model, session=session)
+        if runtime:
+            path = self.metadata_path(row)
+            record = json.loads(path.read_bytes())
+            record["runtimeInfo"].update(runtime)
+            flow.write_private(path, json.dumps(record))
         self.register(row, sid)
         return row["id"]
 
@@ -170,6 +175,60 @@ class RoleProjectionTests(ReviewFixture):
             with self.assertRaises(flow.FlowError):
                 self.dispatch(weak, command="assign-worker")
             self.assertNotIn("degradations", self.st)
+
+    def test_single_family_reviewer_exhaustion_blocks_worker_on_either_side(self):
+        path = self.tmp / "routes.json"
+        config = flow.evidence.role_routes()
+        direct = "gemini/gemini-3.8-flash"
+        for worker, budgets, key, model in (
+                (WORKER, (50, 0, 50, 50), "gemini", REVIEWER),
+                (REVIEWER, (0, 50, 50, 50), "codex", "codex/gpt-6.2-astra"),
+                (WORKER, (50, 50, 50, 0), "codex", "antigravity/gpt-lite"),
+                (direct, (50, 0, 50, 50), "gemini", REVIEWER)):
+            profiles = active_profiles()
+            profile_id = "paseo_eng_reviewer_" + key
+            target = next(r for r in profiles if r["id"] == profile_id)
+            target["provider"], target["model"] = model.split("/")
+            config["roles"]["reviewer"] = [profile_id]
+            flow.write_private(path, json.dumps(config))
+            for notice in (False, True):
+                self.projection(profiles=profiles, budgets=budgets)
+                with self.subTest(worker=worker, reviewer=model, notice=notice), patch.object(
+                        flow.evidence, "ROLE_ROUTES", path):
+                    with self.assertRaisesRegex(flow.FlowError, "eligible review"):
+                        self.dispatch(worker, command="assign-worker", notice=notice)
+                    self.assertEqual(self.reads.count(tuple(self.config[:-1])), 1)
+                    self.assertEqual(self.reads.count(("usage", "--refresh")), 1)
+                    self.assertNotIn("degradations", self.st)
+            self.projection(profiles=profiles, budgets=(50, 50, 50, 50))
+            with patch.object(flow.evidence, "ROLE_ROUTES", path):
+                self.assertFalse(self.dispatch(worker, command="assign-worker", notice=False))
+                self.assertNotIn(tuple(self.config[:-1]), self.reads)
+
+    def test_live_dispatch_requires_explicit_options_but_a_plan_can_only_bind_a_model(self):
+        roles = active_profiles()
+        roles[0]["modeId"] = "confirmed"
+        self.begin()
+        self.usage()
+        self.write(**json.loads(self.data.read_bytes()), profiles=roles, defaultMode="confirmed",
+                   thinking=["high", "low"])
+        self.command(*self.isolate)
+        worker = self.registered("Worker", WORKER)
+        path = self.metadata_path(self.rows()[0])
+        record = json.loads(path.read_bytes())
+        assign = ("assign-worker", "--slice", "fix", "--model", WORKER, "--agent-id", worker, *DISCLOSED)
+        self.refused(*assign)  # Neither option exists in this registered runtime yet.
+        for thinking, mode in (("high", None), (None, "confirmed"), ("low", "confirmed"), ("high", "other")):
+            record["runtimeInfo"].update(thinkingOptionId=thinking, modeId=mode)
+            flow.write_private(path, json.dumps(record))
+            with self.subTest(thinking=thinking, mode=mode):
+                self.refused(*assign)
+        record["runtimeInfo"].update(thinkingOptionId="high", modeId="confirmed")
+        flow.write_private(path, json.dumps(record))
+        self.command(*assign)
+        proof = self.ledger()["degradations"][-1]["eligibility"]
+        self.assertTrue(flow.evidence.matches_role(proof, "worker", WORKER))
+        self.assertFalse(flow.evidence.matches_role(proof, "worker", WORKER, {}))
 
     def test_confirmed_reviewer_shortage_cannot_be_hidden_by_omitting_disclosure(self):
         direct = "gemini/gemini-3.8-flash"
@@ -299,15 +358,15 @@ class RoleProjectionTests(ReviewFixture):
         data["reports"].append(dict(data["reports"][0], sourceId="gemini"))
         self.write(**data, providers=["codex", "antigravity", "gemini"], profiles=active_profiles(), thinking=["high"])
         self.command(*self.isolate)
-        worker = self.registered("Worker", WORKER)
+        worker = self.registered("Worker", WORKER, runtime=dict(thinkingOptionId="high"))
         assign = ("assign-worker", "--slice", "fix", "--model", WORKER, "--agent-id", worker)
         self.refused(*assign)
         self.command(*assign, *DISCLOSED)
         self.commit(self.wt("fix"), "change", "ready")
-        wrong = self.registered("Reviewer", WORKER)
+        wrong = self.registered("Reviewer", WORKER, runtime=dict(thinkingOptionId="high"))
         self.refused(*self.enter_args(wrong), *DISCLOSED)
         model = "codex/gpt-6.2-astra"
-        reviewer = self.registered("Reviewer", model)
+        reviewer = self.registered("Reviewer", model, runtime=dict(thinkingOptionId="high"))
         self.command(*self.enter_args(reviewer, model), *DISCLOSED)
         self.passed()
         self.complete()
