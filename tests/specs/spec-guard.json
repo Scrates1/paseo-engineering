@@ -281,6 +281,14 @@
       "expectedProperty": "NeutralSibling"
     },
     {
+      "label": "BalanceBrokenMerge",
+      "spec": "tests/specs/Balance.tla",
+      "config": "tests/specs/BalanceBrokenMerge.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "OwnRequest"
+    },
+    {
       "label": "BalanceBrokenWrite",
       "spec": "tests/specs/Balance.tla",
       "config": "tests/specs/BalanceBrokenWrite.cfg",
@@ -403,7 +411,9 @@
       "requiredActions": [
         "Begin",
         "Rotate",
+        "Queue",
         "Discard",
+        "TakeOver",
         "Success",
         "Failure",
         "RetryBlocked",

@@ -115,6 +115,12 @@ class Balance:
         return manual or (not row["cooldown"] and (
             row["state"] == "unknown" or age >= timedelta(seconds=self.device.ttl)))
 
+    def fresh(self, row):
+        if row.get("state") not in ("available", "exhausted"):
+            return False
+        age = self.cache.now() - self.device.ev._utc(row["checked"])
+        return timedelta() <= age < timedelta(seconds=self.device.ttl)
+
     def save(self, binding, state, cooldown):
         row = dict(binding=binding, checked=self.cache.utc(self.cache.now()), state=state, cooldown=cooldown)
         doc = dict(version=1, balance=row, checksum=self.cache.digest(row))
@@ -123,6 +129,14 @@ class Balance:
         if self.current() != binding:
             raise ValueError("balance binding changed")
         self.flow.write_private(self.path, json.dumps(doc, sort_keys=True))
+        # Rotation can race the rename itself. Readers already check the binding.
+        # Revoke a late positive before releasing the device lock as well.
+        if state == "available" and self.current() != binding:
+            self.cache.check_path(self.device.root, directory=True)
+            self.cache.check_path(self.path)
+            row["state"] = "unknown"
+            doc["checksum"] = self.cache.digest(row)
+            self.flow.write_private(self.path, json.dumps(doc, sort_keys=True))
 
     def refresh(self):
         binding = self.current()
@@ -134,8 +148,11 @@ class Balance:
             self.cache.check_path(self.device.root, directory=True)
             self.cache.check_path(self.device.root / ".lock")
             prior = self.load(binding)
-            if (binding != self.current() or before != self.cache.metadata(self.path)
-                    or not self.due(prior, manual=True)):
+            if binding != self.current() or not self.due(prior, manual=True):
+                return
+            # A changed file is only a hint. Coalesce a completed, fresh
+            # observation for this exact credential and device, never another's.
+            if before != self.cache.metadata(self.path) and self.fresh(prior):
                 return
             # Revoke old positive capacity before I/O, even if the caller is interrupted.
             cooldown = prior.get("cooldown", False)
@@ -161,9 +178,9 @@ class Balance:
         empty = dict(source="deepseek", pool="deepseek", state="unknown", fetchedAt=None, expiresAt=None)
         try:
             row = self.load(binding)
-            checked = self.device.ev._utc(row["checked"])
-            expires = checked + timedelta(seconds=self.device.ttl)
-            if row["state"] != "unknown" and checked <= self.cache.now() < expires and binding == self.current():
+            if self.fresh(row) and binding == self.current():
+                checked = self.device.ev._utc(row["checked"])
+                expires = checked + timedelta(seconds=self.device.ttl)
                 return dict(empty, state=row["state"], fetchedAt=self.cache.utc(checked),
                             expiresAt=self.cache.utc(expires))
         except (OSError, ValueError, KeyError, OverflowError, RuntimeError):

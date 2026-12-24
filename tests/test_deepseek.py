@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 from unittest.mock import patch
 
 from test_review_policy import ReviewFixture, active_profiles, flow, REVIEWER
@@ -175,6 +175,80 @@ class BalanceTest(unittest.TestCase):
         self.assertTrue(self.due())
         self.key.unlink()
         self.assertIsNone(self.balance.view())
+
+    def race_write(self, target, emit=lambda action: None):
+        """Queue B after A's last binding check but before its actual rename."""
+        replace, lock = os.replace, flow.ledger_lock
+        rotated, queued = Event(), Event()
+
+        def response(_):
+            if rotated.is_set():
+                emit("TakeOver")
+                return b'{"is_available":false}'
+            return OK
+
+        self.response.read.side_effect = response
+
+        def intercept(src, dst):
+            if Path(dst) == self.balance.path and not rotated.is_set():
+                if json.loads(Path(src).read_bytes())["balance"]["state"] == "available":
+                    emit("Begin")
+                    flow.write_private(target, "replacement")
+                    emit("Rotate")
+                    rotated.set()
+                    self.assertTrue(queued.wait(10))
+            replace(src, dst)
+
+        @contextmanager
+        def observe(root):
+            waiter = rotated.is_set()
+            if waiter:
+                emit("Queue")
+                queued.set()
+            with lock(root):
+                yield
+                if not waiter:
+                    emit("Discard")
+                    self.assertNotIn("available", self.balance.path.read_text())
+                    self.assertEqual(self.state(), "unknown")
+
+        with patch.object(os, "replace", intercept), patch.object(flow, "ledger_lock", observe):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                writer = pool.submit(self.balance.refresh)
+                self.assertTrue(rotated.wait(10))
+                other = adapter.Balance(flow, cache.Device(None, flow.evidence))
+                waiter = pool.submit(other.refresh)
+                writer.result(timeout=15)
+                waiter.result(timeout=15)
+        self.assertEqual(self.transport.call_count, 2)
+        self.assertEqual(self.state(), "exhausted")
+        emit("Success")
+
+    def test_key_change_during_atomic_write_keeps_waiting_refresh(self):
+        self.race_write(self.key)
+
+    def test_device_change_during_atomic_write_keeps_waiting_refresh(self):
+        self.race_write(self.home / "server-id")
+
+    def test_expired_or_corrupt_concurrent_write_cannot_satisfy_manual_refresh(self):
+        lock = flow.ledger_lock
+
+        @contextmanager
+        def expire(root):
+            with lock(root):
+                if state == "corrupt":
+                    flow.write_private(self.balance.path, "{}")
+                else:
+                    self.balance.save(self.balance.current(), state, state == "exhausted")
+                    self.time += timedelta(seconds=self.device.ttl)
+                yield
+
+        for state in ("available", "exhausted", "unknown", "corrupt"):
+            count = self.transport.call_count
+            with patch.object(flow, "ledger_lock", expire):
+                self.balance.refresh()
+            self.assertEqual(self.transport.call_count, count + 1)
+            self.assertEqual(self.state(), "available")
 
     def test_concurrent_waiters_recheck_inside_lock(self):
         barrier = Barrier(4)
