@@ -123,7 +123,9 @@ class RoleProjectionTests(ReviewFixture):
             if args[:2] == ("provider", "models"):
                 return [dict(id=m, thinkingOptionIds=["high"]) for m in catalog[args[2]]]
             if args == tuple(self.config[:-1]):
-                return dict(value=profiles if profiles is not None else active_profiles())
+                defaults = active_profiles()
+                defaults.append(dict(defaults[1], id="paseo_eng_redteam_codex"))
+                return dict(value=profiles if profiles is not None else defaults)
             self.assertIn(args, (("usage",), ("usage", "--refresh")))
             return reports
 
@@ -158,6 +160,16 @@ class RoleProjectionTests(ReviewFixture):
             with self.assertRaises(flow.FlowError):
                 self.dispatch(reviewer, worker)
             self.assertNotIn(tuple(self.config[:-1]), self.reads)
+
+    def test_full_exhaustion_does_not_admit_unselected_sibling_models(self):
+        for budgets, weak in (((50, 0, 0, 50), "codex/gpt-lite"),
+                              ((0, 50, 50, 0), "antigravity/gemini-lite")):
+            self.projection(budgets=budgets)
+            with self.subTest(weak=weak), self.assertRaises(flow.FlowError):
+                self.dispatch(weak, weak)
+            with self.assertRaises(flow.FlowError):
+                self.dispatch(weak, command="assign-worker")
+            self.assertNotIn("degradations", self.st)
 
     def test_confirmed_reviewer_shortage_cannot_be_hidden_by_omitting_disclosure(self):
         direct = "gemini/gemini-3.8-flash"

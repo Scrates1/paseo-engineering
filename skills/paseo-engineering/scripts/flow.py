@@ -888,34 +888,36 @@ def pool_exhausted(quota, person):
     )
 
 
-def role_projection(ctx, st, quota, family, opposite, *, required):
-    # When the opposite family is fully depleted, a split on our own
-    # side may still leave only non-role capacity. Never infer a pair from it.
-    full = quota.get(opposite, {}).get("state") == "exhausted"
-    group = quota.get(family if full else opposite, {})
-    states = {p["state"] for p in group.get("pools", [])}
-    if (full and len(states) < 2) or (not full and "exhausted" not in states):
+def role_projection(ctx, st, quota, family, opposite, *, required, redteam):
+    # Even a fully exhausted family proves nothing about which models were
+    # selected on the remaining side. Ordinary cross-family work stays cheap.
+    group = quota.get(opposite, {})
+    full = group.get("state") == "exhausted"
+    if not full and not any(p["state"] == "exhausted" for p in group.get("pools", [])):
         return None
     if not getattr(ctx, "refreshed", False):
         raise FlowError("role-based fallback requires fresh quota evidence")
     try:
-        return evidence.role_eligibility(dispatch_client(ctx, st), quota, family, opposite)
+        return evidence.role_eligibility(dispatch_client(ctx, st), quota, family, opposite, redteam=redteam)
     except evidence.NoEligiblePair as exc:
         raise FlowError(str(exc)) from None
     except (agent_archive.Hold, ValueError, KeyError, TypeError, AttributeError):
         if required or full:
-            raise FlowError("cannot establish eligible worker and reviewer pools") from None
+            raise FlowError("cannot establish eligible role pools") from None
         return None  # Missing profiles alone cannot disqualify ordinary cross-family work.
 
 
-def match_roles(roles, candidates, counterparts, command, worker):
-    required = roles["worker" if worker else "reviewer"]["model"]
-    if any(p["model"] != required for p in candidates):
+def match_roles(client, eligibility, candidates, counterparts, role):
+    options = getattr(client, "_runtime_options", {})
+
+    def matches(person, required):
+        return evidence.matches_role(eligibility, required, person["model"], options.get(person.get("agent_id")))
+
+    if not all(matches(p, role) for p in candidates):
         raise FlowError("fallback candidate does not match the verified role")
-    # Design authors are registered Explorers, not planned Workers.
-    if command != "record-redteam":
-        other = roles["reviewer" if worker else "worker"]["model"]
-        if any(p["family"] == candidates[0]["family"] and p["model"] != other for p in counterparts):
+    if role != "redteam":
+        other = "reviewer" if role == "worker" else "worker"
+        if any(p["family"] == candidates[0]["family"] and not matches(p, other) for p in counterparts):
             raise FlowError("fallback counterpart does not match the verified role")
 
 
@@ -934,10 +936,12 @@ def authorize(ctx, st, a, candidates, counterparts, *, worker=False, planned=Fal
     # A worker still needs a future review pair even if pre-review has already finished.
     eligibility = None
     if same or worker:
-        eligibility = role_projection(ctx, st, quota, family, opposite, required=same or disclosed_worker)
-    exhausted = quota.get(opposite, {}).get("state") == "exhausted" or eligibility is not None
-    if eligibility:
-        match_roles(eligibility["roles"][family], candidates, counterparts, a.command, worker)
+        role = "worker" if worker else ("redteam" if a.command == "record-redteam" else "reviewer")
+        eligibility = role_projection(ctx, st, quota, family, opposite, required=same or disclosed_worker,
+                                      redteam=role == "redteam")
+        if eligibility:
+            match_roles(dispatch_client(ctx, st), eligibility, candidates, counterparts, role)
+    exhausted = eligibility is not None
     if disclosed_worker and not exhausted and quota.get(opposite, {}).get("state") != "available":
         raise FlowError("cannot establish fallback or recovery for the requested worker")
     if not same and not (worker and exhausted):

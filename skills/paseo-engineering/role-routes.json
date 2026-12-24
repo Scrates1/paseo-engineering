@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "roles": {
+    "coordinator": [
+      "paseo_eng_coordinator",
+      "paseo_eng_reviewer_codex"
+    ],
+    "triage": [
+      "paseo_eng_triage",
+      "paseo_eng_reviewer_codex"
+    ],
+    "explorer": [
+      "paseo_eng_explorer",
+      "paseo_eng_reviewer_codex"
+    ],
+    "redteam": [
+      "paseo_eng_redteam_codex",
+      "paseo_eng_reviewer_gemini"
+    ],
+    "worker": [
+      "paseo_eng_worker_codex",
+      "paseo_eng_worker_gemini"
+    ],
+    "reviewer": [
+      "paseo_eng_reviewer_gemini",
+      "paseo_eng_reviewer_codex"
+    ]
+  }
+}

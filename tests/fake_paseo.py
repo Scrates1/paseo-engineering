@@ -58,7 +58,12 @@ elif args[:2] == ["provider", "models"]:
         for model in result:
             model["thinkingOptionIds"] = state["thinking"]
 elif args == ["daemon", "config", "get", "daemon.agentProfiles", "--json"]:
-    result = {"value": state["profiles"]}
+    profiles = [dict(id=f"paseo_eng_{role}_{suffix}", provider=source, model=leaf)
+                for suffix, source, leaf, roles in (
+                    ("codex", "codex", "gpt-6.1-sol", ("worker", "reviewer", "redteam")),
+                    ("gemini", "antigravity", "gemini-4-neon", ("worker", "reviewer")))
+                for role in roles]
+    result = {"value": state.get("profiles", profiles)}
 elif args == ["usage", "--json"]:
     result = state.get("cached_reports", state.get("reports", []))
 elif args == ["usage", "--refresh", "--json"]:

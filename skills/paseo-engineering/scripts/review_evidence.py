@@ -12,6 +12,9 @@ from pathlib import Path
 
 POLICY_VERSION = 2
 POLICY = Path(__file__).resolve().parents[1] / "review-policy.json"
+ROLE_ROUTES = POLICY.with_name("role-routes.json")
+ROLES = ("coordinator", "triage", "explorer", "redteam", "worker", "reviewer")
+IDENTIFIER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
 SOURCES = {"antigravity", "codex", "openai", "gemini", "google"}
 
 
@@ -51,6 +54,18 @@ def policy(path=None):
              and type(d["max_age_seconds"]) is int and 1 <= d["max_age_seconds"] <= 300,
              "unsupported review-policy.json")
     return d
+
+
+def role_routes(path=None):
+    """Read the ordered profile IDs only. Model settings come from the local daemon."""
+    doc = _read(ROLE_ROUTES if path is None else Path(path))
+    _require(set(doc) == {"version", "roles"} and type(doc["version"]) is int and doc["version"] == 1
+             and isinstance(doc["roles"], dict) and set(doc["roles"]) == set(ROLES), "invalid role-routes.json")
+    for keys in doc["roles"].values():
+        _require(isinstance(keys, list) and 1 <= len(keys) <= 50
+                 and all(isinstance(key, str) and IDENTIFIER.fullmatch(key) for key in keys)
+                 and len(set(keys)) == len(keys), "invalid or duplicate route ID")
+    return doc
 
 
 def family(model):
@@ -183,59 +198,125 @@ def _active(row):
             and str(row.get("enabled", True)).lower() in ("enabled", "true"))
 
 
-def _verified_role(client, rows, key, quota):
-    matches = [row for row in rows if isinstance(row, dict) and row.get("id") == key]
-    _require(len(matches) == 1 and _active(matches[0]), "missing or ambiguous managed role")
-    row = matches[0]
-    source, leaf, option = row.get("provider"), row.get("model"), row.get("thinkingOptionId")
-    full = f"{source}/{leaf}"
-    group = family(full)
-    _require(leaf in _catalog(client).get(source, set()), "invalid profile route")
+def verified_model(client, full):
+    """Resolve an exact route, including duplicate and disabled catalog entries."""
+    family(full)
+    source, leaf = full.split("/")
+    _require(leaf in _catalog(client).get(source, set()), "model_not_listed")
     sources = [p for p in client._review_providers if p["provider"] == source]
-    _require(len(sources) == 1 and _active(sources[0]), "inactive or ambiguous provider")
+    _require(len(sources) == 1 and _active(sources[0]), "provider_not_ready")
     models = [m for m in client._review_inventory[source] if m["id"] == leaf]
-    _require(len(models) == 1 and _active(models[0]), "inactive or ambiguous model")
-    choices = models[0].get("thinkingOptionIds")
-    if option is not None:
-        _require(isinstance(choices, list) and isinstance(option, str) and option.strip()
-                 and choices.count(option) == 1, "unverified thinking option")
+    _require(len(models) == 1 and _active(models[0]), "model_not_ready")
+    return sources[0], models[0]
+
+
+def _options(profile, provider, model):
+    thinking, mode = profile.get("thinkingOptionId"), profile.get("modeId")
+    choices = model.get("thinkingOptionIds")
+    if thinking is not None:
+        _require(isinstance(choices, list) and isinstance(thinking, str) and IDENTIFIER.fullmatch(thinking)
+                 and choices.count(thinking) == 1, "unsupported_thinking")
+    # CLI mode labels are localized display names. Only exact mode IDs count.
+    known = False
+    if mode is not None:
+        _require(isinstance(mode, str) and IDENTIFIER.fullmatch(mode), "invalid_mode")
+        known = mode == provider.get("defaultMode")
+        for entry in (provider, model):
+            if "modeIds" in entry:
+                ids = entry["modeIds"]
+                _require(isinstance(ids, list) and ids.count(mode) == 1, "unsupported_mode")
+                known = True
+    return dict(thinkingOptionId=thinking, requestedModeId=mode, modeVerified=known,
+                modeId=mode if known else None)
+
+
+def _candidate(client, rows, key, quota):
+    matches = [row for row in rows if isinstance(row, dict) and row.get("id") == key]
+    if len(matches) != 1:
+        return dict(id=key, state="unverified", reason="duplicate_profile" if matches else "missing_profile")
+    profile = matches[0]
+    source = profile.get("provider")
+    full = f"{source}/{profile.get('model')}"
+    try:
+        group = family(full)
+    except ValueError:
+        return dict(id=key, state="unverified", reason="prohibited_or_unknown_route")
+    try:
+        _require(_active(profile), "inactive_profile")
+        provider, model = verified_model(client, full)
+        options = _options(profile, provider, model)
+    except ValueError as exc:
+        return dict(id=key, family=group, state="unverified", reason=str(exc))
     pool = source if source != "antigravity" else ("gemini" if group == "google" else "3p")
-    routes = [p for p in quota[group]["pools"] if p["source"] == source]
-    _require(len(routes) == 1 and routes[0].get("pool") == pool
-             and routes[0]["state"] in ("available", "exhausted"), "unknown role quota")
-    return group, dict(id=key, model=full, source=source, thinkingOptionId=option,
-                       pool=pool, state=routes[0]["state"])
+    routes = [p for p in quota.get(group, {}).get("pools", []) if p["source"] == source]
+    state = "unknown"
+    if len(routes) == 1 and routes[0].get("pool") == pool and routes[0]["state"] in ("available", "exhausted"):
+        state = routes[0]["state"]
+    return dict(id=key, model=full, source=source, family=group, pool=pool, state=state, **options)
+
+
+def role_candidates(client, quota, role):
+    """Keep the declared order and every unresolved entry for exhaustion proofs."""
+    if not hasattr(client, "_role_routes"):
+        client._role_routes = role_routes()["roles"]
+    rows = _profiles(client)
+    return [_candidate(client, rows, key, quota) for key in client._role_routes[role]]
 
 
 class NoEligiblePair(ValueError):
     """Verified role evidence rules out a pair for the proposed dispatch."""
 
 
-def _verify_role_pair(client, rows, quota, roles, role):
-    for suffix in ("codex", "gemini"):
-        group, details = _verified_role(client, rows, f"paseo_eng_{role}_{suffix}", quota)
-        _require(role not in roles[group], "missing role in one family")
-        roles[group][role] = details
+def _by_family(candidates):
+    # An invalid ID cannot stand in for an exhausted route in either family.
+    _require(all(row.get("family") for row in candidates), "unresolved role")
+    groups = {}
+    for group in ("openai", "google"):
+        subset = [row for row in candidates if row["family"] == group]
+        _require(subset, "missing role in one family")
+        # A known live backup defeats exhaustion. Otherwise every route must be
+        # verified, including providers outside the default two.
+        ready = next((row for row in subset if row["state"] == "available"), None)
+        if ready is None:
+            _require(all(row["state"] == "exhausted" for row in subset), "unknown role quota")
+        groups[group] = ready or subset[0]
+    return groups
 
 
-def role_eligibility(client, quota, surviving, opposite):
-    """Resolve only a split family. The unmodified raw pools still govern every actual dispatch."""
-    rows = _profiles(client)
+def role_eligibility(client, quota, surviving, opposite, *, redteam=False):
+    """Positive proof requires every selected opposite route to be exhausted."""
     roles = {"google": {}, "openai": {}}
-    # Missing Worker evidence cannot erase two verified Reviewer denials.
-    _verify_role_pair(client, rows, quota, roles, "reviewer")
-    if all(group["reviewer"]["state"] == "exhausted" for group in roles.values()):
-        raise NoEligiblePair("no eligible reviewer available in either family")
-    _require(all(isinstance(r, dict) for r in rows), "malformed profiles")
-    _verify_role_pair(client, rows, quota, roles, "worker")
-    if roles[opposite]["reviewer"]["state"] == "available":
+    candidates = {}
+    for role in (("redteam",) if redteam else ("reviewer", "worker")):
+        candidates[role] = role_candidates(client, quota, role)
+        by_family = _by_family(candidates[role])
+        if role == "reviewer" and all(row["state"] == "exhausted" for row in by_family.values()):
+            raise NoEligiblePair("no eligible reviewer available in either family")
+        for group, details in by_family.items():
+            roles[group][role] = details
+    _require(all(isinstance(r, dict) for r in _profiles(client)), "malformed profiles")
+    if roles[opposite]["redteam" if redteam else "reviewer"]["state"] == "available":
         return None
-    # An available opposite Worker cannot review this Worker. It still
-    # prevents fallback, so the Coordinator must consider reversing the pair.
-    if (roles[opposite]["worker"]["state"] == "available"
+    if (any(r["state"] == "available" for r in roles[opposite].values())
             or any(r["state"] != "available" for r in roles[surviving].values())):
         raise NoEligiblePair("no eligible review pair for the proposed family")
-    return dict(reason="all configured worker and reviewer pools exhausted in the opposite family", roles=roles)
+    return dict(reason="all selected opposite role pools exhausted", roles=roles, candidates=candidates)
+
+
+def matches_role(eligibility, role, full, runtime=None):
+    """Historical authors and planned routes may not have live mode metadata."""
+    runtime = runtime or {}
+    for row in eligibility["candidates"][role]:
+        if row["state"] != "available" or row["model"] != full:
+            continue
+        if (runtime.get("thinkingOptionId") is not None and row["thinkingOptionId"] is not None
+                and runtime["thinkingOptionId"] != row["thinkingOptionId"]):
+            continue
+        if (runtime.get("modeId") is not None and row["requestedModeId"] is not None
+                and runtime["modeId"] != row["requestedModeId"]):
+            continue
+        return True
+    return False
 
 
 def identity(client, agent_id, record):
@@ -264,6 +345,9 @@ def identity(client, agent_id, record):
             allowed = choices[provider, model]
             _require(isinstance(option, str) and option and isinstance(allowed, list) and option in allowed,
                      "unavailable thinking option")
+        if not hasattr(client, "_runtime_options"):
+            client._runtime_options = {}
+        client._runtime_options[agent_id] = dict(thinkingOptionId=option, modeId=stored["runtimeInfo"].get("modeId"))
         return dict(session=_native(stored, provider, model), model=full, family=group, agent_id=agent_id)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
         raise ValueError("cannot verify live provider, model and native session") from exc
