@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 import uuid
 
 from test_dispatch import usage, NOW
@@ -98,9 +98,11 @@ class Fixture(unittest.TestCase):
         clock = patch.object(wd.time, "time", lambda: self.now)
         clock.start()
         self.addCleanup(clock.stop)
-        sleep = patch.object(wd.time, "sleep")
-        self.sleep = sleep.start()
-        self.addCleanup(sleep.stop)
+        # Only record watchdog retries. subprocess.wait also calls time.sleep.
+        self.sleep = Mock()
+        local_clock = patch.object(wd.local, "time", Mock(wraps=wd.time, sleep=self.sleep))
+        local_clock.start()
+        self.addCleanup(local_clock.stop)
 
     def write(self):
         (self.root / "rows").write_text(json.dumps(self.rows))
@@ -242,6 +244,13 @@ class WatchTests(Fixture):
         (self.home / "server-id").write_text("changed")
         self.tick(code=1)
 
+    def test_retry_clock_leaves_subprocess_polling_alone(self):
+        self.assertIsNot(wd.time.sleep, self.sleep)
+        self.assertEqual(wd.local.time.time(), self.now)
+        with subprocess.Popen([sys.executable, "-B", "-c", "import time\ntime.sleep(0.02)"]) as child:
+            self.assertEqual(child.wait(timeout=5), 0)
+        self.sleep.assert_not_called()
+
     def test_consecutive_and_read_failures(self):
         self.start()
         child = self.rows.pop(C)
@@ -252,6 +261,7 @@ class WatchTests(Fixture):
         (self.root / "rows").write_text("invalid")
         self.run_cli("once", code=1)
         self.assertEqual(self.sleep.call_count, 2)
+        self.assertEqual(self.sleep.call_args_list, [call(1), call(2)])
         self.assertEqual(self.job()["misses"], 1)
         self.rows[C] = child
         self.tick()
