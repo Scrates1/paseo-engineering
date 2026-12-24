@@ -173,7 +173,7 @@ def write_file_atomic_mode(path: Path, content: str, mode: int) -> None:
 
 
 def update_paseo_config(paseo_home: Path, skill_md_path: Path, lang: str, dry_run: bool,
-                        prompt_only: bool = False) -> tuple[bool, bool]:
+                        prompt_only: bool = False, *, routes: dict) -> tuple[bool, bool]:
     """Update Paseo config.json non-destructively; returns (updated, ok)."""
     cfg_path = paseo_home / "config.json"
     if cfg_path.is_symlink():
@@ -245,6 +245,7 @@ def update_paseo_config(paseo_home: Path, skill_md_path: Path, lang: str, dry_ru
     daemon["appendSystemPrompt"] = upsert_system_prompt(daemon.get("appendSystemPrompt"), managed_block)
     if not prompt_only:
         daemon["agentProfiles"] = upsert_profiles(daemon.get("agentProfiles"), managed_profiles)
+    verify_routing_config(daemon, routes)
 
     if dry_run:
         action = "prompt only" if prompt_only else f"prompt and {len(managed_profiles)} profiles"
@@ -343,7 +344,8 @@ def role_routes(skill: Path) -> dict:
 def _review_files(skill: Path) -> dict:
     root = skill.resolve(strict=True)
     files = {}
-    for rel in ("SKILL.md", "references/child-ledger.md", "scripts/flow.py", "scripts/review_evidence.py",
+    for rel in ("SKILL.md", "references/child-ledger.md", "references/mode-deep-solve.md",
+                "scripts/flow.py", "scripts/review_evidence.py",
                 "scripts/agent_archive.py", "scripts/select_roles.py"):
         path = root / rel
         if path.resolve(strict=True) != path or not path.is_file():
@@ -352,7 +354,7 @@ def _review_files(skill: Path) -> dict:
     return files
 
 
-def verify_review_entries(user_home: Path, paseo_home: Path, fleet_managed: bool) -> None:
+def verify_review_entries(user_home: Path, paseo_home: Path, fleet_managed: bool) -> dict:
     source = REPO_ROOT / "skills" / SKILL_NAME
     policy, routes, files = review_policy(source), role_routes(source), _review_files(source)
     if fleet_managed:
@@ -367,11 +369,39 @@ def verify_review_entries(user_home: Path, paseo_home: Path, fleet_managed: bool
         for rel, contents in _review_files(entry).items():
             if contents != files[rel]:
                 raise ValueError(f"Stale review implementation at {entry / rel}")
+    return routes
+
+
+def verify_routing_config(daemon: dict, routes: dict) -> None:
+    """Require one live profile per explicit model list. A device may replace its default."""
+    choices = routes.get("modelCandidates", {})
+    if choices:
+        profiles = daemon.get("agentProfiles")
+        if not isinstance(profiles, list):
+            raise ValueError("Missing profiles for modelCandidates")
+        seen = set()
+        for profile in profiles:
+            key = profile.get("id") if isinstance(profile, dict) else None
+            if not isinstance(key, str) or key not in choices:
+                continue
+            if key in seen or any(not isinstance(profile.get(k), str) or not profile[k].strip()
+                                  for k in ("provider", "model")):
+                raise ValueError(f"Duplicate or incomplete profile for modelCandidates at {key}")
+            seen.add(key)
+        if choices.keys() - seen:
+            raise ValueError("Unknown profile in modelCandidates")
+    prompt = daemon.get("appendSystemPrompt", "")
+    shared = re.findall(r"<!-- paseo-shared:start -->(.*?)<!-- paseo-shared:end -->", prompt, re.S)
+    markers = ("review-policy.json", "role-routes.json", "select_roles.py", "modelCandidates",
+               "--profile-id", "--counterpart-profile-id")
+    if any("paseo-engineering/SKILL.md" in text.replace("\\", "/") and not all(m in text for m in markers)
+           for text in shared):
+        raise ValueError("Fleet engineering instructions are stale. Sync the matching bundle")
 
 
 def check_installed(user_home: Path, paseo_home: Path, lang: str, prompt_only: bool) -> None:
     skill = paseo_home / "skills" / SKILL_NAME
-    verify_review_entries(user_home, paseo_home, SKILL_NAME in fleet_ownership(paseo_home)[0])
+    routes = verify_review_entries(user_home, paseo_home, SKILL_NAME in fleet_ownership(paseo_home)[0])
     cfg = paseo_home / "config.json"
     if cfg.is_symlink() or not cfg.is_file():
         raise ValueError("Missing or symlinked Paseo config")
@@ -381,11 +411,7 @@ def check_installed(user_home: Path, paseo_home: Path, lang: str, prompt_only: b
     prompt = daemon.get("appendSystemPrompt", "")
     if upsert_system_prompt(prompt, block) != prompt:
         raise ValueError("Engineering prompt is missing or stale")
-    shared = re.findall(r"<!-- paseo-shared:start -->(.*?)<!-- paseo-shared:end -->", prompt, re.S)
-    markers = ("review-policy.json", "role-routes.json", "select_roles.py")
-    if any("paseo-engineering/SKILL.md" in text.replace("\\", "/") and not all(m in text for m in markers)
-           for text in shared):
-        raise ValueError("Fleet engineering instructions are stale. Sync the matching bundle")
+    verify_routing_config(daemon, routes)
     if not prompt_only and upsert_profiles(daemon.get("agentProfiles"), tpl["agentProfiles"]) != daemon.get("agentProfiles"):
         raise ValueError("Standalone profiles differ from source")
     print("OK: review policy, role routes, four skill entries and engineering prompt match the selected source")
@@ -402,10 +428,10 @@ def install_selected(args, user_home: Path, paseo_home: Path, lang: str, selecte
         policy = review_policy(REPO_ROOT / "skills" / SKILL_NAME)
         print(f"Review policy {json.dumps(policy, sort_keys=True)}")
         if args.prompt_only or SKILL_NAME in protected:
-            verify_review_entries(user_home, paseo_home, SKILL_NAME in protected)
+            routes = verify_review_entries(user_home, paseo_home, SKILL_NAME in protected)
         else:
             source = REPO_ROOT / "skills" / SKILL_NAME
-            role_routes(source)
+            routes = role_routes(source)
             _review_files(source)
     for skill_name in selected_skills:
         if args.prompt_only or skill_name in protected:
@@ -434,7 +460,7 @@ def install_selected(args, user_home: Path, paseo_home: Path, lang: str, selecte
     if not args.no_paseo_config and SKILL_NAME in selected_skills:
         primary_skill_md = paseo_home / "skills" / SKILL_NAME / "SKILL.md"
         updated, ok = update_paseo_config(paseo_home, primary_skill_md, lang, args.dry_run,
-                                          args.prompt_only or preserve_profiles)
+                                          args.prompt_only or preserve_profiles, routes=routes)
         if not ok:
             return 1
         if updated:

@@ -234,13 +234,17 @@ python3 scripts/install.py --lang zh-CN --skills repo-hardening,oss-showcase,rel
 
 额度策略统一配置在 [`skills/paseo-engineering/review-policy.json`](skills/paseo-engineering/review-policy.json)。安装器、角色模板和守门员都指向这份文件。v2 的 `quota_fallback` 统一控制普通和高风险任务的额度降级，`max_age_seconds` 限制额度证据的有效时长。按[登记说明](skills/paseo-engineering/references/child-ledger.md#registration)绑定真实会话。
 
-### 按职责设置候选顺序
+### 在角色内设置模型优先级
 
-在 Fleet 的角色页新增或复制一份配置来使用新模型。把配置加入相应职责的候选列表，调整优先级后发布并同步。协调、分诊、探索、反证、开发、审查六类职责可以复用原有的八份配置。[role-routes.json](skills/paseo-engineering/role-routes.json) 按优先级记录配置 ID，界面展示排序不影响选型。各设备使用本机覆盖后的实际 provider/model、模式和推理强度。独立安装可先修改源文件中的候选顺序。`--check` 和 `--prompt-only` 都核验四个入口，保留 Fleet 已安装的候选顺序。
+1. 打开 Fleet 的**共享配置 → Agent 角色**，点进具体角色，选择**候选模型 → 添加模型**。选择服务商、模型和可选的推理强度。可以编辑、排序、移除或选择**仅用此模型**，完成后发布并同步。首项就是角色默认值。设备覆盖替换首项，并去除完全相同的候选。调整顺序保留角色的提示词、模式和权限。
+2. **职责映射**将现有八个角色关联到六类工程职责。新建角色要关联到相应职责才参与自动派单。排在首位的角色有候选列表时，选型只在该角色内部进行。未设置列表时，兼容旧版，按映射顺序选择角色。角色总览中的**调整顺序**只影响展示。
+3. 需要双向降级时，**开发和审查两项职责都要保留 Gemini 和 Codex 两族的合格候选**。只加入你认可的模型。优先寻找可行的跨族组合，再按 Worker 和 Reviewer 各自的候选顺序选择。若首选开发模型无法匹配跨族审查员，而第二个可以，就选第二个。
 
-派单前，在已安装的技能目录运行[候选选择程序](skills/paseo-engineering/references/child-ledger.md#role-selection)。先用 `python3 -B scripts/select_roles.py --role worker --json` 选择开发与审查组合。为 `reviewer` 和 `redteam` 选型时加上 `--counterpart provider/model`，分别传入实际开发者和设计者的路线。优先寻找可行的跨族组合，其次按 Worker 和 Reviewer 各自的候选顺序选择。若首选开发者无法匹配跨族审查员，而第二位可以，就选第二位。
+[role-routes.json](skills/paseo-engineering/role-routes.json) v1 中，`roles` 记录职责与角色 ID 的映射。可选字段 `modelCandidates` 默认为 `{}`，以角色 ID 为键，值为完整的有序列表，每个角色 1–50 项，每项包含 `provider`、`model` 和可选的 `thinkingOptionId`。独立安装时应保持首项与角色默认值一致。`--check` 和 `--prompt-only` 都核验四个安装入口，保留 Fleet 的候选列表和设备覆盖。
 
-返回 `selected` 时自动采用选中的配置创建新会话。若模式尚未核实，先通过 MCP 确认准确的模式 ID。不得提高权限，实质工作前必须登记。返回 `wait` 时等待，查看 `reason` 和 `skipped` 了解原因。复用 CLI 的批量读数，仅用 `list_profiles` 等 MCP 工具补查缺项，不发推理探针。选型结果不授予派单权限，也不会改变已有会话的身份。
+实质派单前，在已安装的技能目录运行[只读选型程序](skills/paseo-engineering/references/child-ledger.md#role-selection) `python3 -B scripts/select_roles.py --role worker --json`。指定已映射的角色时加 `--profile-id ID`。为 `reviewer` 和 `redteam` 选型时加 `--counterpart provider/model`，分别传入实际开发者或设计者的路线。对方有对应职责映射时加 `--counterpart-profile-id ID`。
+
+返回 `selected` 时自动采用选中的参数创建新会话。若 `modeVerified` 为假，先通过 MCP 核实指定模式或默认模式的 ID。不得提高权限，实质工作前核验实际参数，按该会话选中的角色执行 `register-agent --profile-id ID`。返回 `wait` 时等待，查看 `reason` 和 `skipped` 了解原因。复用 CLI 的批量读数，仅用 `list_profiles` 等 MCP 工具补查缺项，不发推理探针。选型结果不授予派单权限，也不会改变已有会话的身份。
 
 核实各职责的合格额度池。例如，Gemini 开发和审查候选的适用池均已耗尽，Codex 有能力和额度承担两项职责，就可由不同 Codex 会话接手，无需用完候选之外的 Gemini CLI 型号余额。反向同理。合格池额度不明不能作为降级依据。[Gemini CLI 登记](skills/paseo-engineering/references/child-ledger.md#registration)单独核验原生会话，ACP 仅表示传输方式。
 
