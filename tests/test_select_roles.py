@@ -224,6 +224,50 @@ class SelectionTests(ReviewFixture):
                                     runtime=dict(modeId="known", thinkingOptionId="high"))
             self.refused(*self.enter_args(other, "antigravity/gemini-4-carbon"))
 
+    def test_worker_retry_and_replacement_revalidate_the_pinned_reviewer(self):
+        self.custom_pair()
+        self.configure((50, 50))
+        flow.write_private(self.config, json.dumps(self.routes))
+        with patch.object(evidence, "ROLE_ROUTES", self.config):
+            self.begin()
+            self.command(*self.isolate)
+            runtime = dict(thinkingOptionId="high", modeId="requested")
+            first, second = (self.registered("Worker", WORKER, runtime=runtime) for _ in range(2))
+            assign = ("assign-worker", "--slice", "fix", "--model", WORKER, "--agent-id")
+            self.command(*assign, first, "--reviewer-profile-id", "backup")
+            for worker in (first, second):
+                self.command(*assign, worker)
+                self.assertEqual(self.slice("fix")["reviewer_profile_id"], "backup")
+                self.assertEqual(self.slice("fix")["worker_agent_id"], worker)
+            self.commit(self.wt("fix"), "change", "fix")
+            other = "antigravity/gemini-4-carbon"
+            reviewer = self.registered("Reviewer", other, runtime=dict(modeId="known", thinkingOptionId="high"))
+            self.refused(*self.enter_args(reviewer, other))
+            # The Worker is still eligible, but its pinned Reviewer lost its only cross-family route.
+            self.routes["modelCandidates"]["backup"].pop()
+            flow.write_private(self.config, json.dumps(self.routes))
+            self.refused(*assign, second)
+            self.refused(*assign, first)
+            self.refused(*assign, first, "--reviewer-profile-id", "missing")
+            self.command(*assign, first, "--reviewer-profile-id", "primary")
+            self.assertEqual(self.slice("fix")["reviewer_profile_id"], "primary")
+            self.command(*self.enter_args(reviewer, other))
+
+    def test_disclosed_worker_cannot_pin_an_exhausted_reviewer_on_legacy_routes(self):
+        self.routes.pop("modelCandidates", None)
+        self.configure((50, 0))
+        flow.write_private(self.config, json.dumps(self.routes))
+        with patch.object(evidence, "ROLE_ROUTES", self.config):
+            self.begin()
+            self.command(*self.isolate)
+            worker = self.registered("Worker", WORKER, runtime=dict(thinkingOptionId="high"))
+            assign = ("assign-worker", "--slice", "fix", "--agent-id", worker, "--model", WORKER,
+                      "--disclosure", "Independent review using verified exhausted opposite pool")
+            self.command(*assign, "--reviewer-profile-id", "paseo_eng_reviewer_codex")
+            self.refused(*assign, "--reviewer-profile-id", "paseo_eng_reviewer_gemini")
+            self.command(*assign)
+            self.assertEqual(self.slice("fix")["reviewer_profile_id"], "paseo_eng_reviewer_codex")
+
     def test_default_profile_controls_all_same_family_dispatch_and_review(self):
         self.custom_pair()
         self.configure((50, 0))

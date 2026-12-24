@@ -931,6 +931,12 @@ def match_roles(client, eligibility, candidates, counterparts, role):
             raise FlowError("fallback counterpart does not match the verified role")
 
 
+def check_pinned_fallback(rows: List[Dict[str, Any]], profile_id: str, family: str) -> None:
+    # Legacy exhaustion proofs cover the whole duty, including other profiles.
+    if not any(r["id"] == profile_id and r["state"] == "available" and r["family"] == family for r in rows):
+        raise FlowError("selected reviewer profile is unavailable for fallback")
+
+
 def check_future_reviewer(ctx, st, quota, opposite, key):
     """A pinned reviewer must support the proposed cross-family assignment."""
     try:
@@ -964,14 +970,17 @@ def authorize(ctx, st, a, candidates, counterparts, *, worker=False, planned=Fal
         other = "reviewer" if worker else "worker"
         bindings = {role: [p.get("profile_id") for p in candidates],
                     other: [p.get("profile_id") for p in counterparts]}
-        if worker and getattr(a, "reviewer_profile_id", None):
-            bindings[other].append(a.reviewer_profile_id)
+        reviewer_id = getattr(a, "reviewer_profile_id", None) if worker else None
+        if reviewer_id:
+            bindings[other].append(reviewer_id)
         eligibility = role_projection(ctx, st, quota, family, opposite, required=same or disclosed_worker,
                                       redteam=role == "redteam", bindings=bindings)
         if eligibility:
             match_roles(dispatch_client(ctx, st), eligibility, candidates, counterparts, role)
+            if reviewer_id:
+                check_pinned_fallback(eligibility["candidates"]["reviewer"], reviewer_id, family)
         elif worker:
-            check_future_reviewer(ctx, st, quota, opposite, getattr(a, "reviewer_profile_id", None))
+            check_future_reviewer(ctx, st, quota, opposite, reviewer_id)
     exhausted = eligibility is not None
     if disclosed_worker and not exhausted and quota.get(opposite, {}).get("state") != "available":
         raise FlowError("cannot establish fallback or recovery for the requested worker")
@@ -1982,6 +1991,9 @@ def cmd_assign_worker(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> st
             raise FlowError("verified dual pre-review required; re-triage unverified legacy approvals")
         for reviewer in reviewers:
             confirm_actor(ctx, st, reviewer, "Reviewer")
+    # Reviewer choice belongs to the slice, including retries with a new Worker.
+    if a.reviewer_profile_id is None:
+        a.reviewer_profile_id = sl.get("reviewer_profile_id")
     if a.reviewer_profile_id is not None:
         selected_profile("reviewer", a.reviewer_profile_id)
     authorize(ctx, st, a, [owner], reviewers, worker=True)
