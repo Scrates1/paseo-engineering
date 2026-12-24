@@ -240,27 +240,34 @@ def verified_model(client, full):
     return sources[0], models[0]
 
 
-def _options(profile, provider, model):
+def _options(profile, provider, model, *, customized):
     thinking, mode = profile.get("thinkingOptionId"), profile.get("modeId")
     choices = model.get("thinkingOptionIds")
+    default_thinking = model.get("defaultThinkingOptionId", provider.get("defaultThinkingOptionId"))
+    if customized and thinking is None and isinstance(choices, list) and _safe_id(default_thinking):
+        thinking = default_thinking
     if thinking is not None:
         _require(isinstance(choices, list) and isinstance(thinking, str) and IDENTIFIER.fullmatch(thinking)
                  and choices.count(thinking) == 1, "unsupported_thinking")
     # CLI mode labels are localized display names. Only exact mode IDs count.
+    requested = mode
+    default = provider.get("defaultMode")
+    if customized and mode is None and _safe_id(default):
+        mode = default
     known = False
     if mode is not None:
         _require(isinstance(mode, str) and IDENTIFIER.fullmatch(mode), "invalid_mode")
-        known = mode == provider.get("defaultMode")
+        known = mode == default
         for entry in (provider, model):
             if "modeIds" in entry:
                 ids = entry["modeIds"]
                 _require(isinstance(ids, list) and ids.count(mode) == 1, "unsupported_mode")
                 known = True
-    return dict(thinkingOptionId=thinking, requestedModeId=mode, modeVerified=known,
+    return dict(thinkingOptionId=thinking, requestedModeId=requested, modeVerified=known,
                 modeId=mode if known else None)
 
 
-def _candidate(client, profile, quota, index):
+def _candidate(client, profile, quota, index, *, customized):
     source, leaf, thinking = _triple(profile)
     full = f"{source}/{leaf}"
     result = dict(id=profile["id"], candidateIndex=index, state="unverified")
@@ -273,7 +280,7 @@ def _candidate(client, profile, quota, index):
     try:
         _require(_active(profile), "inactive_profile")
         provider, model = verified_model(client, full)
-        options = _options(profile, provider, model)
+        options = _options(profile, provider, model, customized=customized)
     except ValueError as exc:
         return dict(result, reason=str(exc))
     pool = source if source != "antigravity" else ("gemini" if group == "google" else "3p")
@@ -322,7 +329,7 @@ def role_candidates(client, quota, role, profile_id=None):
             result.append(dict(id=key, state="unverified", reason="duplicate_profile" if matches else "missing_profile"))
             continue
         choices = doc.get("modelCandidates", {}).get(key, [])
-        result.extend(_candidate(client, profile, quota, i)
+        result.extend(_candidate(client, profile, quota, i, customized=bool(choices))
                       for i, profile in enumerate(_expand(matches[0], choices), 1))
     return result
 
@@ -398,7 +405,8 @@ def match_candidate(rows, full, runtime=None, *, profile_id=None, require_balanc
                 continue
             if row["thinkingOptionId"] is not None and runtime.get("thinkingOptionId") != row["thinkingOptionId"]:
                 continue
-            if row["requestedModeId"] is not None and runtime.get("modeId") != row["requestedModeId"]:
+            mode = row["requestedModeId"] or row["modeId"]
+            if mode is not None and runtime.get("modeId") != mode:
                 continue
         return row
     return None

@@ -63,6 +63,9 @@ elif args[:2] == ["provider", "models"]:
     if "thinking" in state:
         for model in result:
             model["thinkingOptionIds"] = state["thinking"]
+    if "defaultThinkingOptionId" in state:
+        for model in result:
+            model["defaultThinkingOptionId"] = state["defaultThinkingOptionId"]
 elif args == ["daemon", "config", "get", "daemon.agentProfiles", "--json"]:
     profiles = [dict(id=f"paseo_eng_{role}_{suffix}", provider=source, model=leaf)
                 for suffix, source, leaf, roles in (

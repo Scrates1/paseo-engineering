@@ -86,7 +86,9 @@ class SelectionTests(ReviewFixture):
     def configure(self, budgets, **fields):
         self.usage(*budgets)
         data = json.loads(self.data.read_bytes())
-        self.write(**data, profiles=self.profiles, thinking=["high"], defaultMode="known", **fields)
+        fields.setdefault("defaultMode", "known")
+        fields.setdefault("thinking", ["high"])
+        self.write(**data, profiles=self.profiles, **fields)
 
     def select(self, role, *args, expected=0):
         flow.write_private(self.config, json.dumps(self.routes))
@@ -291,6 +293,96 @@ class SelectionTests(ReviewFixture):
                     self.command(*enter, *notice)
             self.passed()
             self.complete()
+
+    def test_custom_profile_requires_proven_default_mode_on_the_selected_provider(self):
+        self.custom_pair()
+        self.profiles[6].pop("modeId")
+        self.configure((50, 0), defaultMode="auto-review", modeIds=["auto-review", "requested", "full-access"])
+        selected = self.select("worker")["reviewer"]
+        with patch.object(evidence, "ROLE_ROUTES", self.config):
+            self.begin()
+            self.command(*self.isolate)
+            worker = self.registered("Worker", WORKER, runtime=dict(thinkingOptionId="high", modeId="requested"))
+            notice = ("--disclosure", "Independent review using verified exhausted opposite pool")
+            self.command("assign-worker", "--slice", "fix", "--agent-id", worker, "--model", WORKER,
+                         "--reviewer-profile-id", "primary", *notice)
+            self.commit(self.wt("fix"), "change", "fix")
+            model = "codex/gpt-6.2-astra"
+            for mode in ("full-access", None, "auto-review"):
+                reviewer = self.registered("Reviewer", model, runtime=dict(profileId="primary", modeId=mode))
+                enter = self.enter_args(reviewer, model)
+                (self.command if mode == "auto-review" else self.refused)(*enter, *notice)
+            self.assertIsNone(selected["requestedModeId"])
+            self.assertTrue(selected["modeVerified"])
+            self.assertEqual(selected["modeId"], "auto-review")
+
+    def test_worker_matches_both_catalog_defaults_when_custom_profile_omits_them(self):
+        self.custom_pair()
+        self.profiles[5].pop("modeId")
+        self.profiles[5].pop("thinkingOptionId")
+        self.routes["modelCandidates"]["backup"][0].pop("thinkingOptionId")
+        self.configure((50, 50), defaultMode="auto-review", defaultThinkingOptionId="high",
+                       thinking=["low", "high"])
+        worker = self.select("worker")["selected"]
+        with patch.object(evidence, "ROLE_ROUTES", self.config):
+            self.begin()
+            self.command(*self.isolate)
+            assign = ("assign-worker", "--slice", "fix", "--model", WORKER, "--agent-id")
+            for mode, option in (("full-access", "high"), ("auto-review", "low"), ("auto-review", None)):
+                runtime = dict(profileId="backup", modeId=mode, thinkingOptionId=option)
+                self.refused(*assign, self.registered("Worker", WORKER, runtime=runtime))
+            self.assertEqual((worker["modeId"], worker["thinkingOptionId"]), ("auto-review", "high"))
+            runtime = dict(profileId="backup", modeId="auto-review", thinkingOptionId="high")
+            self.command(*assign, self.registered("Worker", WORKER, runtime=runtime))
+
+    def test_custom_default_options_are_not_guessed_without_catalog_evidence(self):
+        self.custom_pair()
+        self.profiles[6].pop("modeId")
+        self.configure((50, 0), defaultMode=None)
+        reviewer = self.select("worker")["reviewer"]
+        self.assertFalse(reviewer["modeVerified"])
+        self.assertIsNone(reviewer["modeId"])
+        self.assertIsNone(reviewer["thinkingOptionId"])
+        self.configure((50, 0), defaultThinkingOptionId="absent")
+        self.select("worker", expected=2)
+
+    def test_slice_extension_requires_pinned_reviewer_even_on_same_model(self):
+        self.routes["roles"]["reviewer"] = ["first", "second"]
+        self.profiles.extend(dict(id=key, provider="antigravity", model="gemini-4-neon")
+                             for key in ("first", "second"))
+        self.configure((50, 50))
+        flow.write_private(self.config, json.dumps(self.routes))
+        with patch.object(evidence, "ROLE_ROUTES", self.config):
+            self.begin("2")
+            for agent in self.prepare_design():
+                self.finish(agent)
+            self.command("align", "--slices", "fix", "--verify-cmd", self.success, "--auto-authorized")
+            self.pre_review()
+            self.command(*self.isolate)
+            worker = self.registered("Worker", WORKER)
+            self.command("assign-worker", "--slice", "fix", "--agent-id", worker, "--model", WORKER,
+                         "--reviewer-profile-id", "first")
+            reviewers = []
+            for key in ("first", "first", "second", "first"):
+                reviewer = self.child("Reviewer", "fix", model=REVIEWER)["id"]
+                self.command("register-agent", "--agent-id", reviewer, "--server-id", "local", "--role",
+                             "Reviewer", "--slice", "fix", "--profile-id", key)
+                reviewers.append(reviewer)
+            for case in ("empty", "duplicate"):
+                head = self.commit(self.wt("fix"), "change", case)
+                for lens, reviewer in zip(("A", "B"), reviewers):
+                    self.command(*self.enter_args(reviewer, REVIEWER, lens=lens))
+                self.command("record-review", "--slice", "fix", "--lens", "A", "--verdict", "BLOCKING",
+                             "--blockers", "1", "--counterexample", case, "--summary", "A blocked and B passed")
+            report = self.tmp / "report.md"
+            flow.write_private(report, "Reviewed " + head)
+            extension = ("resolve-dispute", "--slice", "fix", "--reason", "evidence", "--action", "extend",
+                         "--head", head, "--reviewer-model", REVIEWER, "--report", str(report), "--acceptance-intact",
+                         "--replay", "empty handled", "--no-recurrence", "--scope-unchanged", "--no-major-regression",
+                         "--risk-reduced", "--budget-ok", "--next-step", "handle duplicates", "--reviewer-agent-id")
+            self.refused(*extension, reviewers[2])
+            self.command(*extension, reviewers[3])
+            self.assertTrue(self.slice("fix")["extended"])
 
     def test_pair_order_and_unsupported_choices(self):
         self.routes["roles"].update(worker=["missing", "bad-thinking", "primary", "backup"],
