@@ -39,6 +39,31 @@ class RouteContractTests(unittest.TestCase):
             self.assertEqual(evidence.role_routes(path), valid)
 
 
+    def test_strict_model_candidates_and_legacy_compatibility(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "role-routes.json"
+            base = evidence.role_routes()
+            base.pop("modelCandidates", None)
+            flow.write_private(path, json.dumps(base))
+            self.assertEqual(evidence.role_routes(path), base)
+            high = dict(provider="codex", model="gpt-6.1-sol", thinkingOptionId="high")
+            for invalid in (None, [], {"__proto__": [high]}, {"x": []}, {"x": None}, {"x": [high, high]},
+                            {"x": [None]}, {"x": [dict(high, thinkingOptionId=str(i)) for i in range(51)]}):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    flow.write_private(path, json.dumps(dict(base, modelCandidates=invalid)))
+                    evidence.role_routes(path)
+            for row in (dict(high, modeId="other"), dict(high, thinkingOptionId=None),
+                        dict(high, thinkingOptionId="constructor"), dict(high, provider="codex/other"),
+                        dict(high, model="gpt-6.1-sol/other"), dict(high, model="claude"),
+                        dict(high, model="auto"), dict(high, provider="anthropic"), dict(high, model=None)):
+                with self.subTest(row=row), self.assertRaises(ValueError):
+                    flow.write_private(path, json.dumps(dict(base, modelCandidates={"x": [row]})))
+                    evidence.role_routes(path)
+            valid = dict(base, modelCandidates={"new": [high, dict(high, thinkingOptionId="low")]})
+            flow.write_private(path, json.dumps(valid))
+            self.assertEqual(evidence.role_routes(path), valid)
+
+
 class SelectionTests(ReviewFixture):
     def setUp(self):
         super().setUp()
@@ -79,6 +104,149 @@ class SelectionTests(ReviewFixture):
         result = json.loads(process.stdout)
         self.assertEqual(result["status"], "wait" if expected else "selected")
         return result
+
+    def test_first_custom_entity_keeps_its_identity_and_skips_exhausted_primary(self):
+        self.routes["roles"]["explorer"] = ["primary", "backup"]
+        self.routes["modelCandidates"] = {"primary": [
+            dict(provider="antigravity", model="gemini-4-carbon", thinkingOptionId="high"),
+            dict(provider="codex", model="gpt-6.2-astra"),
+        ]}
+        self.configure((50, 0))
+        result = self.select("explorer")
+        selected = result["selected"]
+        self.assertEqual((selected["id"], selected["candidateIndex"], selected["route"]),
+                         ("primary", 2, "codex/gpt-6.2-astra"))
+        self.assertEqual(selected["modeId"], "known")
+        self.assertIsNone(selected["thinkingOptionId"])
+        self.assertEqual(len(result["skipped"]), 1)
+        self.assertEqual(result["skipped"][0]["candidateIndex"], 1)
+        self.assertEqual(result["skipped"][0]["route"], "antigravity/gemini-4-carbon")
+        self.routes["modelCandidates"]["primary"].pop()
+        self.select("explorer", expected=2)
+        self.assertEqual(self.select("explorer", "--profile-id", "backup")["selected"]["id"], "backup")
+
+    def custom_pair(self):
+        self.routes["roles"].update(worker=["backup", "primary"], reviewer=["primary", "backup"],
+                                    redteam=["primary", "backup"])
+        self.routes["modelCandidates"] = {
+            "backup": [dict(provider="codex", model="gpt-6.1-sol", thinkingOptionId="high"),
+                       dict(provider="antigravity", model="gemini-4-neon")],
+            "primary": [dict(provider="antigravity", model="gemini-4-carbon", thinkingOptionId="high"),
+                        dict(provider="codex", model="gpt-6.2-astra")],
+        }
+
+    def test_custom_pairs_and_redteam_keep_identity_in_both_directions(self):
+        self.custom_pair()
+        for balances, i, j in (((50, 50), 1, 1), ((None, None), 1, 1), ((50, 0), 1, 2), ((0, 50), 2, 1)):
+            self.configure(balances)
+            pair = self.select("worker")
+            self.assertEqual((pair["selected"]["id"], pair["selected"]["candidateIndex"]), ("backup", i))
+            self.assertEqual((pair["reviewer"]["id"], pair["reviewer"]["candidateIndex"]), ("primary", j))
+            self.assertEqual(pair["fallback"], i != j)
+            for duty in ("redteam", "reviewer"):
+                result = self.select(duty, "--counterpart", pair["selected"]["route"])
+                self.assertEqual(result["selected"], pair["reviewer"])
+                self.assertEqual(result["requires_disclosure"], i != j)
+        for balances in ((0, 0), (None, 0), (0, None)):
+            self.configure(balances)
+            self.select("worker", expected=2)
+        self.configure((0, 50))
+        self.routes["modelCandidates"]["primary"].pop()
+        self.select("worker", expected=2)
+
+    def test_explicit_nonprimary_and_device_override_replaces_and_deduplicates(self):
+        self.custom_pair()
+        self.routes["roles"]["explorer"] = ["missing", "primary"]
+        self.configure((50, 0))
+        self.assertEqual(self.select("explorer")["selected"]["candidateIndex"], 2)
+        for key in ("missing", "backup", "nonexistent"):
+            self.select("explorer", "--profile-id", key, expected=2)
+        self.profiles[6].update(provider="codex", model="gpt-6.2-astra", thinkingOptionId=None)
+        self.configure((0, 50))
+        blocked = self.select("explorer", "--profile-id", "primary", expected=2)
+        self.assertEqual([(x["candidateIndex"], x["route"]) for x in blocked["skipped"]],
+                         [(1, "codex/gpt-6.2-astra")])
+        self.profiles[6].update(provider="codex", model="gpt-missing")
+        self.configure((50, 50))
+        result = self.select("explorer", "--profile-id", "primary")
+        self.assertEqual(result["selected"]["candidateIndex"], 2)
+        self.assertEqual(result["skipped"][0]["reason"], "model_not_listed")
+        self.profiles[6].update(disabled=True)
+        self.configure((50, 50))
+        self.select("explorer", "--profile-id", "primary", expected=2)
+
+    def test_option_order_and_mode_are_local_to_one_profile(self):
+        self.routes["roles"]["explorer"] = ["bad-thinking", "backup"]
+        self.routes["modelCandidates"] = {"bad-thinking": [
+            dict(provider="codex", model="gpt-6.2-astra", thinkingOptionId=opt)
+            for opt in ("unsupported", "high")]}
+        self.configure((50, 50))
+        result = self.select("explorer")
+        self.assertEqual(result["skipped"][0]["thinkingOptionId"], "unsupported")
+        self.assertEqual(result["selected"]["thinkingOptionId"], "high")
+        self.assertEqual(result["selected"]["candidateIndex"], 2)
+        self.profiles[7].update(modeId="invalid")
+        self.configure((50, 50), modeIds=["known"])
+        result = self.select("explorer", expected=2)
+        self.assertEqual(result["skipped"][1]["reason"], "unsupported_mode")
+
+    def test_cross_dispatch_binds_registered_id_device_and_live_options(self):
+        self.custom_pair()
+        self.routes["roles"]["reviewer"].append("missing")
+        self.routes["modelCandidates"]["primary"][1]["thinkingOptionId"] = "high"
+        flow.write_private(self.config, json.dumps(self.routes))
+        with patch.object(evidence, "ROLE_ROUTES", self.config):
+            self.configure((50, 50))
+            self.begin()
+            self.command(*self.isolate)
+            model = "codex/gpt-6.2-astra"
+            row = self.child("Worker", "fix", model=model)
+            registration = ("register-agent", "--agent-id", row["id"], "--server-id", "local", "--role",
+                            "Worker", "--slice", "fix", "--profile-id")
+            self.refused(*registration, "unmapped")
+            self.command(*registration, "primary")
+            self.refused(*registration, "backup")
+            path = self.metadata_path(row)
+            record = json.loads(path.read_bytes())
+            assign = ("assign-worker", "--slice", "fix", "--agent-id", row["id"], "--model", model)
+            for fields in (dict(modeId="known"), dict(thinkingOptionId="high", modeId="requested"),
+                           dict(thinkingOptionId="high", modeId="known", profileId="backup")):
+                live = dict(record, runtimeInfo=dict(record["runtimeInfo"], **fields))
+                flow.write_private(path, json.dumps(live))
+                self.refused(*assign)
+            record["runtimeInfo"].update(thinkingOptionId="high", modeId="known")
+            flow.write_private(path, json.dumps(record))
+            self.refused(*assign, "--reviewer-profile-id", "missing")
+            self.command(*assign, "--reviewer-profile-id", "backup")
+            self.assertEqual(self.slice("fix")["worker_identity"]["profile_id"], "primary")
+            self.commit(self.wt("fix"), "change", "fix")
+            other = self.registered("Reviewer", "antigravity/gemini-4-carbon",
+                                    runtime=dict(modeId="known", thinkingOptionId="high"))
+            self.refused(*self.enter_args(other, "antigravity/gemini-4-carbon"))
+
+    def test_default_profile_controls_all_same_family_dispatch_and_review(self):
+        self.custom_pair()
+        self.configure((50, 0))
+        self.assertTrue(self.select("worker")["requires_disclosure"])
+        with patch.object(evidence, "ROLE_ROUTES", self.config):
+            self.begin()
+            self.command(*self.isolate)
+            worker = self.registered("Worker", WORKER, runtime=dict(thinkingOptionId="high", modeId="requested"))
+            assign = ("assign-worker", "--slice", "fix", "--agent-id", worker, "--model", WORKER)
+            notice = ("--disclosure", "Independent review using verified exhausted opposite pool")
+            self.refused(*assign)
+            self.command(*assign, *notice)
+            self.assertEqual(self.slice("fix")["worker_identity"]["profile_id"], "backup")
+            self.commit(self.wt("fix"), "change", "fix")
+            for model in (WORKER, "codex/gpt-6.2-astra"):
+                reviewer = self.registered("Reviewer", model, runtime=dict(modeId="known"))
+                enter = self.enter_args(reviewer, model)
+                if model == WORKER:
+                    self.refused(*enter, *notice)
+                else:
+                    self.command(*enter, *notice)
+            self.passed()
+            self.complete()
 
     def test_pair_order_and_unsupported_choices(self):
         self.routes["roles"].update(worker=["missing", "bad-thinking", "primary", "backup"],

@@ -801,7 +801,14 @@ def participant(ctx, st, agent_id, role, model, *, sl=None):
     if record and record.get("registered_model", model) != model:
         raise FlowError("model differs from registered route")
     client = dispatch_client(ctx, st)
-    return evidence.identity(client, agent_id.strip(), record)
+    actual = evidence.identity(client, agent_id.strip(), record)
+    if record:
+        runtime = client._runtime_options[actual["agent_id"]]
+        key = evidence.bound_profile(client, role.lower().replace("-", ""), model, record.get("profile_id"), runtime)
+        if key:
+            record["profile_id"] = key
+            actual.update(profile_id=key, profile_options=runtime)
+    return actual
 
 
 def dispatch_family(model):
@@ -888,7 +895,7 @@ def pool_exhausted(quota, person):
     )
 
 
-def role_projection(ctx, st, quota, family, opposite, *, required, redteam):
+def role_projection(ctx, st, quota, family, opposite, *, required, redteam, bindings):
     # Even a fully exhausted family proves nothing about which models were
     # selected on the remaining side. Ordinary cross-family work stays cheap.
     full = quota.get(opposite, {}).get("state") == "exhausted"
@@ -898,7 +905,8 @@ def role_projection(ctx, st, quota, family, opposite, *, required, redteam):
     if not getattr(ctx, "refreshed", False):
         raise FlowError("role-based fallback requires fresh quota evidence")
     try:
-        return evidence.role_eligibility(dispatch_client(ctx, st), quota, family, opposite, redteam=redteam)
+        return evidence.role_eligibility(dispatch_client(ctx, st), quota, family, opposite,
+                                         redteam=redteam, bindings=bindings)
     except evidence.NoEligiblePair as exc:
         raise FlowError(str(exc)) from None
     except (agent_archive.Hold, ValueError, KeyError, TypeError, AttributeError):
@@ -911,7 +919,9 @@ def match_roles(client, eligibility, candidates, counterparts, role):
     options = getattr(client, "_runtime_options", {})
 
     def matches(person, required):
-        return evidence.matches_role(eligibility, required, person["model"], options.get(person.get("agent_id")))
+        runtime = options.get(person.get("agent_id"), person.get("profile_options"))
+        return evidence.matches_role(eligibility, required, person["model"], runtime,
+                                     profile_id=person.get("profile_id"))
 
     if not all(matches(p, role) for p in candidates):
         raise FlowError("fallback candidate does not match the verified role")
@@ -919,6 +929,20 @@ def match_roles(client, eligibility, candidates, counterparts, role):
         other = "reviewer" if role == "worker" else "worker"
         if any(p["family"] == candidates[0]["family"] and not matches(p, other) for p in counterparts):
             raise FlowError("fallback counterpart does not match the verified role")
+
+
+def check_future_reviewer(ctx, st, quota, opposite, key):
+    """A pinned reviewer must support the proposed cross-family assignment."""
+    try:
+        doc = evidence.role_routes()
+        keys = evidence.profile_scope(doc, "reviewer", key)
+        if key is None and not any(k in doc.get("modelCandidates", {}) for k in keys):
+            return
+        rows = evidence.role_candidates(dispatch_client(ctx, st), quota, "reviewer", key)
+    except (agent_archive.Hold, ValueError, KeyError, TypeError, AttributeError):
+        raise FlowError("cannot verify the selected reviewer profile") from None
+    if not any(r["state"] in ("available", "unknown") and r["family"] == opposite for r in rows):
+        raise FlowError("no eligible cross-family reviewer within the selected profile")
 
 
 def authorize(ctx, st, a, candidates, counterparts, *, worker=False, planned=False, repeat=False):
@@ -937,10 +961,17 @@ def authorize(ctx, st, a, candidates, counterparts, *, worker=False, planned=Fal
     eligibility = None
     if same or worker:
         role = "worker" if worker else ("redteam" if a.command == "record-redteam" else "reviewer")
+        other = "reviewer" if worker else "worker"
+        bindings = {role: [p.get("profile_id") for p in candidates],
+                    other: [p.get("profile_id") for p in counterparts]}
+        if worker and getattr(a, "reviewer_profile_id", None):
+            bindings[other].append(a.reviewer_profile_id)
         eligibility = role_projection(ctx, st, quota, family, opposite, required=same or disclosed_worker,
-                                      redteam=role == "redteam")
+                                      redteam=role == "redteam", bindings=bindings)
         if eligibility:
             match_roles(dispatch_client(ctx, st), eligibility, candidates, counterparts, role)
+        elif worker:
+            check_future_reviewer(ctx, st, quota, opposite, getattr(a, "reviewer_profile_id", None))
     exhausted = eligibility is not None
     if disclosed_worker and not exhausted and quota.get(opposite, {}).get("state") != "available":
         raise FlowError("cannot establish fallback or recovery for the requested worker")
@@ -1018,6 +1049,18 @@ def check_lenses(ctx, st, sl, a, *, merged=False, newcomer=None):
         return authorize(ctx, st, a, reviewers, owners, repeat=newcomer is None)
 
 
+def selected_profile(role, key):
+    """Pin an explicit registration or the primary profile with a private model list."""
+    try:
+        routes = evidence.role_routes()
+        keys = evidence.profile_scope(routes, role, key)
+    except ValueError as exc:
+        raise FlowError(str(exc)) from None
+    if key is not None or keys[0] in routes.get("modelCandidates", {}):
+        return keys[0]
+    return None
+
+
 def cmd_register_agent(ctx, st, a):
     if not st.get("task_token") or st["state"] in ("DISCARDED", "COMPLETED"):
         raise FlowError("registration requires an open task initialized by this coordinator")
@@ -1029,7 +1072,14 @@ def cmd_register_agent(ctx, st, a):
     if sl and (sl["state"] in TERMINAL_SLICE_STATES or sl["state"] == "SUPERSEDED"
                or not sl.get("dispatch_id")):
         raise FlowError("registration requires an active slice dispatch")
+    previous = st.get("agents", {}).get(a.agent_id)
+    key = a.profile_id if a.profile_id is not None else (previous or {}).get("profile_id")
+    key = selected_profile(a.role.lower().replace("-", ""), key)
+    if previous and previous.get("profile_id") != key:
+        raise FlowError("registered agent cannot change profiles")
     agent_client(ctx, st).register(a.agent_id, a.role, sl, a.server_id)
+    if key:
+        st["agents"][a.agent_id]["profile_id"] = key
     return f"registered {a.role} {a.agent_id}"
 
 
@@ -1562,6 +1612,14 @@ def cmd_record_prereview(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) ->
     if a.blockers != 0:
         raise FlowError(f"pre-review reports {a.blockers} open blocker(s); resolve them and re-run record-prereview")
     workers = [{"model": m, "family": dispatch_family(m)} for m in planned]
+    try:
+        routes = evidence.role_routes()
+        key = a.planned_worker_profile_id
+        if key is not None or any(k in routes.get("modelCandidates", {}) for k in routes["roles"]["worker"]):
+            for person in workers:
+                person["profile_id"] = evidence.bound_profile(dispatch_client(ctx, st), "worker", person["model"], key)
+    except ValueError as exc:
+        raise FlowError(str(exc)) from None
     reviewers = [actor(ctx, st, a.reviewer_a_agent_id, "Reviewer", m1),
                  actor(ctx, st, a.reviewer_b_agent_id, "Reviewer", m2)]
     if reviewers[0]["session"] == reviewers[1]["session"]:
@@ -1569,6 +1627,7 @@ def cmd_record_prereview(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) ->
     fallback = authorize(ctx, st, a, reviewers, workers, planned=True)
     st["prereview"] = {
         "reviewer_a": m1, "reviewer_b": m2, "planned_workers": planned, "blockers": 0,
+        "worker_profile_id": a.planned_worker_profile_id,
         "identities": reviewers, "fallback": fallback, "at": now_iso(),
     }
     st["prereview_reviewer_families"] = sorted({r["family"] for r in reviewers})
@@ -1915,12 +1974,18 @@ def cmd_assign_worker(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> st
     fam = owner["family"]
     reviewers = []
     if st.get("gear") == 2 and sl["kind"] == "production" and (st.get("prereview") or not st.get("overrides")):
+        expected = st.get("prereview", {}).get("worker_profile_id")
+        if expected and owner.get("profile_id") != expected:
+            raise FlowError("worker differs from the pre-reviewed profile")
         reviewers = st.get("prereview", {}).get("identities", [])
         if len(reviewers) != 2:
             raise FlowError("verified dual pre-review required; re-triage unverified legacy approvals")
         for reviewer in reviewers:
             confirm_actor(ctx, st, reviewer, "Reviewer")
+    if a.reviewer_profile_id is not None:
+        selected_profile("reviewer", a.reviewer_profile_id)
     authorize(ctx, st, a, [owner], reviewers, worker=True)
+    sl["reviewer_profile_id"] = a.reviewer_profile_id
     sl["worker_model"] = full
     sl["worker_family"] = fam
     sl["worker_agent_id"] = owner["agent_id"]
@@ -2188,6 +2253,8 @@ def cmd_enter_review(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> str
         raise FlowError("assign-worker must be recorded before review")
     reviewer = non_empty(a.reviewer_model, "--reviewer-model")
     person = actor(ctx, st, a.reviewer_agent_id, "Reviewer", reviewer, sl=sl)
+    if sl.get("reviewer_profile_id") and sl["reviewer_profile_id"] != person.get("profile_id"):
+        raise FlowError("reviewer differs from the assigned profile")
     rev_fam = person["family"]
     if sl.setdefault("lens_history", {}).setdefault(person["session"], lens) != lens:
         raise FlowError("independent sessions required for distinct review lenses")
@@ -2942,6 +3009,7 @@ def _add_discovery_commands(sub):
     s.add_argument("--reviewer-a-model", required=True)
     s.add_argument("--reviewer-b-model", required=True)
     s.add_argument("--planned-worker-models", required=True)
+    s.add_argument("--planned-worker-profile-id")
     s.add_argument("--blockers", type=int, required=True)
     s.add_argument("--single-family-host", action="store_true", help=argparse.SUPPRESS)
     s.add_argument("--disclosure")
@@ -2962,6 +3030,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--agent-id", required=True)
     s.add_argument("--server-id", required=True)
     s.add_argument("--role", choices=agent_archive.ROLES, required=True)
+    s.add_argument("--profile-id")
     s.add_argument("--slice")
 
     s = sub.add_parser("finish-agent")
@@ -2993,6 +3062,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--model", required=True)
     s.add_argument("--agent-id")
     s.add_argument("--provider")
+    s.add_argument("--reviewer-profile-id")
 
     s = sub.add_parser("record-verify-fail")
     s.add_argument("--slice", required=True)

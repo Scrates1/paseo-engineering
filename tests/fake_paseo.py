@@ -49,6 +49,9 @@ elif args == ["ls", "--global", "--all", "--json"]:
               else r for r in result]
 elif args == ["provider", "ls", "--json"]:
     result = [dict(provider=p, enabled="Enabled", status="available") for p in state.get("providers", ("codex", "antigravity"))]
+    if "modeIds" in state:
+        for provider in result:
+            provider["modeIds"] = state["modeIds"]
     if "defaultMode" in state:
         for provider in result:
             provider["defaultMode"] = state["defaultMode"]

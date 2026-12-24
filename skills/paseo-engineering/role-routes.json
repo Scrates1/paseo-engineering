@@ -25,5 +25,6 @@
       "paseo_eng_reviewer_gemini",
       "paseo_eng_reviewer_codex"
     ]
-  }
+  },
+  "modelCandidates": {}
 }
