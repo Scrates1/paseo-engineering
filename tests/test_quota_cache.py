@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from itertools import product
 from pathlib import Path
 from unittest.mock import patch
 
@@ -298,6 +299,115 @@ class DeviceTest(unittest.TestCase):
         self.advance(dict(self.report(60, 60), id="other"))
         device.load()
         self.assertFalse(device.records[AGY]["guards"])
+
+    def mixed(self, kind, remaining):
+        row = dict(self.report(remaining, 60, 50), id="B")
+        windows = row["report"]["windows"]
+        sibling = windows[-1]
+        if kind == "absent":
+            windows.pop()
+        elif kind == "flag":
+            sibling.update(disabled=True, remainingPct=None)
+        elif kind == "label":
+            sibling.update(label="3p · Disabled", remainingPct=None)
+        elif kind in ("elapsed", "partial"):
+            index = 1 if kind == "partial" else 2
+            windows[index]["resetsAt"] = (self.time - timedelta(seconds=1)).isoformat()
+        elif kind == "conflict":
+            sibling.update(disabled=True)
+        elif kind == "duplicate":
+            windows.append(dict(sibling))
+        elif kind == "malformed":
+            windows[1]["resetsAt"] = "not-a-time"
+        return row
+
+    def switch_path(self, kind, *, ordinary, rotate, remaining):
+        self.reply = [self.report(80 if remaining == 0 else 0, 60, 50)]
+        self.query(True)
+        self.time += timedelta(seconds=122)
+        if rotate:
+            self.login()
+        incoming = self.mixed(kind, remaining)
+        if not ordinary:
+            self.assertNotIn(KEY, self.advance(incoming))
+            return
+        self.reply = [incoming]
+        original = self.read
+
+        def read(*args):
+            if "inspect" in args:
+                self.calls.append(args)
+                self.time += timedelta(seconds=1)
+                return dict(self.report(None, 70, None), id="B")
+            return original(*args)
+
+        with patch.object(self, "read", read):
+            # The 3p report is due even when A still has a binding Gemini zero.
+            self.query(routes=[KEY, (AGY, "3p")])
+        self.assertEqual(self.calls[-1], ("usage", "inspect", "B", "--refresh"))
+
+    def test_all_ingress_paths_keep_weekly_zero_before_partial_refresh(self):
+        for kind, ordinary, rotate in product(("absent", "flag", "label", "elapsed", "partial"), (0, 1), (0, 1)):
+            home = self.home / (kind + str(ordinary) + str(rotate))
+            home.mkdir()
+            with self.subTest(path=home.name), patch.dict(os.environ, PASEO_HOME=str(home)):
+                self.switch_path(kind, ordinary=ordinary, rotate=rotate, remaining=0)
+                self.assertEqual(self.state(), "exhausted")
+                for _ in range(2):
+                    self.assertNotIn(KEY, self.advance(dict(self.report(None, 60, None), id="B")))
+                    self.assertEqual(self.state(), "exhausted")
+                self.assertEqual(self.advance(dict(self.report(30, 60, None), id="B"))[KEY]["state"], "available")
+
+    def test_neutral_sibling_does_not_veto_account_recovery(self):
+        for kind, ordinary, rotate in product(("absent", "flag", "label", "elapsed"), (0, 1), (0, 1)):
+            home = self.home / (kind + str(ordinary) + str(rotate))
+            home.mkdir()
+            with self.subTest(path=home.name), patch.dict(os.environ, PASEO_HOME=str(home)):
+                self.switch_path(kind, ordinary=ordinary, rotate=rotate, remaining=30)
+                self.assertEqual(self.advance(self.mixed(kind, 30))[KEY]["state"], "available")
+                self.assertEqual(self.state(), "available")
+                self.assertNotIn(KEY, self.advance(self.report(None, 70)))
+                self.assertEqual(self.state(), "exhausted")
+
+    def test_structural_error_cannot_switch_but_unique_zero_still_binds_on_return(self):
+        for kind in ("duplicate", "conflict", "malformed"):
+            home = self.home / kind
+            home.mkdir()
+            with self.subTest(kind=kind), patch.dict(os.environ, PASEO_HOME=str(home)):
+                self.reply = [self.report(0, 60, None)]
+                self.query(True)
+                self.assertFalse(self.advance(self.mixed(kind, 0)))
+                device = cache.Device(None, flow.evidence)
+                device.load()
+                self.assertEqual(device.records[AGY]["account"], cache.account(self.report()))
+                for _ in range(2):
+                    self.assertNotIn(KEY, self.advance(dict(self.report(None, 70, None), id="B")))
+                    self.assertEqual(self.state(), "exhausted")
+
+    def test_untrusted_reports_cannot_plant_an_account_exclusion(self):
+        for kind in ("time", "future", "duplicate", "contradiction", "failure"):
+            home = self.home / kind
+            home.mkdir()
+            with self.subTest(kind=kind), patch.dict(os.environ, PASEO_HOME=str(home)):
+                self.reply = [self.report(60, 60, None)]
+                self.query(True)
+                self.time += timedelta(seconds=1)
+                row = self.mixed("absent", 0)
+                if kind == "time":
+                    row["fetchedAt"] = (self.time - timedelta(seconds=5)).isoformat()
+                elif kind == "future":
+                    row["successfulAt"] = (self.time + timedelta(seconds=5)).isoformat()
+                elif kind == "duplicate":
+                    row["report"]["windows"].append(dict(row["report"]["windows"][0], remainingPct=80))
+                elif kind == "contradiction":
+                    row["report"]["windows"][0].update(usedPct=10)
+                else:
+                    row["error"] = "failed"
+                self.reply = [row]
+                self.assertFalse(self.query(True))
+                other = dict(self.report(None, 70, None), id="B")
+                self.advance(other)
+                self.assertEqual(self.advance(other)[KEY]["state"], "available")
 
     def test_expiry_and_login_refresh_the_exact_report(self):
         self.query()

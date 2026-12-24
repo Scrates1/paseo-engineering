@@ -1,5 +1,6 @@
 """Exercise the production CLI against temporary repositories and isolated fake Paseo accounts."""
 import json
+import os
 import subprocess
 import uuid
 from types import SimpleNamespace
@@ -512,6 +513,55 @@ class UsageReadTests(ReviewFixture):
         self.usage(50, 0)
         self.check_calls([self.fresh], *assign)
         self.assertEqual(len(self.ledger()["degradations"]), 1)
+
+    def test_real_gate_requires_weekly_recovery_across_mixed_account_refreshes(self):
+        assign = self.assign(REVIEWER) + DISCLOSED
+        self.usage(0, 60)
+        data = json.loads(self.data.read_bytes())
+        agy = data["reports"][1]
+        windows = agy["report"]["windows"]
+        windows[0]["id"] = "3p-weekly"
+        self.write(**data)
+        self.check_calls([self.fresh], *assign, rejected=True)
+        agy["id"] = "B"
+        elapsed = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        windows.append(dict(windows[0], id="gemini-5h", resetsAt=elapsed))
+        windows[0].update(id="gemini-weekly", remainingPct=0, usedPct=100)
+        self.write(**data)
+        self.check_calls([self.fresh], *assign, rejected=True)
+        windows[:] = [dict(windows[0], id="gemini-5h", remainingPct=70, usedPct=30)]
+        self.write(**data)
+        for _ in range(2):
+            self.check_calls([self.fresh], *assign, rejected=True)
+        self.assertFalse(self.ledger().get("degradations"))
+        windows.append(dict(windows[0], id="gemini-weekly"))
+        windows.append(dict(id="3p-weekly", label="Disabled", remainingPct=None))
+        self.write(**data)
+        self.check_calls([self.fresh], *assign)
+        self.assertEqual(len(self.ledger()["degradations"]), 1)
+
+    def test_login_usage_zero_precedes_partial_inspect_and_real_fallback_gate(self):
+        assign = self.assign(REVIEWER)
+        with patch.dict(os.environ, ANTIGRAVITY_HOME=str(self.tmp)):
+            self.usage(0, 60)
+            flow.quota_snapshot(flow.Ctx(self.run_dir, self.home), self.ledger(), refresh=True)
+            flow.write_private(self.tmp / "antigravity-oauth-token", "synthetic")
+            self.usage(0, 0)
+            cached = json.loads(self.data.read_bytes())["reports"]
+            cached[1]["id"] = "accountB"
+            self.usage(0, 70)
+            data = json.loads(self.data.read_bytes())
+            data["reports"][1]["id"] = "accountB"
+            data["reports"][1]["report"]["windows"][0]["id"] = "gemini-5h"
+            self.write(**data, cached_reports=cached)
+            exact = ["usage", "inspect", "accountB", "--refresh", "--json"]
+            self.check_calls([self.cached, exact], *assign, rejected=True)
+            for _ in range(2):
+                self.check_calls([self.fresh], *assign, *DISCLOSED, rejected=True)
+            self.assertFalse(self.ledger().get("degradations"))
+            data["reports"][1]["report"]["windows"][0]["id"] = "gemini-weekly"
+            self.write(**data)
+            self.check_calls([self.fresh], *assign, *DISCLOSED)
 
     def test_stale_zero_survives_ttl(self):
         assign = self.assign()

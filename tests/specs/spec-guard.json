@@ -47,14 +47,14 @@
       "spec": "tests/specs/QuotaAccount.tla",
       "config": "tests/specs/QuotaAccount.cfg",
       "mode": "safety",
-      "minDistinctStates": 5
+      "minDistinctStates": 8
     },
     {
       "label": "QuotaAccountLiveness",
       "spec": "tests/specs/QuotaAccount.tla",
       "config": "tests/specs/QuotaAccountLiveness.cfg",
       "mode": "liveness",
-      "minDistinctStates": 5
+      "minDistinctStates": 8
     }
   ],
   "brokenMutations": [
@@ -249,6 +249,22 @@
       "expectedExitCode": 12,
       "expectedStatus": "invariant",
       "expectedProperty": "CompleteOnly"
+    },
+    {
+      "label": "QuotaAccountBrokenMixed",
+      "spec": "tests/specs/QuotaAccount.tla",
+      "config": "tests/specs/QuotaAccountBrokenMixed.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "ProtectMixed"
+    },
+    {
+      "label": "QuotaAccountBrokenNeutral",
+      "spec": "tests/specs/QuotaAccount.tla",
+      "config": "tests/specs/QuotaAccountBrokenNeutral.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "NeutralSibling"
     }
   ],
   "traces": [
@@ -326,7 +342,11 @@
         "CheckOther",
         "ReturnPartial",
         "RotateLogin",
-        "Recover"
+        "Recover",
+        "Mixed",
+        "RetryPartial",
+        "Neutral",
+        "VerifyNeutral"
       ]
     }
   ]

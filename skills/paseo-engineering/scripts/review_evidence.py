@@ -374,7 +374,7 @@ def _window(w):
     return dict(id=w["id"], remainingPct=pct, resetsAt=reset)
 
 
-def _observation(entry, prefix, now, ttl):
+def _observation(entry, prefix, now, ttl, *, allow_empty=False):
     fetched, success = _utc(entry["fetchedAt"]), _utc(entry["successfulAt"])
     _require(fetched <= success <= now, "failed or future quota observation")
     report = entry["report"]
@@ -398,6 +398,8 @@ def _observation(entry, prefix, now, ttl):
                  "unmapped usage window")
         windows[name] = _window(w)
     active = [w for w in windows.values() if w]
+    if allow_empty and not active:
+        return None
     _require(active, "no active quota windows")
     state = "exhausted" if min(w["remainingPct"] for w in active) == 0 else "available"
     return dict(source=entry["sourceId"], pool=prefix.rstrip("-") or entry["sourceId"],
@@ -405,7 +407,10 @@ def _observation(entry, prefix, now, ttl):
 
 
 def _pool(entry, prefix, now, ttl):
-    observation = _observation(entry, prefix, now, ttl)
+    return freshness(_observation(entry, prefix, now, ttl), now, ttl)
+
+
+def freshness(observation, now, ttl):
     resets = [w["resetsAt"] for w in observation.get("windows", [])]
     if "resetsAt" in observation:
         resets.append(observation["resetsAt"])
