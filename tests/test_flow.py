@@ -547,8 +547,8 @@ class ReviewRoundCapTest(FlowTestBase):
         second = self.reject_head("duplicate")
         extend = self.extension(second)
         before = (self.run_dir / "state.json").read_bytes()
-        for bad in (self.extension(first), self.extension(second, "openai/gpt-5"),
-                    self.extension(second, REVIEWER_B, "w"), extend[:-2],
+        for bad in (self.extension(first), self.extension(second, "acp/gpt-5"),
+                    self.extension(second, WORKER, self.slice("fix")["worker_agent_id"]), extend[:-2],
                     tuple(x for x in extend if x != "--risk-reduced")):
             self.command(*bad, expected=2)
         self.command(*self.dispute, "user-escalate", expected=2)
@@ -675,7 +675,8 @@ class ReviewRoundCapTest(FlowTestBase):
         self.command("integrate", "--slice", "fix")
         verify = ("verify-integration", "--cmd", cmd)
         self.command(*verify, expected=2)
-        self.command(*verify, *self.report(head, "openai/gpt-5"), "--equivalent", "self", expected=2)
+        self.command(*verify, *self.report(head, WORKER, self.slice("fix")["worker_agent_id"]),
+                     "--equivalent", "self", expected=2)
         self.command(*verify, *self.report(head), "--equivalent", "nonempty tracked file implies existence")
         st = self.state()
         self.assertNotEqual(st["verification_plan"]["entries"], st["verifications"][0]["entries"])
@@ -792,12 +793,14 @@ class GearOneFlowTest(FlowTestBase):
         self.assertEqual(self.state()["state"], "MERGED_PENDING_VERIFY")
         self.assertTrue(self.wt("main-fix").exists())
 
-    def test_same_family_review_blocked_and_cross_family_router_allowed(self) -> None:
+    def test_same_session_review_blocked_and_role_free_models_allowed(self) -> None:
         self.gear1_ready()
         self.implement("main-fix", "fix/answer", worker=WORKER)
-        self.reject("enter-review", "--slice", "main-fix", "--reviewer-model", "codex/gpt-6.2-astra", contains="HARD GATE #2")
+        worker_id = self.slice("main-fix")["worker_agent_id"]
+        self.reject("enter-review", "--slice", "main-fix", "--reviewer-model", WORKER,
+                    "--reviewer-agent-id", worker_id, contains="independent")
         self.reject("enter-review", "--slice", "main-fix", "--reviewer-model", "claude-sonnet-5-5")
-        self.flow("enter-review", "--slice", "main-fix", "--reviewer-model", REVIEWER)
+        self.flow("enter-review", "--slice", "main-fix", "--reviewer-model", "codex/gpt-6.2-astra")
         self.assertEqual(self.slice("main-fix")["state"], "IN_REVIEW")
 
     def test_uncommitted_zero_commit_and_post_review_injection_blocked(self) -> None:
@@ -1338,10 +1341,11 @@ class CoordinatorDiscoveryTest(FlowTestBase):
                 self.assertEqual(self.state()["explore"]["models"], [author])
                 self.assertFalse(self.state().get("agents"))
                 self.reject("align", "--slices", "a", contains=ready)
+                author_id = self.state()["explore"]["authors"][0]["agent_id"]
                 self.reject("record-redteam", "--model", models["paseo_eng_reviewer_gemini"],
-                            "--summary", "same family", contains="heterogeneous")
-                self.flow("record-redteam", "--model", models["paseo_eng_redteam_codex"],
-                          "--summary", "index invalidated on each write")
+                            "--agent-id", author_id, "--summary", "same session", contains="independent")
+                self.flow("record-redteam", "--model", models["paseo_eng_reviewer_gemini"],
+                          "--summary", "same family but distinct session")
                 self.assertEqual(self.state()["state"], ready)
 
 
@@ -1361,7 +1365,8 @@ class GearTwoFlowTest(FlowTestBase):
         self.flow("record-review", "--slice", "a", "--verdict", "PASS", "--blockers", "0", "--lens", "A")
         self.assertEqual(self.slice("a")["state"], "IN_REVIEW")
         self.reject("integrate", "--slice", "a")
-        self.reject("enter-review", "--slice", "a", "--reviewer-model", WORKER, "--lens", "B", contains="HARD GATE #2")
+        self.reject("enter-review", "--slice", "a", "--reviewer-model", WORKER, "--lens", "B",
+                    "--reviewer-agent-id", self.slice("a")["worker_agent_id"], contains="independent")
         self.flow("enter-review", "--slice", "a", "--reviewer-model", REVIEWER_B, "--lens", "B")
         self.flow("record-review", "--slice", "a", "--verdict", "PASS", "--blockers", "0", "--lens", "B")
         self.assertEqual(self.slice("a")["state"], "REVIEW_PASSED")
@@ -1451,32 +1456,30 @@ class GearTwoFlowTest(FlowTestBase):
         self.assertEqual((st["slices"]["a"]["state"], st["state"], st["aligned_slices"]), ("SUPERSEDED", "TRIAGED", []))
         self.reject("integrate", "--slice", "a")
 
-    def test_redteam_and_prereview_family_gates(self) -> None:
+    def test_redteam_and_prereview_session_and_pool_gates(self) -> None:
         self.flow("init", "--repo", str(self.repo))
         self.flow("triage", "--symptom", "s", "--root", "r", "--gear", "2")
-        self.reject("record-explore", "--author-models", "claude/opus," + WORKER, "--summary", "forbidden")
-        self.flow("record-explore", "--author-models", WORKER + "," + REVIEWER, "--summary", "mixed")
-        for model in (WORKER, REVIEWER):
-            self.reject("record-redteam", "--model", model, "--summary", "partial")
-            self.assertEqual(self.state()["state"], "EXPLORED")
-        self.flow("triage", "--symptom", "s", "--root", "r", "--gear", "2", "--re-triage")
-        self.flow("record-explore", "--author-models", WORKER, "--summary", "single author")
-        self.flow("record-redteam", "--model", REVIEWER, "--summary", "full")
+        self.reject("record-explore", "--author-models", "acp/opus," + WORKER, "--summary", "forbidden")
+        self.flow("record-explore", "--author-models", "claude/claude-opus-4-8[1m]," + WORKER, "--summary", "mixed")
+        author_id = self.state()["explore"]["authors"][0]["agent_id"]
+        self.reject("record-redteam", "--model", WORKER, "--agent-id", author_id, "--summary", "self")
+        self.assertEqual(self.state()["state"], "EXPLORED")
+        self.flow("record-redteam", "--model", WORKER, "--summary", "distinct session")
         self.assertEqual(self.state()["state"], "FALSIFIED")
         self.flow("align", "--slices", "a")
         self.reject("record-prereview", "--reviewer-a-model", REVIEWER, "--reviewer-b-model", REVIEWER_B,
                     "--planned-worker-models", WORKER, "--blockers", "1", contains="blocker")
         self.reject("record-prereview", "--reviewer-a-model", WORKER, "--reviewer-b-model", REVIEWER_B,
-                    "--planned-worker-models", WORKER, "--blockers", "0", contains="HARD GATE")
+                    "--reviewer-a-agent-id", author_id,
+                    "--planned-worker-models", WORKER, "--blockers", "0", contains="independent")
         self.reject("isolate", "--slice", "a", "--branch", "feat/a", contains="EXECUTION_READY")
-        self.flow("record-prereview", "--reviewer-a-model", REVIEWER, "--reviewer-b-model", REVIEWER_B,
+        self.flow("record-prereview", "--reviewer-a-model", WORKER, "--reviewer-b-model", REVIEWER_B,
                   "--planned-worker-models", WORKER, "--blockers", "0")
 
-    def test_redteam_same_single_family_rejected(self) -> None:
+    def test_redteam_single_family_host_flag_rejected(self) -> None:
         self.flow("init", "--repo", str(self.repo))
         self.flow("triage", "--symptom", "s", "--root", "r", "--gear", "2")
         self.flow("record-explore", "--author-models", WORKER, "--summary", "e")
-        self.reject("record-redteam", "--model", "codex/gpt-6.2-astra", "--summary", "x", contains="heterogeneous")
         os.environ["MOCK_PASEO_PROVIDERS"] = json.dumps({"claude": ["opus"], "codex": ["gpt-6.1-sol"]})
         self.reject("record-redteam", "--model", WORKER, "--summary", "x", "--single-family-host",
                     contains="REJECTED")
@@ -1511,10 +1514,12 @@ class GearTwoFlowTest(FlowTestBase):
         self.assertEqual((st["state"], st["aligned_slices"]), ("EXECUTION_READY", ["a"]))
         self.assertEqual(st["overrides"][0]["reason"], "user said run directly")
         self.flow("assign-worker", "--slice", "a", "--model", WORKER)
+        worker_id = self.slice("a")["worker_agent_id"]
         self.commit(self.wt("a"), "app.py", "x\n")
         self.reject("enter-review", "--slice", "a", "--reviewer-model", WORKER, "--lens", "A",
                     "--user-override", "please")
-        self.reject("enter-review", "--slice", "a", "--reviewer-model", WORKER, "--lens", "A")
+        self.reject("enter-review", "--slice", "a", "--reviewer-model", WORKER, "--lens", "A",
+                    "--reviewer-agent-id", worker_id)
         self.reject("integrate", "--slice", "a", "--user-override", "please")
 
     def test_dirty_main_requires_into_worktree_and_cherry_picks(self) -> None:
@@ -1712,23 +1717,21 @@ class PostReviewHardeningTest(FlowTestBase):
         self.assertEqual(self.ledger_snapshot(), before)
         self.flow("status")
 
-    def test_gear2_worker_family_bound_to_prereview_credentials(self) -> None:
+    def test_gear2_worker_independent_from_prereview_sessions(self) -> None:
         self.gear2_ready(slices="a")
         self.assertEqual(self.state()["prereview_reviewer_families"], ["google"])
+        pre_a = self.state()["prereview"]["identities"][0]["agent_id"]
         self.flow("isolate", "--slice", "a", "--branch", "feat/a")
-        for model in (REVIEWER, REVIEWER_B, "antigravity/gemini-4-hydrogen"):
-            self.reject("assign-worker", "--slice", "a", "--model", model, contains="HARD GATE")
-        self.reject("assign-worker", "--slice", "a", "--model", "gemini-4-neon", "--provider", "antigravity")
+        self.reject("assign-worker", "--slice", "a", "--model", REVIEWER, "--agent-id", pre_a, contains="independent")
         self.assertEqual(self.slice("a")["state"], "ISOLATED")
         self.flow("assign-worker", "--slice", "a", "--model", WORKER)
-        self.reject("assign-worker", "--slice", "a", "--model", REVIEWER, contains="HARD GATE")
         self.assertEqual(self.slice("a")["worker_family"], "openai")
         self.flow("triage", "--symptom", "s", "--root", "r", "--gear", "2", "--re-triage")
         st = self.state()
         for key in ("prereview", "prereview_reviewer_families", "prereview_single_family"):
             self.assertNotIn(key, st)
 
-    def test_prereview_single_family_exemption_is_verified(self) -> None:
+    def test_prereview_rejects_single_family_flag_and_exhausted_planned_pool(self) -> None:
         self.flow("init", "--repo", str(self.repo))
         self.flow("triage", "--symptom", "s", "--root", "r", "--gear", "2",
                   "--risk", "ordinary", "--risk-reason", "documentation")
@@ -1737,13 +1740,13 @@ class PostReviewHardeningTest(FlowTestBase):
         args = ("record-prereview", "--reviewer-a-model", WORKER, "--reviewer-b-model", WORKER,
                 "--planned-worker-models", WORKER, "--blockers", "0")
         before = self.ledger_snapshot()
-        self.reject(*args)
         for providers in ({"codex": ["gpt-6.1-sol"]}, {"codex": ["gpt-6.1-sol"], "antigravity": []}):
             os.environ["MOCK_PASEO_PROVIDERS"] = json.dumps(providers)
             self.reject(*args, "--single-family-host", contains="single-family-host")
-        flow.quota_snapshot.return_value["google"]["state"] = "exhausted"
-        self.reject(*args, "--disclosure", "override cannot stand in for a design review")
+        flow.quota_snapshot.return_value["pools"][0]["state"] = "exhausted"
+        self.reject(*args, contains="exhausted")
         self.assertEqual(self.ledger_snapshot(), before)
+        flow.quota_snapshot.return_value["pools"][0]["state"] = "available"
 
     def _dirty_main_integrated_into_worktree(self):
         (self.repo / "README.md").write_text("user wip\n")
@@ -1894,9 +1897,13 @@ class PostReviewHardeningTest(FlowTestBase):
                                "--user-override", "please"),
                               ("integrate", "--slice", "a", "--user-override", "please")):
             blocked(*parser_reject)
-        blocked("enter-review", "--slice", "a", "--reviewer-model", WORKER, "--lens", "A", contains="HARD GATE #2")
+        worker_id = self.slice("a")["worker_agent_id"]
+        blocked("enter-review", "--slice", "a", "--reviewer-model", WORKER, "--lens", "A",
+                "--reviewer-agent-id", worker_id, contains="independent")
+        flow.quota_snapshot.return_value["pools"][0]["state"] = "exhausted"
         blocked("enter-review", "--slice", "a", "--reviewer-model", "codex/gpt-6.2-astra", "--lens", "B",
-                contains="HARD GATE #2")
+                contains="exhausted")
+        flow.quota_snapshot.return_value["pools"][0]["state"] = "available"
         blocked("integrate", "--slice", "a", contains="HARD GATE #5")
         self.flow("enter-review", "--slice", "a", "--reviewer-model", REVIEWER, "--lens", "A")
         self.flow("record-review", "--slice", "a", "--verdict", "PASS", "--blockers", "0", "--lens", "A")
@@ -1911,9 +1918,10 @@ class PostReviewHardeningTest(FlowTestBase):
                   "--user-override", "skip premortem per user")
         self.flow("isolate", "--slice", "a", "--branch", "spike/a", "--kind", "spike")
         self.flow("assign-worker", "--slice", "a", "--model", WORKER)
+        spike_worker = self.slice("a")["worker_agent_id"]
         self.commit(self.wt("a"), "bench.txt", "numbers\n")
         blocked("enter-review", "--slice", "a", "--reviewer-model", WORKER, "--lens", "audit",
-                contains="HARD GATE #2")
+                "--reviewer-agent-id", spike_worker, contains="independent")
         self.flow("enter-review", "--slice", "a", "--reviewer-model", REVIEWER, "--lens", "audit")
         self.flow("record-review", "--slice", "a", "--verdict", "PASS", "--blockers", "0", "--lens", "audit")
         blocked("integrate", "--slice", "a", contains="never be merged")

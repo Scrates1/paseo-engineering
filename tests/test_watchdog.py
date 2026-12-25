@@ -393,13 +393,30 @@ class WatchTests(Fixture):
         self.tick(1800)
         self.assertEqual(self.state()["rounds"][ticket]["problem"], "provider")
 
-    def test_refuse_prohibited_persisted_routes_and_aliases(self):
-        for route, pool, provider in (("agy/claude", "3p", "antigravity/claude-opus-5-5"),
-                                      ("agy/gpt", "3p", "antigravity/gpt-claude"),
-                                      ("non-agy", "native", "forward/anthropic/claude"),
-                                      ("non-agy", "native", "claude/opus"),
-                                      ("codex", "native", "codex/auto")):
-            with self.subTest(provider=provider), self.assertRaises(wd.local.Refused):
+    def test_accept_role_free_routes_and_refuse_pool_or_syntax_mismatch(self):
+        for route, pool, provider in (
+            ("agy/gemini", "gemini", "antigravity/gemini-4-carbon"),
+            ("agy/claude", "3p", "antigravity/claude-opus-5-5"),
+            ("agy/gpt", "3p", "antigravity/gpt-6.3-astra"),
+            ("agy/3p", "3p", "antigravity/claude-opus-5-5"),
+            ("agy/3p", "3p", "antigravity/gpt-6.3-astra"),
+            ("claude", "native", "claude/claude-opus-4-8[1m]"),
+            ("deepseek", "native", "deepseek/deepseek-flash"),
+            ("gemini", "native", "gemini/auto"),
+            ("non-agy", "native", "openrouter/anthropic/claude-3.7-sonnet"),
+        ):
+            with self.subTest(valid=(route, pool, provider)):
+                wd.local.provider(dict(route=route, pool=pool), dict(provider=provider))
+        for route, pool, provider in (
+            ("agy/gemini", "3p", "antigravity/gemini-4-carbon"),
+            ("agy/claude", "gemini", "antigravity/claude-opus-5-5"),
+            ("agy/gpt", "3p", "antigravity/claude-opus-5-5"),
+            ("agy/claude", "3p", "antigravity/gpt-6.3-astra"),
+            ("non-agy", "native", "acp/gemini-3.8-flash"),
+            ("non-agy", "native", "constructor/evil"),
+            ("codex", "native", "codex/-x"),
+        ):
+            with self.subTest(invalid=(route, pool, provider)), self.assertRaises(wd.local.Refused):
                 wd.local.provider(dict(route=route, pool=pool), dict(provider=provider))
 
 

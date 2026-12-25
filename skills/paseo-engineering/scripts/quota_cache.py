@@ -13,6 +13,13 @@ from pathlib import Path
 
 INVALID = (KeyError, TypeError, AttributeError, ValueError, OverflowError, RecursionError)
 BACKOFF = timedelta(seconds=30)
+MAX_CACHE_POOLS = 63
+SOURCE_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}", re.ASCII)
+FORBIDDEN_SOURCES = frozenset({"acp", "deepseek", "__proto__", "constructor", "prototype"})
+
+
+def is_cache_source(source):
+    return isinstance(source, str) and bool(SOURCE_ID.fullmatch(source)) and source not in FORBIDDEN_SOURCES
 
 
 def now():
@@ -39,9 +46,14 @@ def device_key(home, source):
         files = [base / "antigravity-oauth-token"]
     elif source in ("openai", "codex"):
         files = [Path(os.environ.get("CODEX_HOME") or user / ".codex") / "auth.json"]
-    else:
+    elif source in ("gemini", "google"):
         base = Path(os.environ.get("GEMINI_CLI_HOME") or user) / ".gemini"
         files = [base / "oauth_creds.json", base / "google_accounts.json"]
+    elif source in ("claude", "anthropic"):
+        base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or user / ".claude")
+        files = [base / ".credentials.json"]
+    else:
+        files = ()
     markers = list(map(metadata, files))
     modified = max((row[4] for row in markers if row[1] is not None), default=0)
     return digest([source, metadata(home / "server-id"), markers]), modified // 1000000
@@ -106,8 +118,23 @@ class Device:
         self.scope = digest(metadata(self.home / "server-id"))
         self.records = {}
         self.original = None
-        self.login = {s: device_key(self.home, s) for s in evidence.SOURCES}
-        self.keys = {s: key for s, (key, _) in self.login.items()}
+        self.login = {}
+        self.keys = {}
+
+    def _admitted_pools(self):
+        return sum(len(pools(s)) for s in self.records)
+
+    def _ensure(self, source, *, admit=False):
+        if not is_cache_source(source):
+            return False
+        if admit and source not in self.records:
+            if self._admitted_pools() + len(pools(source)) > MAX_CACHE_POOLS:
+                return False
+        if source not in self.keys:
+            stamp = device_key(self.home, source)
+            self.login[source] = stamp
+            self.keys[source] = stamp[0]
+        return True
 
     def load(self):
         check_path(self.path)
@@ -117,9 +144,21 @@ class Device:
             doc = self.ev._read(self.path)
             if doc["version"] != 1 or doc["checksum"] != digest(doc["sources"]):
                 return
-            self.records = {s: row for s, row in doc["sources"].items() if s in self.keys
-                            and (row.get("scope") == self.scope or
-                                 ("scope" not in row and row["device"] == self.keys[s]))}
+            loaded = {}
+            used_pools = 0
+            for s in sorted(doc["sources"]):
+                row = doc["sources"][s]
+                if not isinstance(row, dict) or not self._ensure(s):
+                    continue
+                if not (row.get("scope") == self.scope
+                        or ("scope" not in row and row.get("device") == self.keys[s])):
+                    continue
+                cost = len(pools(s))
+                if used_pools + cost > MAX_CACHE_POOLS:
+                    continue
+                loaded[s] = row
+                used_pools += cost
+            self.records = loaded
             self.original = doc["checksum"]
         except INVALID:
             self.records = {}
@@ -148,8 +187,10 @@ class Device:
         return min([expiry] + [parse(w["resetsAt"]) for w in windows if w["resetsAt"]])
 
     def view(self, source, pool, at):
-        record = self.records.get(source, {})
         empty = unknown(source, pool)
+        if not self._ensure(source):
+            return empty
+        record = self.records.get(source, {})
         try:
             if record["device"] != self.keys[source] or self.ev._utc(record["checked"]) > at:
                 return empty
@@ -179,6 +220,8 @@ class Device:
         return dict(version=1, pools=rows)
 
     def due(self, source, pool, at):
+        if not self._ensure(source):
+            return False
         record = self.records.get(source, {})
         if record.get("device") != self.keys[source]:
             return True
@@ -236,7 +279,7 @@ class Device:
         """Only the exact newly fetched pool can supply proof."""
         source = entry["sourceId"]
         parse = self.ev._utc
-        sample = sample or self.ev._observation(entry, prefix(source, pool), at, self.ttl)
+        sample = sample or self.ev.observation(entry, prefix(source, pool), at, self.ttl)
         fetched = parse(sample["fetchedAt"])
         previous = record["samples"].get(pool)
         if started and (fetched < started or (previous and fetched <= parse(previous["fetchedAt"]))):
@@ -259,6 +302,8 @@ class Device:
     def identify(self, record, entry, *, started, expected, at):
         """Reject replay and identity conflicts before accepting even an exclusion."""
         source = entry["sourceId"]
+        if not self._ensure(source):
+            raise ValueError("unsupported or capped quota source")
         identity = account(entry)
         parse = self.ev._utc
         fetched = parse(entry["fetchedAt"])
@@ -294,7 +339,7 @@ class Device:
                 continue
             isolated = dict(entry, report=dict(report, windows=[w]))
             try:
-                sample = self.ev._observation(isolated, prefix(entry["sourceId"], pool), at, self.ttl)
+                sample = self.ev.observation(isolated, prefix(entry["sourceId"], pool), at, self.ttl)
                 self.retain_zeros(saved, pool, sample, at)
             except INVALID:
                 continue
@@ -314,7 +359,7 @@ class Device:
         valid = True
         for pool in selected:
             try:
-                sample = self.ev._observation(entry, prefix(source, pool), at, self.ttl, allow_empty=True)
+                sample = self.ev.observation(entry, prefix(source, pool), at, self.ttl, allow_empty=True)
                 if sample:
                     self.ev.freshness(sample, at, self.ttl)  # validate every active reset, including elapsed ones
             except INVALID:
@@ -372,6 +417,8 @@ class Device:
         return proofs
 
     def update(self, source, entries, *, started=None, expected=None):
+        if not self._ensure(source, admit=True):
+            return {}
         at = now()
         old = self.records.get(source, {})
         changed = bool(old and old["device"] != self.keys[source])
@@ -435,11 +482,19 @@ class Device:
         blocked = {key for key in routes if self.view(*key, at)["state"] == "exhausted"}
         entries = read("usage", "--refresh")
         entries = entries if isinstance(entries, list) else []
-        sources = {s for s, _ in routes} | set(self.records)
-        sources.update(e["sourceId"] for e in entries if isinstance(e, dict)
-                       and isinstance(e.get("sourceId"), str) and e["sourceId"] in self.keys)
-        proofs = {(s, p): value for s in sorted(sources)
-                  for p, value in self.update(s, entries, started=started).items()}
+        route_sources = sorted({s for s, _ in routes if is_cache_source(s)})
+        existing_sources = sorted(s for s in self.records if s not in route_sources)
+        entry_sources = sorted({
+            e["sourceId"] for e in entries
+            if isinstance(e, dict) and is_cache_source(e.get("sourceId"))
+            and e["sourceId"] not in route_sources and e["sourceId"] not in self.records
+        })
+        proofs = {}
+        for s in route_sources + existing_sources + entry_sources:
+            if not self._ensure(s, admit=True):
+                continue
+            for p, value in self.update(s, entries, started=started).items():
+                proofs[(s, p)] = value
         blocked.update(key for key in routes if self.view(*key, now())["state"] == "exhausted")
         return proofs if blocked.issubset(proofs) else {}
 

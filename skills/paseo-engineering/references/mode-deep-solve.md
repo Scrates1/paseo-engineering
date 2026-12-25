@@ -44,7 +44,7 @@ Before implementation and each repair, the coordinator and worker check the orig
 
 ### Stage 1 · Dual-Lens Pre-Review (2 Paseo `[Reviewer]` Read-Only Sessions)
 
-Draft a falsifiable implementation spec (scope, acceptance tests, non-goals, allowed degradation, invariants and counterexamples) and spawn two read-only Paseo pre-review sessions. Register distinct task-level Reviewer sessions after alignment. Apply the dispatch policy to all planned and actual Workers. Disclose any fallback before assigning work and include `--disclosure "<notice>"` at its checkpoint.
+Draft a falsifiable implementation spec (scope, acceptance tests, non-goals, allowed degradation, invariants and counterexamples) and spawn two read-only Paseo pre-review sessions. Register distinct task-level Reviewer sessions after alignment. Apply the dispatch policy to all planned and actual Workers, ensuring distinct underlying sessions and non-exhausted pools.
 
 - **`[Reviewer-Pre-A]` (Semantics & Invariants)**: Behavioral equivalence, state lifecycle, concurrency safety, exception/degradation conservation, compatibility.
 - **`[Reviewer-Pre-B]` (Verifiability & Isolation)**: Counterexample test effectiveness, worktree/package-cache zero-pollution plan, fairness of empirical comparisons.
@@ -80,6 +80,6 @@ resolve-dispute --slice "$id" --action extend --reason "$decision" \
   --risk-reduced --budget-ok --next-step "$fix"
 ```
 
-The independent report flags are lines two and three. Supply a readable local report containing the full commit SHA. The ledger records its absolute path and SHA-256. Keep the file outside the worktree. Register a slice Reviewer for extensions and a task Reviewer for command equivalence. The gate checks eligibility against the implementation history, the commit SHA and required fields. Include the disclosure for each fallback. The coordinator verifies identity, report provenance and substantive evidence.
+The independent report flags are lines two and three. Supply a readable local report containing the full commit SHA. The ledger records its absolute path and SHA-256. Keep the file outside the worktree. Register a slice Reviewer for extensions and a task Reviewer for command equivalence. The gate checks session independence against the implementation history, the commit SHA and required fields. The coordinator verifies identity, report provenance and substantive evidence.
 
 Extension returns to CHANGES_REQUESTED with blockers intact. Commit a fix and obtain both PASS verdicts. A third rejection permits another fix within budget. At four, on recurrence or when exhausted, only re-triage or discard. Exhaustion bars further production review in this run.

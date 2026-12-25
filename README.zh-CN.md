@@ -33,7 +33,7 @@
 
 ## 六大 Agent 角色职责与权限红线
 
-即使只做调研，也要登记本地 Explorer，记录结果或失败后按台账清理。`record-explore` 只记实际方案作者，单纯查证者不列为作者。默认给红队保留另一个模型家族。所有角色都要遵守[派单规则](skills/paseo-engineering/SKILL.md#dispatch-policy)。只有 Worker 编写业务代码。
+即使只做调研，也要登记本地 Explorer，记录结果或失败后按台账清理。`record-explore` 只记实际方案作者，单纯查证者不列为作者。红队与审查官均须使用独立底层会话。所有角色都要遵守[派单规则](skills/paseo-engineering/SKILL.md#dispatch-policy)。只有 Worker 编写业务代码。
 
 | 角色代号 | 核心功能（干什么） | 工作区与读写红线（严禁干什么） | 输入原件 → 交付产物 | 独立性要求 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -68,7 +68,7 @@
 
 | # | 被硬拦截的违规 | 强制手段 |
 | :--- | :--- | :--- |
-| 1 | **自审或未经授权的同族互审** | 守门员核实登记的真实会话、作者历史、各视角独立性与审查资格。`--single-family-host` 无法授予资格。 |
+| 1 | **自审或已耗尽额度池派单** | 守门员核实登记的实时 provider/model 身份、底层原生会话、作者历史、各视角独立性与额度池状态。`--single-family-host` 无法绕过校验。 |
 | 2 | **未 commit，或审后追加未审 commit** | 要求隔离树干净且相对 `SLICE_BASE` 有提交；`record-review` / `integrate` 复核 `HEAD == wt_head_sha / approved_head_sha`；对刚被驳回的同一 `HEAD` 零修复重提会被拒绝。 |
 | 3 | **主目录被篡改**（含未跟踪文件字节篡改） | 每个节点都比对 `HEAD` 与 `main_diff_hash`（status + 二进制 diff + 每个未跟踪文件的 SHA-256）快照。 |
 | 4 | **绕过 2 轮封顶** | 轮次计数写入 `state.json`：Gear 1 自动升入 Gear 2；Gear 2/3 进入 `ROUND_CAP_REACHED`，只剩 `resolve-dispute`（重诊 / 丢弃 / 升级用户）可走。 |
@@ -197,7 +197,7 @@ sequenceDiagram
    - **微调本仓库某一项（`已覆写`）**：点进任意继承项直接修改保存，仅该 1 项按 Copy-on-Write 存入你的私有仓（随时可点「恢复跟随上游」），其余项照常自动升级；
    - **多机无感同步**：其他电脑只需 `paseo pair --relay` 配对在线，即可经 E2EE 自动同步。
 
-红队和 Gemini 执行员使用 `paseo_eng_redteam_codex` 和 `paseo_eng_worker_gemini`。同步前把私有覆盖从弃用的 `*_claude` ID 迁移至新 ID。覆盖、重试、续派或回退时都核对实际 provider/model，仅用 Gemini 和 Codex/OpenAI 互审。多 Agent 派单禁用 Claude/Anthropic 全家族，含原生、AGY 和转发，手动单机使用不受影响。
+默认提供 `paseo_eng_redteam_codex` 与 `paseo_eng_worker_gemini` 等 8 份角色配置（也可在 Fleet 角色页自由增删或排序）。同步前把私有覆盖从弃用的 `*_claude` ID 迁移至新 ID。覆盖、重试或续派时核对实际 provider/model，主机上任意已启用且实时可核验的模型服务（Gemini、Codex/OpenAI、Claude/Anthropic、DeepSeek、Copilot、OpenRouter 或自定义服务）均可参与任意职责。
 
 ---
 
@@ -232,25 +232,21 @@ python3 scripts/install.py --lang zh-CN --skills repo-hardening,oss-showcase,rel
 
 ## 维护独立审查策略
 
-额度策略统一配置在 [`skills/paseo-engineering/review-policy.json`](skills/paseo-engineering/review-policy.json)。安装器、角色模板和守门员都指向这份文件。v2 的 `quota_fallback` 统一控制普通和高风险任务的额度降级，`max_age_seconds` 限制额度证据的有效时长。按[登记说明](skills/paseo-engineering/references/child-ledger.md#registration)绑定真实会话。
+额度证据有效时长配置在 [`skills/paseo-engineering/review-policy.json`](skills/paseo-engineering/review-policy.json)（`max_age_seconds`）。安装器、角色模板和守门员都指向这份文件。按[登记说明](skills/paseo-engineering/references/child-ledger.md#registration)绑定真实会话。
 
 ### 按职责设置候选顺序
 
-在 Fleet 的角色页新增或复制一份配置来使用新模型。把配置加入相应职责的候选列表，调整优先级后发布并同步。协调、分诊、探索、反证、开发、审查六类职责可以复用原有的八份配置。[role-routes.json](skills/paseo-engineering/role-routes.json) 按优先级记录配置 ID，界面展示排序不影响选型。各设备使用本机覆盖后的实际 provider/model、模式和推理强度。独立安装可先修改源文件中的候选顺序。`--check` 和 `--prompt-only` 都核验四个入口，保留 Fleet 已安装的候选顺序。
+在 Fleet 的角色页新增或复制一份配置来使用任意模型，加入相应职责的候选列表，调整优先级后发布并同步。六类职责默认复用原有的八份配置，且接受本机任意启用、未归档、实时可核验的外部或内置模型配置。[role-routes.json](skills/paseo-engineering/role-routes.json) 按优先级记录配置 ID，界面展示排序不影响选型。各设备使用本机覆盖后的实际 provider/model、模式和推理强度。独立安装可先修改源文件中的候选顺序。`--check` 和 `--prompt-only` 都核验四个入口，保留 Fleet 已安装的候选顺序。
 
-派单前，在已安装的技能目录运行[候选选择程序](skills/paseo-engineering/references/child-ledger.md#role-selection)。先用 `python3 -B scripts/select_roles.py --role worker --json` 选择开发与审查组合。为 `reviewer` 和 `redteam` 选型时加上 `--counterpart provider/model`，分别传入实际开发者和设计者的路线。优先寻找可行的跨族组合，其次按 Worker 和 Reviewer 各自的候选顺序选择。若首选开发者无法匹配跨族审查员，而第二位可以，就选第二位。
+派单前，在已安装的技能目录运行[候选选择程序](skills/paseo-engineering/references/child-ledger.md#role-selection)。先用 `python3 -B scripts/select_roles.py --role worker --json` 选择开发与审查候选。为 `reviewer` 和 `redteam` 选型时加上 `--counterpart provider/model`，分别传入实际开发者和设计者的路线以核验目录存在性。选型严格按用户为 Worker 和 Reviewer 声明的候选优先级顺次选取，跳过未核验配置与已确认耗尽的额度池，不再做跨模型家族过滤。
 
-返回 `selected` 时自动采用选中的配置创建新会话。若模式尚未核实，先通过 MCP 确认准确的模式 ID。不得提高权限，实质工作前必须登记。返回 `requires_refresh=true` 时无需询问，自动给原命令加 `--refresh` 重跑一次。其余 `wait` 结果需等待，查看 `reason` 和 `skipped` 了解原因。复用 CLI 的批量读数，仅用 `list_profiles` 等 MCP 工具补查缺项，不发推理探针。选型结果不授予派单权限，也不会改变已有会话的身份。
-
-核实各职责的合格额度池。例如，Gemini 开发和审查候选的适用池均已耗尽，Codex 有能力和额度承担两项职责，就可由不同 Codex 会话接手，无需用完候选之外的 Gemini CLI 型号余额。反向同理。合格池额度不明不能作为降级依据。[Gemini CLI 登记](skills/paseo-engineering/references/child-ledger.md#registration)单独核验原生会话，ACP 仅表示传输方式。
+返回 `selected` 时自动采用选中的配置创建新会话。若模式尚未核实，先通过 MCP 确认准确的模式 ID。不得提高权限，实质工作前必须登记。需核查额度恢复时可加 `--refresh` 强制刷新。返回 `wait` 时需等待，查看 `reason` 和 `skipped` 了解原因。复用 CLI 的批量读数，仅用 `list_profiles` 等 MCP 工具补查缺项，不发推理探针。选型结果不授予派单权限，也不会改变已有会话的身份。
 
 ### 逐次核验派单资格
 
-默认由 Gemini 或 Codex/OpenAI 任一族实施，另一族审查。缺少额度报告不影响身份和资格可确认的跨族工作。风险与档位分开判断，使用 `triage --risk ordinary --risk-reason "<依据>"` 或将风险标为 `--risk high`。重大架构、安全和并发变更同样适用额度降级。策略开启时，确认 Gemini 所有适用额度池耗尽且 Codex 有余量，可由不同 Codex 会话实施和审查。反之可由不同 Gemini 会话承担。允许同一型号，双审 A/B 必须使用不同独立会话。设计人不得自证，参与过实现的会话不得换人后再审。风险或身份不明、数据缺失、只有一家在线或超时均不能据此降级。两族耗尽或无法确认合格配对时等待。
+本机任意实时可核验的 provider/model（含 Gemini、Codex/OpenAI、Claude/Anthropic、DeepSeek、Copilot、OpenRouter 及自定义服务）均可参与实施、反证与审查，硬门禁只校验独立的底层原生会话（与 ACP 等传输封装和额度检查独立）以及目标 `(source, pool)` 额度池未耗尽。额度缺失或 `unknown` 永不阻塞已配置角色；仅当目标额度池明确为 `exhausted`（含 DeepSeek 余额冷却期）时拒绝新派单，直至恢复或轮换凭据。审查视角开启后，回合中途额度耗尽不阻断已完成审查的 `record-review PASS` 与 `integrate`。风险与档位分开判断，使用 `triage --risk ordinary --risk-reason "<依据>"` 或 `--risk high`。双审 A/B 必须使用两个不同独立会话，设计人不得自证或预审己案，参与过实现的会话不得再审同一任务。
 
-每次降级派单前向用户披露原因、风险、额度池、来源、证据时间、过期或重置时间以及会话和模型。用 `--disclosure "<披露内容>"` 传入[对应检查点](skills/paseo-engineering/SKILL.md#dispatch-policy)，写进台账和最终报告。重试或条件变化时重新核验，额度恢复后回归跨族。
-
-独立安装用 `python3 -B scripts/install.py --lang zh-CN --dry-run` 预览，去掉 `--dry-run` 应用，再执行 `python3 -B scripts/install.py --lang zh-CN --check` 自检。各步保持相同语言和目录参数。Fleet 用户先在主控机预览并应用经审查的共享包。安装器保留 Fleet 管理的技能和角色。若还使用工程提示块，运行 `python3 -B scripts/install.py --lang zh-CN --prompt-only` 后执行 `--check`。在 Fleet 另行核对共享提示和个人覆盖，确保两处版本兼容。如已延迟重载，执行 `paseo reload` 并新建会话验证。支持恢复的 Codex 会话可在空闲后执行 `paseo agent reload <id>`，下一轮核对新规则。带 v1 派单标记的台账重新核验后可接续，无标记的旧台账不自动取得例外。回滚时通过原渠道应用保存的旧版本，只按备份恢复未被后来改动的受影响配置，重载并复查。不要直接修改版本化发布目录。
+独立安装用 `python3 -B scripts/install.py --lang zh-CN --dry-run` 预览，去掉 `--dry-run` 应用，再执行 `python3 -B scripts/install.py --lang zh-CN --check` 自检。各步保持相同语言和目录参数。Fleet 用户先在主控机预览并应用经审查的共享包。安装器保留 Fleet 管理的技能和角色。若还使用工程提示块，运行 `python3 -B scripts/install.py --lang zh-CN --prompt-only` 后执行 `--check`。在 Fleet 另行核对共享提示和个人覆盖，确保两处版本兼容。如已延迟重载，执行 `paseo reload` 并新建会话验证。支持恢复的 Codex 会话可在空闲后执行 `paseo agent reload <id>`，下一轮核对新规则。回滚时通过原渠道应用保存的旧版本，只按备份恢复未被后来改动的受影响配置，重载并复查。不要直接修改版本化发布目录。
 
 ---
 

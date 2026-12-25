@@ -145,6 +145,22 @@
       "expectedProperty": "CheckoutProtected"
     },
     {
+      "label": "ReviewBrokenIndependent",
+      "spec": "tests/specs/Review.tla",
+      "config": "tests/specs/ReviewBrokenIndependent.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "IndependentSessions"
+    },
+    {
+      "label": "ReviewBrokenExhaustedOpen",
+      "spec": "tests/specs/Review.tla",
+      "config": "tests/specs/ReviewBrokenExhaustedOpen.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "NoExhaustedOpen"
+    },
+    {
       "label": "ReviewBrokenRisk",
       "spec": "tests/specs/Review.tla",
       "config": "tests/specs/ReviewBrokenRisk.cfg",
@@ -153,44 +169,20 @@
       "expectedProperty": "RiskBound"
     },
     {
-      "label": "ReviewBrokenEvidence",
+      "label": "ReviewBrokenDualGate",
       "spec": "tests/specs/Review.tla",
-      "config": "tests/specs/ReviewBrokenEvidence.cfg",
+      "config": "tests/specs/ReviewBrokenDualGate.cfg",
       "expectedExitCode": 12,
       "expectedStatus": "invariant",
-      "expectedProperty": "FreshEvidence"
+      "expectedProperty": "DualReviewGate"
     },
     {
-      "label": "ReviewBrokenCache",
+      "label": "ReviewBrokenReopen",
       "spec": "tests/specs/Review.tla",
-      "config": "tests/specs/ReviewBrokenCache.cfg",
+      "config": "tests/specs/ReviewBrokenReopen.cfg",
       "expectedExitCode": 12,
       "expectedStatus": "invariant",
-      "expectedProperty": "Refreshed"
-    },
-    {
-      "label": "ReviewBrokenIdentity",
-      "spec": "tests/specs/Review.tla",
-      "config": "tests/specs/ReviewBrokenIdentity.cfg",
-      "expectedExitCode": 12,
-      "expectedStatus": "invariant",
-      "expectedProperty": "Independent"
-    },
-    {
-      "label": "ReviewBrokenRenewal",
-      "spec": "tests/specs/Review.tla",
-      "config": "tests/specs/ReviewBrokenRenewal.cfg",
-      "expectedExitCode": 12,
-      "expectedStatus": "invariant",
-      "expectedProperty": "Rechecked"
-    },
-    {
-      "label": "ReviewBrokenApproval",
-      "spec": "tests/specs/Review.tla",
-      "config": "tests/specs/ReviewBrokenApproval.cfg",
-      "expectedExitCode": 12,
-      "expectedStatus": "invariant",
-      "expectedProperty": "Approved"
+      "expectedProperty": "ReopenClearsApproval"
     },
     {
       "label": "QuotaBrokenHit",
@@ -344,27 +336,42 @@
       ]
     },
     {
-      "label": "Review recovery on a pinned commit",
+      "label": "Review Gear 2 ordinary risk with reopen and mid-turn depletion",
       "spec": "tests/specs/Review.tla",
       "config": "tests/specs/Review.cfg",
-      "producerCmd": "python -B tests/trace_review.py",
+      "producerCmd": "python -B tests/trace_review.py ordinary",
       "requiredActions": [
         "Open",
+        "AddLens",
+        "Deplete",
         "Pass",
-        "Recover",
         "Reopen",
         "Merge"
       ]
     },
     {
-      "label": "High-risk review recovery on a pinned commit",
+      "label": "Review Gear 2 high risk with reopen and mid-turn depletion",
       "spec": "tests/specs/Review.tla",
       "config": "tests/specs/Review.cfg",
       "producerCmd": "python -B tests/trace_review.py high",
       "requiredActions": [
         "Open",
+        "AddLens",
+        "Deplete",
         "Pass",
-        "Recover",
+        "Reopen",
+        "Merge"
+      ]
+    },
+    {
+      "label": "Review Gear 1 single-lens with reopen and mid-turn depletion",
+      "spec": "tests/specs/Review.tla",
+      "config": "tests/specs/Review.cfg",
+      "producerCmd": "python -B tests/trace_review.py gear1",
+      "requiredActions": [
+        "Open",
+        "Deplete",
+        "Pass",
         "Reopen",
         "Merge"
       ]

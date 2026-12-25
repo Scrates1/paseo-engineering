@@ -1,39 +1,90 @@
 ---- MODULE Review ----
-\* A single production head, for either remaining family. A successful observation
-\* is tied to the current dispatch. After recovery a new independent review is needed.
-CONSTANTS BrokenRisk, BrokenEvidence, BrokenIdentity, BrokenRenewal, BrokenApproval, BrokenCache
-VARIABLES stage, risk, separate, proof, same, recovered, disclosed, refreshed
-vars == <<stage, risk, separate, proof, same, recovered, disclosed, refreshed>>
-Init == /\ stage = 0 /\ refreshed = FALSE /\ risk \in {"unknown", "ordinary", "high"} /\ separate \in BOOLEAN
-        /\ proof \in BOOLEAN /\ same \in BOOLEAN /\ recovered = FALSE /\ disclosed \in BOOLEAN
-TypeOK == /\ refreshed \in BOOLEAN
-          /\ stage \in {0,1,2,3,4} /\ risk \in {"unknown", "ordinary", "high"} /\ separate \in BOOLEAN
-          /\ proof \in BOOLEAN /\ same \in BOOLEAN /\ recovered \in BOOLEAN /\ disclosed \in BOOLEAN
-Classified == risk \in {"ordinary", "high"}
-RiskBound == stage /= 0 /\ same => Classified
-FreshEvidence == stage /= 0 /\ same => proof /\ disclosed
-Refreshed == stage /= 0 /\ same => refreshed
-\* A fresh observation belongs to this action only. A cached positive cannot replace it.
-ReadUsage == /\ refreshed' \in BOOLEAN /\ (same => refreshed' \/ BrokenCache)
-Independent == stage /= 0 => separate
-Rechecked == stage = 4 /\ same => ~recovered
-Approved == stage /= 3
+\* Role-free review state machine: session independence, non-exhausted open,
+\* classified risk reason, dual-lens completion, mid-turn pool depletion (C8),
+\* and bounded reopen clearing prior approval.
+CONSTANTS BrokenIndependent, BrokenExhaustedOpen, BrokenRisk, BrokenDualGate, BrokenReopen
+VARIABLES stage, risk, reason, separate, pool, opened_ok, dual, lenses, approved, reopened
+vars == <<stage, risk, reason, separate, pool, opened_ok, dual, lenses, approved, reopened>>
 
-Open == /\ stage = 0 /\ (separate \/ BrokenIdentity)
-        /\ (~same \/ ((Classified \/ BrokenRisk) /\ ((proof /\ disclosed) \/ BrokenEvidence) /\ ~recovered))
-        /\ ReadUsage /\ stage' = 1 /\ UNCHANGED <<risk, separate, proof, same, recovered, disclosed>>
-Pass == /\ stage = 1 /\ (~same \/ ~recovered)
-        /\ ReadUsage /\ stage' = 2 /\ UNCHANGED <<risk, separate, proof, same, recovered, disclosed>>
-Recover == /\ same /\ ~recovered /\ stage \in {1,2}
-           /\ ReadUsage /\ recovered' = TRUE /\ UNCHANGED <<stage, risk, separate, proof, same, disclosed>>
-Reopen == /\ recovered /\ same /\ stage \in {1,2}
-          /\ refreshed' = FALSE /\ same' = FALSE /\ stage' = 0 /\ UNCHANGED <<risk, separate, proof, recovered, disclosed>>
-Merge == /\ (stage = 2 \/ (stage = 1 /\ BrokenApproval)) /\ (~same \/ ~recovered \/ BrokenRenewal)
-         /\ ReadUsage
-         /\ stage' = IF stage = 2 THEN 4 ELSE 3
-         /\ UNCHANGED <<risk, separate, proof, same, recovered, disclosed>>
-Waiting == stage = 0 /\ (~separate \/ (same /\ (~Classified \/ ~proof \/ ~disclosed)))
-Next == Open \/ Pass \/ Recover \/ Reopen \/ Merge \/ ((Waiting \/ stage = 4) /\ UNCHANGED vars)
+Init == /\ stage = 0
+        /\ risk \in {"unknown", "ordinary", "high"}
+        /\ reason \in BOOLEAN
+        /\ separate \in BOOLEAN
+        /\ pool \in {"available", "unknown", "exhausted"}
+        /\ opened_ok = FALSE
+        /\ dual \in BOOLEAN
+        /\ lenses = 0
+        /\ approved = FALSE
+        /\ reopened = FALSE
+
+TypeOK == /\ stage \in {0, 1, 2, 4}
+          /\ risk \in {"unknown", "ordinary", "high"}
+          /\ reason \in BOOLEAN
+          /\ separate \in BOOLEAN
+          /\ pool \in {"available", "unknown", "exhausted"}
+          /\ opened_ok \in BOOLEAN
+          /\ dual \in BOOLEAN
+          /\ lenses \in {0, 1, 2}
+          /\ approved \in BOOLEAN
+          /\ reopened \in BOOLEAN
+
+RiskValid == (risk \in {"ordinary", "high"}) => reason
+LensesReady == (~dual /\ lenses = 1) \/ (dual /\ lenses = 2)
+
+IndependentSessions == stage /= 0 => separate
+NoExhaustedOpen == stage /= 0 => opened_ok
+RiskBound == (stage /= 0 /\ risk \in {"ordinary", "high"}) => reason
+DualReviewGate == stage = 4 => (approved /\ LensesReady)
+ReopenClearsApproval == stage = 0 => (lenses = 0 /\ ~approved /\ ~opened_ok)
+
+Open == /\ stage = 0
+        /\ (separate \/ BrokenIndependent)
+        /\ (pool # "exhausted" \/ BrokenExhaustedOpen)
+        /\ (RiskValid \/ BrokenRisk)
+        /\ stage' = 1
+        /\ opened_ok' = (pool # "exhausted")
+        /\ lenses' = 1
+        /\ approved' = FALSE
+        /\ UNCHANGED <<risk, reason, separate, pool, dual, reopened>>
+
+AddLens == /\ stage = 1
+           /\ dual
+           /\ lenses = 1
+           /\ separate
+           /\ pool # "exhausted"
+           /\ lenses' = 2
+           /\ UNCHANGED <<stage, risk, reason, separate, pool, opened_ok, dual, approved, reopened>>
+
+Deplete == /\ stage \in {1, 2}
+           /\ pool # "exhausted"
+           /\ (~dual \/ lenses = 2)
+           /\ pool' = "exhausted"
+           /\ UNCHANGED <<stage, risk, reason, separate, opened_ok, dual, lenses, approved, reopened>>
+
+Pass == /\ stage = 1
+        /\ LensesReady
+        /\ stage' = 2
+        /\ approved' = TRUE
+        /\ UNCHANGED <<risk, reason, separate, pool, opened_ok, dual, lenses, reopened>>
+
+Reopen == /\ stage \in {1, 2}
+          /\ ~reopened
+          /\ pool # "exhausted"
+          /\ reopened' = TRUE
+          /\ stage' = 0
+          /\ lenses' = 0
+          /\ opened_ok' = FALSE
+          /\ approved' = IF BrokenReopen THEN approved ELSE FALSE
+          /\ UNCHANGED <<risk, reason, separate, pool, dual>>
+
+Merge == /\ ((stage = 2 /\ approved /\ LensesReady) \/ (BrokenDualGate /\ stage = 1 /\ dual /\ lenses = 1))
+         /\ stage' = 4
+         /\ UNCHANGED <<risk, reason, separate, pool, opened_ok, dual, lenses, approved, reopened>>
+
+Waiting == stage = 0 /\ (~separate \/ pool = "exhausted" \/ ~RiskValid)
+Terminal == (stage = 4 \/ Waiting) /\ UNCHANGED vars
+
+Next == Open \/ AddLens \/ Deplete \/ Pass \/ Reopen \/ Merge \/ Terminal
 Spec == Init /\ [][Next]_vars
 LiveSpec == Spec /\ WF_vars(Next)
 EligibleCompletes == (stage = 1) ~> (stage = 4)

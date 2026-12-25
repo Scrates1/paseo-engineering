@@ -496,3 +496,49 @@ assert flow.device_read(d, SimpleNamespace(read=read), [KEY], refresh=False)[KEY
         output = [job.communicate(timeout=20)[0] for job in jobs]
         self.assertTrue(all(job.returncode == 0 for job in jobs))
         self.assertEqual(output.count(b"read\n"), 1)
+
+    def test_dynamic_providers_claude_credentials_and_63_pool_cap(self):
+        # Claude monitors CLAUDE_CONFIG_DIR/.credentials.json, never ~/.claude.json.
+        claude_dir = self.home / "claude-cfg"
+        claude_dir.mkdir()
+        with patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(claude_dir)):
+            k1 = cache.device_key(self.home, "claude")
+            flow.write_private(self.home / ".claude.json", "ui-state")
+            self.assertEqual(cache.device_key(self.home, "claude"), k1)
+            flow.write_private(claude_dir / ".credentials.json", "token")
+            self.assertNotEqual(cache.device_key(self.home, "claude"), k1)
+        # Dynamic source (copilot) has modified=0 so fresh 0% reports are never false-rejected.
+        flow.write_private(self.home / "server-id", "srv-1")
+        _, copilot_mod = cache.device_key(self.home, "copilot")
+        self.assertEqual(copilot_mod, 0)
+        stamp = self.time.isoformat()
+        reset = (self.time + timedelta(hours=2)).isoformat()
+        copilot_entry = dict(sourceId="copilot", id="copilot:local", fetchedAt=stamp, successfulAt=stamp,
+                             report=dict(status="available", windows=[
+                                 dict(id="premium_interactions", remainingPct=0, resetsAt=reset)]))
+        self.reply = [copilot_entry]
+        self.assertEqual(self.query(routes=[("copilot", "copilot")])[("copilot", "copilot")]["state"], "exhausted")
+        # 63-pool cap: active routes admitted ahead of 70 synthetic daemon spam entries.
+        spam = [dict(sourceId=f"p{i:02d}", id=f"p{i:02d}:local", fetchedAt=stamp, successfulAt=stamp,
+                     report=dict(status="available", windows=[dict(id="weekly", remainingPct=50, resetsAt=reset)]))
+                for i in range(70)]
+        z_route = dict(sourceId="zroute", id="zroute:local", fetchedAt=stamp, successfulAt=stamp,
+                       report=dict(status="available", windows=[dict(id="weekly", remainingPct=0, resetsAt=reset)]))
+        self.reply = spam + [z_route]
+        fresh_home = self.home / "cap-test"
+        fresh_home.mkdir()
+        with patch.dict(os.environ, PASEO_HOME=str(fresh_home)):
+            dev = cache.Device(fresh_home, flow.evidence)
+            # Read-only view/due on unrecorded sources must not consume cap slots.
+            self.assertEqual(dev.view("unknown_src", "unknown_src", self.time)["state"], "unknown")
+            self.assertFalse(dev.due("deepseek", "deepseek", self.time))
+            self.assertEqual(dev.view("deepseek", "deepseek", self.time)["state"], "unknown")
+            self.assertEqual(dev.update("deepseek", []), {})
+            with self.assertRaises(ValueError):
+                dev.identify({}, dict(sourceId="deepseek", id="ds:1", fetchedAt=stamp, successfulAt=stamp),
+                             started=None, expected=None, at=self.time)
+            flow.device_read(dev, self, [("zroute", "zroute")], refresh=True)
+            pub = dev.public()
+            self.assertEqual(len(pub["pools"]), cache.MAX_CACHE_POOLS)
+            self.assertTrue(any(r["source"] == "zroute" and r["state"] == "exhausted" for r in pub["pools"]))
+            self.assertNotIn("deepseek", dev.records)

@@ -55,12 +55,23 @@ elif args == ["provider", "ls", "--json"]:
             provider["defaultMode"] = state["defaultMode"]
 elif args[:2] == ["provider", "models"]:
     assert args[3:] == ["--json"]
-    result = [{"id": m} for m in {"codex": ["gpt-6.1-sol", "gpt-6.2-astra"],
-                                  "gemini": ["auto", "gemini-3.8-flash"], "deepseek": ["deepseek-flash"],
-                                  "antigravity": ["gemini-4-neon", "gemini-4-carbon"]}[args[2]]]
+    default_models = {
+        "codex": ["gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.3-astra"],
+        "gemini": ["auto", "gemini-3.8-flash"],
+        "deepseek": ["deepseek-flash"],
+        "claude": ["claude-opus-4-8[1m]", "claude-sonnet-4-6"],
+        "copilot": ["gpt-5.2", "claude-sonnet-4-6"],
+        "openrouter": ["anthropic/claude-3.7-sonnet", "deepseek-ai/DeepSeek-V3", "mistralai/mistral-large"],
+        "opencode": ["anthropic/claude-sonnet-4", "deepseek-v4"],
+        "custom-opencode": ["custom-coder-v1"],
+        "antigravity": ["gemini-4-neon", "gemini-4-carbon", "claude-opus-5-5", "gpt-6.3-astra"],
+    }
+    catalog = state.get("models", default_models)
+    raw_models = catalog.get(args[2], [])
+    result = [dict(m) if isinstance(m, dict) else {"id": m} for m in raw_models]
     if "thinking" in state:
         for model in result:
-            model["thinkingOptionIds"] = state["thinking"]
+            model.setdefault("thinkingOptionIds", state["thinking"])
 elif args == ["daemon", "config", "get", "daemon.agentProfiles", "--json"]:
     profiles = [dict(id=f"paseo_eng_{role}_{suffix}", provider=source, model=leaf)
                 for suffix, source, leaf, roles in (
@@ -88,7 +99,7 @@ elif args[0] == "inspect":
                   Cwd=row["cwd"], UpdatedAt=row["updatedAt"], ArchivedAt=row["archivedAt"],
                   Status=row.get("status"), PendingPermissions=[])
     if "provider" in row:
-        result["Provider"], result["Model"] = row["provider"].split("/")
+        result["Provider"], result["Model"] = row["provider"].split("/", 1)
     result.update(state.get("detail", {}))
 elif args[0] == "archive":
     assert args[2:] == ["--json"]

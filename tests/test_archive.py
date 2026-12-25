@@ -67,8 +67,8 @@ class ArchiveFixture(test_flow.FlowTestBase):
         return self.home / "agents" / "fixture" / (row["id"] + ".json")
 
     def metadata(self, row, session):
-        provider, model = row["provider"].split("/")
-        metadata = dict(threadId=session)
+        provider, model = row["provider"].split("/", 1)
+        metadata = dict(threadId=session) if provider == "codex" else {}
         if provider == "antigravity":
             wrapped = {"version": 1, "data": {"sessionId": session}}
             metadata = dict(pluginProviderPersistence=wrapped)

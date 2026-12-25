@@ -39,7 +39,18 @@ def synthetic_actors(flow):
             raise flow.FlowError(str(exc)) from exc
         return dict(agent_id=agent_id, session=agent_id, model=model, family=family)
 
-    live = {"openai": {"state": "available", "providers": ["codex", "openai"]},
-            "google": {"state": "available", "providers": ["antigravity", "gemini", "google"]}}
-    with patch.object(flow, "participant", identify), patch.object(flow, "quota_snapshot", return_value=live):
+    def verify_route(client, full):
+        group = flow.evidence.family(full)
+        provider, leaf = full.split("/", 1)
+        return provider, leaf, group, {"id": leaf}
+
+    live = {"pools": [
+        {"source": "codex", "pool": "codex", "state": "available"},
+        {"source": "antigravity", "pool": "gemini", "state": "available"},
+        {"source": "antigravity", "pool": "3p", "state": "available"},
+    ]}
+    with patch.object(flow, "participant", identify), \
+            patch.object(flow, "quota_snapshot", return_value=live), \
+            patch.object(flow, "dispatch_client", return_value=object()), \
+            patch.object(flow.evidence, "verified_model", verify_route):
         yield

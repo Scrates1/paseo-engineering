@@ -1,74 +1,121 @@
-"""Replay quota recovery between actual approval and integration in a disposable ledger."""
+"""Replay role-free Gear 1 and Gear 2 review lifecycles with reopen and mid-turn pool depletion."""
 import io
 import json
 import os
 import sys
 from pathlib import Path
 
-from test_review_policy import DISCLOSED, HIGH_DISCLOSED, REVIEWER, ReviewFixture, flow
+from test_review_policy import ReviewFixture, WORKER, flow
 
 
-def drive(t, output, risk):
-    notice = HIGH_DISCLOSED if risk == "high" else DISCLOSED
-    sid, reviewer, model = t.gear1(risk=risk)
-    head = t.git(t.wt(sid), "rev-parse", "HEAD")
-    initial = t.ledger()
+def _pool_state(quota, model):
+    source = model.split("/", 1)[0]
+    group = flow.evidence.family(model)
+    pool = flow.evidence.pool_for(source, group)
+    for row in quota.get("pools", ()):
+        if row.get("source") == source and row.get("pool") == pool:
+            return row.get("state", "unknown")
+    return "unknown"
+
+
+def _setup_slice(t, *, gear, risk):
+    t.begin(gear=gear, risk=risk)
+    t.usage(50, 50)
+    if gear == "2":
+        author, opponent = t.prepare_design(author_model=WORKER, opponent_model=WORKER)
+        t.finish(author)
+        t.finish(opponent)
+        t.command("align", "--slices", "fix", "--verify-cmd", t.success, "--auto-authorized")
+        t.pre_review(model=WORKER, worker=WORKER)
+    t.command("isolate", "--slice", "fix", "--branch", "fix", "--backend", "git")
+    worker = t.registered("Worker", WORKER)
+    t.command("assign-worker", "--slice", "fix", "--model", WORKER, "--agent-id", worker)
+    t.commit(t.wt("fix"), "change", "ready")
+    return "fix", t.git(t.wt("fix"), "rev-parse", "HEAD")
+
+
+def drive(t, output, mode):
+    dual = mode != "gear1"
+    risk = "high" if mode == "high" else "ordinary"
+    sid, head = _setup_slice(t, gear="2" if dual else "1", risk=risk)
+    ledger = t.ledger()
     owner = t.slice(sid)["worker_identity"]
-    evidence = initial["degradations"][-1]
-    pool = evidence["exhausted"]
-    cursor = len(t.calls("usage"))
-    t.command(*t.enter_args(reviewer, model), *notice)
-    approved_actor = t.slice(sid)["review_identities"]["default"]
-    receipt = t.ledger()["degradations"][-1]
-    t.assertEqual(receipt["risk"]["level"], risk)
-    state = dict(stage=0, risk=initial["risk"]["level"],
-                 separate=owner["session"] != approved_actor["session"],
-                 same=owner["family"] == approved_actor["family"],
-                 proof=evidence["quota"][pool]["state"] == "exhausted",
-                 recovered=False, disclosed=bool(receipt["disclosure"]), refreshed=False)
+    rev_a = t.registered("Reviewer", WORKER)
+    rev_b = t.registered("Reviewer", WORKER) if dual else None
+    quota = flow.quota_snapshot(flow.Ctx(t.run_dir, t.home), ledger, refresh=True)
+    state = dict(
+        stage=0,
+        risk=ledger["risk"]["level"],
+        reason=bool(ledger["risk"]["reason"].strip()),
+        separate=True,
+        pool=_pool_state(quota, WORKER),
+        opened_ok=False,
+        dual=dual,
+        lenses=0,
+        approved=False,
+        reopened=False,
+    )
     print(json.dumps({"state": state}), file=output)
 
-    def observe(action):
-        nonlocal cursor
-        reads = t.calls("usage")
-        batch = reads[cursor:]
-        cursor = len(reads)
-        if action == "Reopen":
-            t.assertFalse(batch)
-        else:
-            expected = [["usage", "--refresh", "--json"]] if state["same"] else []
-            t.assertEqual(batch, expected)
-        state["refreshed"] = ["usage", "--refresh", "--json"] in batch
+    def emit(action, *, pool_override=None):
         sl = t.slice(sid)
-        state["stage"] = {"IMPLEMENTING": 0, "IN_REVIEW": 1, "REVIEW_PASSED": 2, "INTEGRATED": 4}[sl["state"]]
-        if sl["state"] == "IN_REVIEW":
-            person = sl["review_identities"]["default"]
-            state.update(separate=person["session"] != owner["session"], same=person["family"] == owner["family"])
-        if sl["state"] == "IMPLEMENTING":
+        stage_map = {"IMPLEMENTING": 0, "IN_REVIEW": 1, "REVIEW_PASSED": 2, "INTEGRATED": 4}
+        state["stage"] = stage_map[sl["state"]]
+        lenses = sl.get("review_identities", {})
+        sessions = {p["session"] for p in lenses.values()}
+        state["separate"] = owner["session"] not in sessions and len(sessions) == len(lenses)
+        state["lenses"] = len(lenses)
+        state["approved"] = sl["approved_head_sha"] == head
+        if action == "Open":
+            state["opened_ok"] = state["pool"] != "exhausted"
+        elif action == "Reopen":
+            state["reopened"] = True
+            state["opened_ok"] = False
             t.assertFalse(sl["approved_head_sha"] or sl["lens_passes"])
-            state["same"] = False
-        if sl["state"] in ("REVIEW_PASSED", "INTEGRATED"):
-            t.assertEqual(sl["approved_head_sha"], head)
+        if pool_override is not None:
+            state["pool"] = pool_override
         print(json.dumps({"action": action, "state": state}), file=output)
 
-    observe("Open")
-    t.passed()
-    observe("Pass")
-    t.usage(50, 50)
-    t.refused("integrate", "--slice", sid)
-    reports = json.loads(t.data.read_bytes())["reports"]
-    state["recovered"] = all(r["report"]["windows"][0]["remainingPct"] > 0 for r in reports)
-    observe("Recover")
-    t.command("reopen-review", "--slice", sid, "--reason", "pool recovered")
-    observe("Reopen")
-    other = t.registered("Reviewer", REVIEWER)
-    t.command(*t.enter_args(other, REVIEWER))
-    observe("Open")
-    t.passed()
-    observe("Pass")
+    if dual:
+        t.command(*t.enter_args(rev_a, WORKER, lens="A"))
+        emit("Open")
+        t.command(*t.enter_args(rev_b, WORKER, lens="B"))
+        emit("AddLens")
+        t.passed("A")
+        t.passed("B")
+        emit("Pass")
+        t.command("reopen-review", "--slice", sid, "--reason", "second pass")
+        emit("Reopen")
+        t.command(*t.enter_args(rev_a, WORKER, lens="A"))
+        emit("Open")
+        t.command(*t.enter_args(rev_b, WORKER, lens="B"))
+        emit("AddLens")
+        t.usage(0, 0)
+        depleted = flow.quota_snapshot(flow.Ctx(t.run_dir, t.home), t.ledger(), refresh=True)
+        t.assertEqual(_pool_state(depleted, WORKER), "exhausted")
+        emit("Deplete", pool_override="exhausted")
+        t.passed("A")
+        t.passed("B")
+        emit("Pass")
+    else:
+        t.command(*t.enter_args(rev_a, WORKER))
+        emit("Open")
+        t.passed()
+        emit("Pass")
+        t.command("reopen-review", "--slice", sid, "--reason", "second pass")
+        emit("Reopen")
+        t.command(*t.enter_args(rev_a, WORKER))
+        emit("Open")
+        t.usage(0, 0)
+        depleted = flow.quota_snapshot(flow.Ctx(t.run_dir, t.home), t.ledger(), refresh=True)
+        t.assertEqual(_pool_state(depleted, WORKER), "exhausted")
+        emit("Deplete", pool_override="exhausted")
+        t.passed()
+        emit("Pass")
+
     t.command("integrate", "--slice", sid)
     t.assertEqual(t.git(t.repo, "rev-parse", "HEAD"), head)
-    observe("Merge")
+    emit("Merge")
     t.command("verify-integration", "--cmd", t.success)
     t.assertEqual(t.ledger()["state"], "COMPLETED")
 

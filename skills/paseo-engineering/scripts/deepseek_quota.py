@@ -186,3 +186,22 @@ class Balance:
         except (OSError, ValueError, KeyError, OverflowError, RuntimeError):
             pass
         return empty
+
+    def dispatch_view(self):
+        view = self.view()
+        if view is None or view["state"] != "unknown":
+            return view
+        try:
+            binding = self.current()
+            if binding is None:
+                return view
+            row = self.load(binding)
+            if not row or binding != self.current():
+                return view
+            if row.get("cooldown") is True:
+                checked = self.cache.utc(self.device.ev._utc(row["checked"]))
+                return dict(source="deepseek", pool="deepseek", state="exhausted",
+                            fetchedAt=checked, expiresAt=None)
+        except (OSError, ValueError, KeyError, TypeError, OverflowError, RuntimeError):
+            return view
+        return view

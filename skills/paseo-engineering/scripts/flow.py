@@ -34,6 +34,7 @@ import sys
 import tempfile
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 # flow.py is also loaded directly by file path, outside a package.
@@ -86,19 +87,6 @@ DAEMON_DOWN_RE = re.compile(
     r"is the daemon running",
     re.IGNORECASE,
 )
-
-# Providers that only ever serve a single model family. Multi-family routers (e.g. antigravity,
-# opencode, copilot) are deliberately absent so distinct models are never grouped by router name.
-SINGLE_FAMILY_PROVIDERS = {
-    "claude": "anthropic",
-    "anthropic": "anthropic",
-    "codex": "openai",
-    "openai": "openai",
-    "gemini": "google",
-    "google": "google",
-    "deepseek": "deepseek",
-    "qwen": "qwen",
-}
 
 
 class FlowError(Exception):
@@ -306,37 +294,16 @@ def normalize_family(raw: Optional[str]) -> str:
         parts = [seg.strip() for seg in spec.split("/")]
         if any(not seg for seg in parts):
             raise FlowError(f"invalid model spec {raw!r}")
-        name = "/".join(parts[1:])
-        leaf = parts[-1]
-        segments = parts[:-1]
+        provider, leaf = parts[0], "/".join(parts[1:])
     else:
-        name, leaf, segments = spec, spec, []
-    if (
-        "claude" in name
-        or leaf.startswith("claude-")
-        or (any(seg in ("claude", "anthropic") for seg in segments) and any(t in leaf for t in ("opus", "sonnet", "haiku")))
-    ):
-        return "anthropic"
-    if (
-        any(s.startswith(("gpt-", "chatgpt", "codex", "o1", "o3", "o4")) for s in (name, leaf))
-        or "gpt-" in name
-        or "chatgpt" in name
-        or "codex" in name
-    ):
-        return "openai"
-    if "gemini" in name or "gemma" in name:
-        return "google"
-    if "deepseek" in name:
-        return "deepseek"
-    if "qwen" in name:
-        return "qwen"
-    for seg in reversed(segments):
-        if seg in SINGLE_FAMILY_PROVIDERS:
-            return SINGLE_FAMILY_PROVIDERS[seg]
-    head = re.split(r"[-:]", leaf, maxsplit=1)[0]
-    if not head:
+        provider, leaf = "", spec
+    tail = leaf.rsplit("/", 1)[-1]
+    if not re.split(r"[-:@\[]", tail, maxsplit=1)[0].strip("._"):
         raise FlowError(f"invalid model spec {raw!r}")
-    return f"other:{head}"
+    try:
+        return evidence._classify_family(provider, leaf)
+    except ValueError as exc:
+        raise FlowError(f"invalid model spec {raw!r}") from exc
 
 
 # --------------------------------------------------------------------------------------------
@@ -849,129 +816,82 @@ def device_read(device, client, routes, *, refresh):
         return rows
 
 
+def _check_risk(st: Dict[str, Any]) -> None:
+    if "risk" not in st:
+        return
+    risk = st["risk"]
+    if not isinstance(risk, dict) or risk.get("level") not in ("unknown", "ordinary", "high"):
+        raise FlowError("invalid risk classification in ledger")
+    if risk["level"] in ("ordinary", "high"):
+        reason = risk.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            raise FlowError("classified risk requires a non-empty reason")
+
+
 def quota_snapshot(ctx, st, *, refresh=False):
     """Share a forced observation only within one ledger transition."""
     if hasattr(ctx, "quota") and (not refresh or getattr(ctx, "refreshed", False)):
         return ctx.quota
     try:
         client = dispatch_client(ctx, st)
-        groups = evidence._routes(evidence._catalog(client))
-        routes = {group: [(s, prefix.rstrip("-") or s) for s, prefix in items] for group, items in groups.items()}
+        providers = evidence.active_providers(client)
+        routes = []
+        for source in sorted(providers):
+            if not quota_cache.is_cache_source(source):
+                continue
+            for pool in quota_cache.pools(source):
+                routes.append((source, pool))
         device = quota_cache.Device(getattr(ctx, "paseo_home", None), evidence)
-        rows = device_read(device, client, sum(routes.values(), []), refresh=refresh)
-        if refresh and not rows:
-            raise FlowError("no fresh quota evidence")
-        ctx.quota = {group: evidence.summarize([rows.get(key, quota_cache.unknown(*key)) for key in keys])
-                     for group, keys in routes.items()}
+        device_read(device, client, routes, refresh=refresh)
+        at = quota_cache.now()
+        pools = [device.view(s, p, at) for s, p in sorted(set(routes))]
+        ds_host = SimpleNamespace(quota_cache=quota_cache, write_private=write_private,
+                                  fcntl=fcntl, ledger_lock=ledger_lock)
+        ds_row = _load_helper("deepseek_quota").Balance(ds_host, device).dispatch_view()
+        if ds_row is not None:
+            pools.append(ds_row)
+        ctx.quota = {"pools": pools}
         ctx.refreshed = refresh
         return ctx.quota
     except (ValueError, TypeError, KeyError, AttributeError, OSError, OverflowError, agent_archive.Hold) as exc:
         raise FlowError("cannot establish local quota state") from exc
 
 
-def policy_enabled():
-    try:
-        policy = evidence.policy()
-    except (OSError, ValueError):
-        return False
-    return policy["quota_fallback"] is True
-
-
-def fallback_eligible(st):
-    """A v1 binding identifies a tracked task. Only the current policy can grant a new decision."""
-    marker = st.get("dispatch_policy")
-    risk = st.get("risk")
-    return (type(marker) is int and marker in (1, evidence.POLICY_VERSION)
-            and bool(st.get("task_token")) and st.get("review_policy") == "2+2" and not st.get("overrides")
-            and isinstance(risk, dict) and risk.get("level") in ("ordinary", "high")
-            and isinstance(risk.get("reason"), str) and bool(risk["reason"].strip()) and policy_enabled())
-
-
 def pool_exhausted(quota, person):
-    route = person["model"].split("/", 1)[0]
-    group = quota.get(person["family"], {})
-    return group.get("state") == "exhausted" or any(
-        p["source"] == route and p["state"] == "exhausted" for p in group.get("pools", [])
+    source = person["model"].split("/", 1)[0]
+    pool = evidence.pool_for(source, person["family"])
+    return any(
+        isinstance(r, dict) and r.get("source") == source and r.get("pool") == pool and r.get("state") == "exhausted"
+        for r in quota.get("pools", ())
     )
 
 
-def role_projection(ctx, st, quota, family, opposite, *, required, redteam):
-    # Even a fully exhausted family proves nothing about which models were
-    # selected on the remaining side. Ordinary cross-family work stays cheap.
-    full = quota.get(opposite, {}).get("state") == "exhausted"
-    # A sole configured Reviewer can also use a depleted sibling of the Worker's pool.
-    if not full and not any(p["state"] == "exhausted" for g in quota.values() for p in g.get("pools", [])):
-        return None
-    try:
-        proof = evidence.role_eligibility(dispatch_client(ctx, st), quota, family, opposite, redteam=redteam)
-        if proof and not getattr(ctx, "refreshed", False):
-            raise FlowError("role-based fallback requires fresh quota evidence and --disclosure")
-        return proof
-    except evidence.NoEligiblePair as exc:
-        raise FlowError(str(exc)) from None
-    except (agent_archive.Hold, ValueError, KeyError, TypeError, AttributeError):
-        if required or full:
-            raise FlowError("cannot establish eligible role pools") from None
-        return None  # Missing profiles alone cannot disqualify ordinary cross-family work.
-
-
-def match_roles(client, eligibility, candidates, counterparts, role):
-    options = getattr(client, "_runtime_options", {})
-
-    def matches(person, required):
-        return evidence.matches_role(eligibility, required, person["model"], options.get(person.get("agent_id")))
-
-    if not all(matches(p, role) for p in candidates):
-        raise FlowError("fallback candidate does not match the verified role")
-    if role != "redteam":
-        other = "reviewer" if role == "worker" else "worker"
-        if any(p["family"] == candidates[0]["family"] and not matches(p, other) for p in counterparts):
-            raise FlowError("fallback counterpart does not match the verified role")
-
-
-def authorize(ctx, st, a, candidates, counterparts, *, worker=False, planned=False, repeat=False):
-    """Fresh evidence per command. A previous decision is an audit receipt, never permission."""
-    actors = {p["family"] for p in candidates}
-    others = {p["family"] for p in counterparts}
-    same = bool(actors.intersection(others))
-    disclosed_worker = worker and a.disclosure is not None
-    quota = quota_snapshot(ctx, st, refresh=same or disclosed_worker)
-    active = candidates + counterparts if planned else candidates
-    if any(pool_exhausted(quota, person) for person in active):
+def authorize(ctx, st, a, candidates, counterparts, *, lens=None):
+    """Enforce session independence, valid risk metadata, and non-exhausted dispatch pools."""
+    _check_risk(st)
+    cand_ids = [p.get("agent_id") for p in candidates]
+    cand_sessions = [p.get("session") for p in candidates]
+    if (not candidates or any(not x for x in cand_ids) or any(not x for x in cand_sessions)
+            or len(set(cand_ids)) != len(candidates) or len(set(cand_sessions)) != len(candidates)):
+        raise FlowError("independent registered sessions required for all participants")
+    other_ids = {p["agent_id"] for p in counterparts if isinstance(p, dict) and p.get("agent_id")}
+    other_sessions = {p["session"] for p in counterparts if isinstance(p, dict) and p.get("session")}
+    if set(cand_ids).intersection(other_ids) or set(cand_sessions).intersection(other_sessions):
+        raise FlowError("independent runtime sessions required; participant cannot review or challenge own work")
+    notice = getattr(a, "disclosure", None)
+    has_notice = isinstance(notice, str) and bool(notice.strip())
+    quota = quota_snapshot(ctx, st, refresh=has_notice)
+    if any(pool_exhausted(quota, person) for person in candidates):
         raise FlowError("dispatch pool exhausted; wait for recovery or use an eligible route")
-    family = candidates[0]["family"]
-    opposite = "openai" if family == "google" else "google"
-    # A worker still needs a future review pair even if pre-review has already finished.
-    eligibility = None
-    if same or worker:
-        role = "worker" if worker else ("redteam" if a.command == "record-redteam" else "reviewer")
-        eligibility = role_projection(ctx, st, quota, family, opposite, required=same or disclosed_worker,
-                                      redteam=role == "redteam")
-        if eligibility:
-            match_roles(dispatch_client(ctx, st), eligibility, candidates, counterparts, role)
-    exhausted = eligibility is not None
-    if disclosed_worker and not exhausted and quota.get(opposite, {}).get("state") != "available":
-        raise FlowError("cannot establish fallback or recovery for the requested worker")
-    if not same and not (worker and exhausted):
-        return False
-    paired = candidates if worker else candidates + counterparts
-    live = quota.get(family, {})
-    if (not fallback_eligible(st) or {p["family"] for p in paired} != {family}
-            or live.get("state") != "available" or not exhausted
-            or any(p["model"].split("/")[0] not in live.get("providers", []) for p in paired)):
-        raise FlowError("HARD GATE #2: heterogeneous review required; choose an independent reviewer "
-                        "from a distinct known model family or wait for fresh quota evidence")
-    if not repeat:
-        text = non_empty(a.disclosure, "--disclosure (prior notice to the user)")
+    if has_notice:
         st.setdefault("degradations", []).append({
             "policy_version": evidence.POLICY_VERSION,
-            "at": now_iso(), "command": a.command, "epoch": st["alignment_epoch"],
-            "slice": getattr(a, "slice", None), "lens": getattr(a, "lens", None),
-            "risk": st["risk"], "exhausted": opposite, "quota": quota, "disclosure": text,
+            "at": now_iso(), "command": getattr(a, "command", ""), "epoch": st.get("alignment_epoch"),
+            "slice": getattr(a, "slice", None), "lens": lens if lens is not None else getattr(a, "lens", None),
+            "risk": st.get("risk"), "quota": quota, "disclosure": notice.strip(),
             "candidates": candidates, "counterparts": counterparts,
-            **({"eligibility": eligibility} if eligibility else {}),
         })
-    return True
+    return False
 
 
 def confirm_actor(ctx, st, person, role, *, sl=None):
@@ -1004,6 +924,7 @@ def check_worker(ctx, st, sl):
 
 
 def check_lenses(ctx, st, sl, a, *, merged=False, newcomer=None):
+    _check_risk(st)
     owners = authors_of(sl) if merged else check_worker(ctx, st, sl)
     lenses = sl.get("review_identities", {})
     expected = set(sl["active_lenses"]) | set(sl["lens_passes"])
@@ -1013,17 +934,23 @@ def check_lenses(ctx, st, sl, a, *, merged=False, newcomer=None):
             raise FlowError("missing signed review of the approved commit")
     if not expected or set(lenses) != expected or len({p["session"] for p in lenses.values()}) != len(expected):
         raise FlowError("require independent registered reviewers for all lenses")
+    owner_sessions = {p["session"] for p in owners}
+    owner_ids = {p["agent_id"] for p in owners}
     for reviewer in lenses.values():
+        if reviewer["session"] in owner_sessions or reviewer["agent_id"] in owner_ids:
+            raise FlowError("independent runtime sessions required; author cannot review own work")
         if merged:
             if st.get("participants", {}).get(reviewer["agent_id"]) != dict(reviewer, role="Reviewer"):
                 raise FlowError("unverifiable merged approval")
         else:
             confirm_actor(ctx, st, reviewer, "Reviewer", sl=sl)
-    if not merged:
-        # Plan the entire set before consulting usage, including already passed
-        # lenses. No lens may approve on an earlier snapshot than its peer.
-        reviewers = list(lenses.values()) + ([newcomer] if newcomer else [])
-        return authorize(ctx, st, a, reviewers, owners, repeat=newcomer is None)
+    if not merged and newcomer is not None:
+        existing = list(lenses.values())
+        if (newcomer["session"] in {p["session"] for p in existing}
+                or newcomer["agent_id"] in {p["agent_id"] for p in existing}):
+            raise FlowError("independent sessions required for distinct review lenses")
+        return authorize(ctx, st, a, [newcomer], owners + existing, lens=getattr(a, "lens", None))
+    return False
 
 
 def cmd_register_agent(ctx, st, a):
@@ -1358,6 +1285,10 @@ def cmd_init(ctx: Ctx, args: argparse.Namespace) -> Dict[str, Any]:
         raise FlowError(f"ledger already exists at {ctx.run_dir}; refusing to reset gates (resume with status)")
     repo_root = resolve_init_repo(ctx.run_dir, args.repo)
     worktree_branches(repo_root, strict=True)
+    try:
+        evidence.policy()
+    except (OSError, ValueError) as exc:
+        raise FlowError(f"invalid review-policy.json: {exc}") from None
     snap = compute_repo_snapshot(repo_root)
     st: Dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -1365,7 +1296,7 @@ def cmd_init(ctx: Ctx, args: argparse.Namespace) -> Dict[str, Any]:
         "task_token": str(uuid.uuid4()),
         "coordinator_id": os.environ.get("PASEO_AGENT_ID"),
         "review_policy": "2+2",
-        "dispatch_policy": evidence.POLICY_VERSION if policy_enabled() else None,
+        "dispatch_policy": evidence.POLICY_VERSION,
         "rejected_heads": [],
         "created_at": now_iso(),
         "repo_root": str(repo_root),
@@ -1569,12 +1500,24 @@ def cmd_record_prereview(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) ->
         raise FlowError("--blockers must be >= 0")
     if a.blockers != 0:
         raise FlowError(f"pre-review reports {a.blockers} open blocker(s); resolve them and re-run record-prereview")
-    workers = [{"model": m, "family": dispatch_family(m)} for m in planned]
+    workers = []
+    client = dispatch_client(ctx, st)
+    for m in planned:
+        fam = dispatch_family(m)
+        try:
+            evidence.verified_model(client, m)
+        except ValueError as exc:
+            raise FlowError(f"planned worker model {m!r} is not verified: {exc}") from None
+        workers.append({"model": m, "family": fam})
     reviewers = [actor(ctx, st, a.reviewer_a_agent_id, "Reviewer", m1),
                  actor(ctx, st, a.reviewer_b_agent_id, "Reviewer", m2)]
     if reviewers[0]["session"] == reviewers[1]["session"]:
         raise FlowError("independent pre-review sessions required for A and B")
-    fallback = authorize(ctx, st, a, reviewers, workers, planned=True)
+    authors = st.get("explore", {}).get("authors", [])
+    fallback = authorize(ctx, st, a, reviewers, authors)
+    quota = quota_snapshot(ctx, st)
+    if any(pool_exhausted(quota, w) for w in workers):
+        raise FlowError("planned worker pool exhausted; wait for recovery or choose an eligible route")
     st["prereview"] = {
         "reviewer_a": m1, "reviewer_b": m2, "planned_workers": planned, "blockers": 0,
         "identities": reviewers, "fallback": fallback, "at": now_iso(),
@@ -1928,7 +1871,7 @@ def cmd_assign_worker(ctx: Ctx, st: Dict[str, Any], a: argparse.Namespace) -> st
             raise FlowError("verified dual pre-review required; re-triage unverified legacy approvals")
         for reviewer in reviewers:
             confirm_actor(ctx, st, reviewer, "Reviewer")
-    authorize(ctx, st, a, [owner], reviewers, worker=True)
+    authorize(ctx, st, a, [owner], reviewers)
     sl["worker_model"] = full
     sl["worker_family"] = fam
     sl["worker_agent_id"] = owner["agent_id"]
@@ -2855,12 +2798,14 @@ def render_status(st: Dict[str, Any]) -> str:
             lines.append(f"- Cleanup pending: {st['pending_cleanup']['command']}")
             if st["pending_cleanup"].get("hold"):
                 lines.append(f"- Retained: {st['pending_cleanup']['hold']}")
-    if st.get("risk"):
-        lines += ["", f"Risk: {st['risk']['level']}"]
+    if st.get("risk") and isinstance(st["risk"], dict):
+        lines += ["", f"Risk: {st['risk'].get('level', 'unknown')}"]
     if st.get("degradations"):
-        lines += ["", "## Same-family decisions (see status --json for evidence)", ""]
+        lines += ["", "## Dispatch disclosures (see status --json for evidence)", ""]
         for item in st["degradations"]:
-            lines.append(f"- {item['at']} {item['command']} ({item['risk']['level']}): {item['exhausted']} exhausted")
+            risk_level = item.get("risk", {}).get("level", "unknown") if isinstance(item.get("risk"), dict) else "unknown"
+            detail = f"{item['exhausted']} exhausted" if item.get("exhausted") else (item.get("disclosure") or "recorded")
+            lines.append(f"- {item.get('at', '-')} {item.get('command', '-')} ({risk_level}): {detail}")
     lines += ["", "## Next legal commands", ""]
     lines += [f"- `{c}`" for c in next_commands(st)] or ["- (none)"]
     return "\n".join(lines) + "\n"

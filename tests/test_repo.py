@@ -161,11 +161,15 @@ class RepoValidationTest(unittest.TestCase):
             self.assertIn("](child-ledger.md#registration)", guide)
             self.assertIn("](../SKILL.md#43-the-five-steps)", guide)
 
-    def test_dispatch_examples_exclude_suspended_routes(self) -> None:
+    def test_dispatch_examples_document_role_free_routes(self) -> None:
         root = REPO_ROOT / "skills" / "paseo-engineering"
-        for filename in ("dispatch.md", "watchdog.md"):
-            guide = (root / "references" / filename).read_text(encoding="utf-8")
-            self.assertNotRegex(guide, r"(?im)^[ \t]*python3 .*\b(?:claude|anthropic)\b")
+        dispatch_guide = (root / "references" / "dispatch.md").read_text(encoding="utf-8")
+        self.assertIn("agy/claude", dispatch_guide)
+        self.assertIn("agy/3p", dispatch_guide)
+        self.assertIn("deepseek", dispatch_guide)
+        watchdog_guide = (root / "references" / "watchdog.md").read_text(encoding="utf-8")
+        self.assertIn("agy/claude", watchdog_guide)
+        self.assertIn("deepseek", watchdog_guide)
 
     def test_dispatch_markdown_fragments_resolve(self) -> None:
         root = (REPO_ROOT / "skills" / "paseo-engineering").resolve()
@@ -366,18 +370,18 @@ class RepoValidationTest(unittest.TestCase):
         skill = REPO_ROOT / "skills" / "paseo-engineering"
         self.assertEqual(install.review_policy(skill), json.loads((skill / "review-policy.json").read_text()))
         for suffix, markers in (
-            ("", ("cross-family", "exhausted", "same model", "ordinary and high-risk tasks", "architecture", "security", "concurrency")),
-            (".zh-CN", ("跨族", "耗尽", "型号可相同", "普通及高风险任务", "重大架构", "安全", "并发")),
+            ("", ("priority order", "exhausted", "native session", "DeepSeek", "Claude/Anthropic")),
+            (".zh-CN", ("优先级", "耗尽", "底层原生会话", "DeepSeek", "Claude/Anthropic")),
         ):
             prompt = json.loads((REPO_ROOT / f"profiles{suffix}.json").read_text(encoding="utf-8"))["append_system_prompt"]
-            for marker in ("review-policy.json", "flow.py", "Gemini", "Codex/OpenAI", "Claude/Anthropic", *markers):
+            for marker in ("review-policy.json", "flow.py", "Gemini", "Codex/OpenAI", *markers):
                 self.assertIn(marker, prompt)
             self.assertNotIn("Never permit same-family review", prompt)
             self.assertNotIn("ordinary_fallback", prompt)
-            self.assertNotIn("risk is ordinary", prompt)
-            self.assertNotIn("concurrency changes require cross-family review", prompt)
-            self.assertNotIn("普通风险已确认", prompt)
-            self.assertNotIn("并发变更必须跨族", prompt)
+            self.assertNotIn("Only Gemini and Codex/OpenAI qualify", prompt)
+            self.assertNotIn("Exclude Claude/Anthropic", prompt)
+            self.assertNotIn("只允许 Gemini 与 Codex/OpenAI", prompt)
+            self.assertNotIn("禁用 Claude/Anthropic", prompt)
             self.assertIn("review-policy.json", (REPO_ROOT / f"README{suffix}.md").read_text(encoding="utf-8"))
         guide = (skill / "SKILL.md").read_text(encoding="utf-8")
         for marker in ("review-policy.json", "--risk", "--risk-reason", "--disclosure", "reopen-review"):
@@ -409,7 +413,7 @@ class RepoValidationTest(unittest.TestCase):
                 self.assertIn(f"paseo_eng_{role}_{family}", guide)
         for marker in ("metadata.provider", "acp", "nativeHandle", "sessionId"):
             self.assertIn(marker, guide)
-        for suffix, locale, marker in (("", "en", "eligible pools"), (".zh-CN", "zh-CN", "合格额度池")):
+        for suffix, locale, marker in (("", "en", "quota pools"), (".zh-CN", "zh-CN", "额度池")):
             manifest = json.loads((REPO_ROOT / f"profiles{suffix}.json").read_text(encoding="utf-8"))
             legacy = json.loads((REPO_ROOT / f"profiles/paseo-profiles.{locale}.json").read_text(encoding="utf-8"))
             readme = (REPO_ROOT / f"README{suffix}.md").read_text(encoding="utf-8")

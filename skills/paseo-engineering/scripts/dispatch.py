@@ -15,8 +15,17 @@ else:
 
 
 # Transport-qualified candidate classes, independent of flow.py model families.
-POOLS = {"agy/gemini": "gemini", "agy/gpt": "3p",
-         "codex": "native", "non-agy": "native"}
+POOLS = {
+    "agy/gemini": "gemini",
+    "agy/claude": "3p",
+    "agy/gpt": "3p",
+    "agy/3p": "3p",
+    "claude": "native",
+    "deepseek": "native",
+    "gemini": "native",
+    "codex": "native",
+    "non-agy": "native",
+}
 WAIT_STATES = ("idle", "running", "permission", "error", "timeout")
 
 

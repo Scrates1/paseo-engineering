@@ -271,15 +271,21 @@ def current(job, row=None, *, missing=False):
 
 def provider(job, row):
     require(isinstance(row.get("provider"), str), "provider")
-    transport, _, model = row["provider"].partition("/")
-    require(transport and model and model != "-", "provider")
+    transport, sep, model = row["provider"].partition("/")
+    require(sep == "/" and transport and model and model != "-", "provider")
     try:
         group = family(row["provider"])
     except ValueError:
         raise Refused("provider") from None
     if transport == "antigravity":
-        route = "agy/gemini" if group == "google" else "agy/gpt"
-        require(job["route"] == route, "provider")
+        expected_pool = "gemini" if group == "google" else "3p"
+        require(job.get("pool") == expected_pool, "provider")
+        if group == "google":
+            require(job["route"] == "agy/gemini", "provider")
+        elif group == "anthropic":
+            require(job["route"] in ("agy/claude", "agy/3p"), "provider")
+        else:
+            require(job["route"] in ("agy/gpt", "agy/3p"), "provider")
     else:
         require(job["pool"] == "native" and job["route"] in (transport, "non-agy"), "provider")
 

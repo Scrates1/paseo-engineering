@@ -53,64 +53,21 @@ def _available(rows):
     return [row for row in rows if row["state"] in ("available", "unknown")]
 
 
-def _options(client, quota, role, counterpart):
-    rows = {role: evidence.role_candidates(client, quota, role)}
-    peers = [None]
-    if role == "worker":
-        rows["reviewer"] = evidence.role_candidates(client, quota, "reviewer")
-        peers = [r for r in _available(rows["reviewer"]) if not counterpart or r["model"] == counterpart]
-    elif counterpart:
-        peers = [dict(model=counterpart, family=evidence.family(counterpart))]
-    pairs = [(a, b) for a in _available(rows[role]) for b in peers]
-    return rows, pairs
-
-
-def _different(pair):
-    a, b = pair
-    return b is None or a["family"] != b["family"]
-
-
-def _fallback(client, quota, role, pairs):
-    """A same-family recommendation requires the same proof as a new ledger decision."""
-    if not flow.policy_enabled():
-        return None
-    proofs = {}
-    for candidate, peer in pairs:
-        group = candidate["family"]
-        if candidate["state"] != "available":
-            continue
-        if group not in proofs:
-            opposite = "google" if group == "openai" else "openai"
-            try:
-                proofs[group] = evidence.role_eligibility(client, quota, group, opposite, redteam=role == "redteam")
-            except ValueError:
-                proofs[group] = None
-        proof = proofs[group]
-        if not proof or not evidence.matches_role(proof, role, candidate["model"]):
-            continue
-        if role == "redteam":
-            if peer["model"].split("/")[0] not in quota[group].get("providers", []):
-                continue
-        else:
-            other = "worker" if role == "reviewer" else "reviewer"
-            if not evidence.matches_role(proof, other, peer["model"]):
-                continue
-        return (candidate, peer), proof
-    return None
-
-
 def _skips(rows, chosen, reason):
     result = []
     for role, entries in rows.items():
         for row in entries:
             if row == chosen.get(role):
                 continue
-            why = row.get("reason")
             if row["state"] == "exhausted":
                 why = "quota_exhausted"
-            elif role in chosen and not why:
-                why = "lower_priority" if row["family"] == chosen[role]["family"] else "pair_priority"
-            result.append(dict(role=role, id=row["id"], reason=why or reason))
+            elif row["state"] == "unverified":
+                why = row.get("reason") or reason
+            elif role in chosen:
+                why = "lower_priority"
+            else:
+                why = reason
+            result.append(dict(role=role, id=row["id"], reason=why))
     return result
 
 
@@ -125,31 +82,37 @@ def recommend(ctx, role, counterpart=None, refresh=False):
     if counterpart:
         if role not in ("worker", "reviewer", "redteam"):
             raise ValueError("no counterpart for this role")
-        evidence.verified_model(client, counterpart)
+        try:
+            evidence.verified_model(client, counterpart)
+        except ValueError:
+            result["reason"] = "counterpart_unverified"
+            return result
     quota = flow.quota_snapshot(ctx, {}, refresh=refresh)
-    rows, pairs = _options(client, quota, role, counterpart)
-    pair = next((p for p in pairs if _different(p)), None)
     result.update(refreshed=getattr(ctx, "refreshed", False), quota=quota)
+    rows = {role: evidence.role_candidates(client, quota, role)}
     chosen = {}
-    if pair:
-        result["reason"] = "cross_family" if pair[1] else "role_priority"
-    elif pairs and result["refreshed"]:
-        decision = _fallback(client, quota, role, pairs)
-        if decision:
-            pair, proof = decision
-            result.update(fallback=True, requires_disclosure=True, eligibility=proof,
-                          reason="verified_opposite_exhaustion")
-    if pair:
-        candidate, peer = pair
-        chosen[role] = candidate
-        result.update(status="selected", selected=_public(candidate))
-        if role == "worker":
-            chosen["reviewer"] = peer
-            result["reviewer"] = _public(peer)
+    if role == "worker":
+        rows["reviewer"] = evidence.role_candidates(client, quota, "reviewer")
+        workers = _available(rows["worker"])
+        rev_pool = [r for r in rows["reviewer"] if not counterpart or r.get("model") == counterpart]
+        reviewers = _available(rev_pool)
+        if workers and reviewers:
+            chosen["worker"] = workers[0]
+            chosen["reviewer"] = reviewers[0]
+            result.update(status="selected", reason="role_priority",
+                          selected=_public(workers[0]), reviewer=_public(reviewers[0]))
+        else:
+            worker_exhausted = not workers and any(r["state"] == "exhausted" for r in rows["worker"])
+            reviewer_exhausted = not reviewers and any(r["state"] == "exhausted" for r in rev_pool)
+            result["reason"] = "quota_exhausted" if (worker_exhausted or reviewer_exhausted) else "no_verified_pair"
     else:
-        result["reason"] = "no_verified_pair" if pairs or role == "worker" else "no_eligible_profile"
-        if pairs and not refresh and flow.policy_enabled():
-            result.update(requires_refresh=True, reason="refresh_required")
+        eligible = _available(rows[role])
+        if eligible:
+            chosen[role] = eligible[0]
+            result.update(status="selected", reason="role_priority", selected=_public(eligible[0]))
+        else:
+            any_exhausted = any(r["state"] == "exhausted" for r in rows[role])
+            result["reason"] = "quota_exhausted" if any_exhausted else "no_eligible_profile"
     result["skipped"] = _skips(rows, chosen, result["reason"])
     return result
 

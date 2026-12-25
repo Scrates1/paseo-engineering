@@ -91,17 +91,23 @@ class BalanceTest(unittest.TestCase):
         self.assertEqual(self.state(), "exhausted")
         self.time += timedelta(days=30)
         self.assertEqual(self.state(), "unknown")
+        self.assertEqual(self.balance.dispatch_view()["state"], "exhausted")
+        self.assertIsNone(self.balance.dispatch_view()["expiresAt"])
         self.assertFalse(self.due())
         self.response.status = 429
         self.balance.refresh()
         self.balance.refresh()
         self.assertEqual(self.transport.call_count, 2)
+        self.assertEqual(self.balance.dispatch_view()["state"], "exhausted")
         self.time += cache.BACKOFF
         self.assertFalse(self.due())
         self.response.status = 200
         self.response.read.return_value = OK
         self.balance.refresh()
         self.assertEqual(self.state(), "available")
+        self.assertEqual(self.balance.dispatch_view()["state"], "available")
+        self.time += timedelta(seconds=self.device.ttl)
+        self.assertEqual(self.balance.dispatch_view()["state"], "unknown")
 
     def test_bad_responses_revoke_positive_and_back_off(self):
         self.balance.refresh()
@@ -173,8 +179,10 @@ class BalanceTest(unittest.TestCase):
         self.assertFalse(self.due())
         flow.write_private(self.key, "rotated")
         self.assertTrue(self.due())
+        self.assertEqual(self.balance.dispatch_view()["state"], "unknown")
         self.key.unlink()
         self.assertIsNone(self.balance.view())
+        self.assertIsNone(self.balance.dispatch_view())
 
     def race_write(self, target, emit=lambda action: None):
         """Queue B after A's last binding check but before its actual rename."""
@@ -300,10 +308,10 @@ class Plans(ReviewFixture):
         self.ctx = flow.Ctx(self.run_dir, str(self.home))
 
     def test_fleet_entry_no_raw_diagnostics_and_no_daemon_substitution(self):
-        sources = flow.evidence.SOURCES
-        self.assertNotIn("deepseek", sources)
+        sources = ("antigravity", "claude", "codex", "copilot", "gemini")
+        self.assertFalse(cache.is_cache_source("deepseek"))
         self.write(rows=[], reports=[dict(id=s, sourceId=s, report={"status": "not_fetched"})
-                                     for s in sorted(sources | {"deepseek"})])
+                                     for s in (*sources, "deepseek")])
         output = io.StringIO()
         errors = io.StringIO()
         with patch.object(adapter.http.client, "HTTPSConnection", side_effect=OSError("fixture-key PRIVATE")):
@@ -314,6 +322,7 @@ class Plans(ReviewFixture):
         self.assertNotIn("fixture-key", output.getvalue())
         self.assertNotIn("PRIVATE", output.getvalue())
         result = json.loads(output.getvalue())
+        # antigravity (2) + claude + codex + copilot + gemini + deepseek (1) = 7 pools.
         self.assertEqual(len(result["pools"]), 7)
         self.assertEqual(result["pools"][-1], dict(source="deepseek", pool="deepseek", state="unknown",
                                                  fetchedAt=None, expiresAt=None))
@@ -327,11 +336,13 @@ class Plans(ReviewFixture):
         ids = [self.registered("Reviewer", REVIEWER, session=session, runtime=options),
                self.registered("Reviewer", second, session=session if shared else None, runtime=options)]
         self.usage(50, 50)
-        self.data_set = dict(json.loads(self.data.read_bytes()), profiles=active_profiles() + [FLASH],
+        self.data_set = dict(json.loads(self.data.read_bytes()),
+                             profiles=active_profiles() + [FLASH],
                              providers=["codex", "antigravity", "deepseek"], thinking=["high"], defaultMode="active")
         self.write(**self.data_set)
         routes = flow.evidence.role_routes()
         routes["roles"]["worker"].insert(1, "flash")
+        routes["roles"]["worker"].append("missing_worker_profile")
         config = self.tmp / "routes.json"
         flow.write_private(config, json.dumps(routes))
         replacement = patch.object(flow.evidence, "ROLE_ROUTES", config)
@@ -348,33 +359,46 @@ class Plans(ReviewFixture):
         self.assertEqual(st, self.ledger())
         return result
 
-    def test_order_exact_capacity_live_reviewers_and_policy_separation(self):
+    def test_order_exact_capacity_live_reviewers_and_role_free_authorization(self):
         ids = self.prepare()
         facts = self.assess(ids)
-        self.assertEqual([r["family"] for r in facts], ["openai", "deepseek", "google"])
-        self.assertEqual([r["prerequisites"] for r in facts], [False, True, False])
-        self.assertFalse(any(r["authorized"] for r in facts))
+        self.assertEqual([r["family"] for r in facts], ["openai", "deepseek", "google", None])
+        self.assertEqual([r["catalogReady"] for r in facts], [True, True, True, False])
+        self.assertEqual([r["balanceReady"] for r in facts], [True, True, True, False])
+        self.assertEqual([r["prerequisites"] for r in facts], [True, True, True, False])
+        self.assertEqual([r["authorized"] for r in facts], [True, True, True, False])
         self.assertFalse(self.assess(ids[:1])[1]["prerequisites"])
-        for route in ("deepseek/deepseek-flash", "codex/deepseek-flash", "codex/gpt-deepseek",
-                      "openai/deepseek-flash", "antigravity/gemini-deepseek"):
-            with self.assertRaises(flow.FlowError):
-                flow.dispatch_family(route)
-        for role in flow.evidence.ROLES:
-            rows = flow.evidence.role_candidates(self.ctx.dispatch_client, self.ctx.quota, role)
-            self.assertFalse(any(r.get("family") == "deepseek" for r in rows))
+        self.assertEqual(flow.dispatch_family("deepseek/deepseek-flash"), "deepseek")
+        # Provider offline -> catalogReady False, short-circuits balanceReady False.
         self.write(**dict(self.data_set, providers=["codex", "antigravity"]))
-        self.assertFalse(self.assess(ids)[1]["prerequisites"])
+        offline = self.assess(ids)[1]
+        self.assertFalse(offline["catalogReady"])
+        self.assertFalse(offline["balanceReady"])
+        # Unsupported thinking option -> catalogReady False.
         self.write(**dict(self.data_set, profiles=active_profiles() + [dict(FLASH, thinkingOptionId="low")]))
         self.assertFalse(self.assess(ids)[1]["prerequisites"])
+        # Exhausted DeepSeek balance blocks even after 120s TTL (dispatch_view cooldown).
         self.write(**self.data_set)
         with patch.object(adapter, "_request", return_value=False):
             self.balance.refresh()
-        self.assertFalse(self.assess(ids)[1]["prerequisites"])
+        self.assertFalse(self.assess(ids)[1]["balanceReady"])
+        old = cache.utc(datetime.now(timezone.utc) - timedelta(hours=1))
+        rec = json.loads(self.balance.path.read_bytes())
+        rec["balance"]["checked"] = old
+        rec["checksum"] = cache.digest(rec["balance"])
+        flow.write_private(self.balance.path, json.dumps(rec, sort_keys=True))
+        self.assertEqual(self.balance.view()["state"], "unknown")
+        self.assertFalse(self.assess(ids)[1]["balanceReady"])
+        # Absent API key never blocks user-configured DeepSeek profile.
+        (self.home / ".config/deepseek/api-key").unlink()
+        self.assertTrue(self.assess(ids)[1]["balanceReady"])
 
     def test_reused_native_session_is_ineligible(self):
         ids = self.prepare(shared=True)
         self.assertEqual(self.assess(ids), [])
 
-    def test_duplicate_review_family(self):
+    def test_same_family_distinct_reviewers_are_eligible_when_independent(self):
         ids = self.prepare(second=REVIEWER)
-        self.assertFalse(self.assess(ids)[1]["prerequisites"])
+        facts = self.assess(ids)
+        self.assertTrue(facts[1]["independentReview"])
+        self.assertTrue(facts[1]["authorized"])

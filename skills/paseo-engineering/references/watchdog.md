@@ -10,10 +10,11 @@ Use shared reservations only for the [supported AGY schema and routes](dispatch.
 
    ```sh
    python3 -B scripts/watchdog.py reserve agy/gemini --essential
+   python3 -B scripts/watchdog.py reserve agy/claude --essential
    python3 -B scripts/watchdog.py reserve codex --notify
    ```
 
-   Use the same transport classes as plan. Use `--essential` only for blocking work. Require exit zero and a fresh `round` UUID. Keep it in the task ledger with the intended child and route. A denial, unreadable response or unknown outcome blocks launch. Inspect `status` before doing anything else. A lost reply may already own a slot. Never switch accounts or bypass a hold. Quota tiers share one on-demand snapshot, never read by the background service. Native reserve never invokes AGY. Cached data can lag external consumption. Stop the group on observed runtime exhaustion, retain the hold and reconcile reset evidence before continuing.
+   Use the same transport classes as plan (`agy/gemini`, `agy/claude`, `agy/gpt`, `agy/3p`, `claude`, `deepseek`, `gemini`, `codex`, `non-agy`). Use `--essential` only for blocking work. Require exit zero and a fresh `round` UUID. Keep it in the task ledger with the intended child and route. A denial, unreadable response or unknown outcome blocks launch. Inspect `status` before doing anything else. A lost reply may already own a slot. Never switch accounts or bypass a hold. Quota tiers share one on-demand snapshot, never read by the background service. Native reserve never invokes AGY. Cached data can lag external consumption. Stop the group on observed runtime exhaustion, retain the hold and reconcile reset evidence before continuing.
 2. Dispatch exactly the authorized turn via the existing Paseo workflow with `notifyOnFinish: true`. Supply the ticket to the child for progress reporting. For new local children, follow the [child ledger](../SKILL.md#44-local-paseo-child-ledger) labeling and immediate registration rules. Watchdog registration is separate and never replaces Gatekeeper registration or archival. Bind the actual full child UUID promptly for each turn, including follow-ups. Set `ROUND` and `CHILD` from the successful operations.
 
    ```sh

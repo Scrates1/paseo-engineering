@@ -200,8 +200,14 @@ sys.exit(int(os.environ['EXIT']))
         self.assertEqual(self.run_command(args, doc)["routes"], ["normal"])
         self.assertEqual(self.calls.read_text().splitlines(), ["agy usage --json"] * 3)
 
-    def test_reject_suspended_routes_before_looking_up_usage(self):
-        for name in ("agy/claude", "claude", "anthropic", "proxy/claude", "agy/sonnet"):
+    def test_accept_role_free_routes_and_reject_invalid_classes(self):
+        self.assertEqual(
+            self.run_command("plan agy/gemini agy/claude agy/gpt agy/3p claude deepseek gemini codex non-agy",
+                             usage())["routes"],
+            ["normal", "normal", "normal", "normal", "native", "native", "native", "native", "native"],
+        )
+        self.calls.write_text("")
+        for name in ("anthropic", "proxy/claude", "agy/sonnet", "acp"):
             with self.subTest(name=name):
                 self.assertEqual(self.run_command("plan codex " + name, usage(), 2), {"problem": "arguments"})
         self.assertEqual(self.calls.read_text(), "")

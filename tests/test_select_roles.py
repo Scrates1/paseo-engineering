@@ -1,14 +1,15 @@
 """Run the installed-style read-only selector against disposable profiles and quotas."""
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
 
-from test_review_policy import ReviewFixture, active_profiles, flow, WORKER, REVIEWER
+from test_review_policy import ReviewFixture, active_profiles, flow, WORKER
 
 evidence = flow.evidence
 
@@ -21,7 +22,8 @@ class RouteContractTests(unittest.TestCase):
             roles = base["roles"]
             self.assertEqual(set(roles), set(evidence.ROLES))
             for invalid in ([], [str(i) for i in range(51)], ["dup", "dup"], ["a" * 129], [""], [False],
-                            ["/tmp"], ["-id"], [".dot"], ["trailing\n"], ["two IDs"], "id"):
+                            ["/tmp"], ["-id"], [".dot"], ["trailing\n"], ["two IDs"], "id",
+                            ["__proto__"], ["constructor"], ["prototype"]):
                 with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                     flow.write_private(path, json.dumps(dict(base, roles=dict(roles, reviewer=invalid))))
                     evidence.role_routes(path)
@@ -58,11 +60,18 @@ class SelectionTests(ReviewFixture):
         self.profiles.append(dict(self.profiles[0], id="backup", notes="PRIVATE-NOTE", modeId="requested"))
         self.profiles.append(dict(self.profiles[2], id="primary", modeId="known"))
         self.profiles.append(dict(self.profiles[1], id="bad-thinking", thinkingOptionId="unsupported"))
+        self.profiles.append(dict(id="claude_pro", provider="claude", model="claude-opus-4-8[1m]", thinkingOptionId="high"))
+        self.profiles.append(dict(id="agy_claude", provider="antigravity", model="claude-opus-5-5", thinkingOptionId="high"))
+        self.profiles.append(dict(id="agy_gpt", provider="antigravity", model="gpt-6.3-astra", thinkingOptionId="high"))
+        self.profiles.append(dict(id="ds_flash", provider="deepseek", model="deepseek-flash", thinkingOptionId="high"))
+        self.profiles.append(dict(id="or_claude", provider="openrouter", model="anthropic/claude-3.7-sonnet"))
 
     def configure(self, budgets, **fields):
         self.usage(*budgets)
         data = json.loads(self.data.read_bytes())
-        self.write(**data, profiles=self.profiles, thinking=["high"], defaultMode="known", **fields)
+        providers = fields.pop("providers", ["codex", "antigravity", "claude", "deepseek", "openrouter"])
+        data.update(fields)
+        self.write(**data, profiles=self.profiles, providers=providers, thinking=["high"], defaultMode="known")
 
     def select(self, role, *args, expected=0):
         flow.write_private(self.config, json.dumps(self.routes))
@@ -79,116 +88,104 @@ class SelectionTests(ReviewFixture):
         self.assertEqual(len(self.batch), len({tuple(c) for c in self.batch}))
         result = json.loads(process.stdout)
         self.assertEqual(result["status"], "wait" if expected else "selected")
+        self.assertFalse(result["fallback"])
+        self.assertFalse(result["requires_refresh"])
+        self.assertFalse(result["requires_disclosure"])
         return result
 
-    def test_fleet_refresh_is_visible_to_selector_but_never_authorizes_it(self):
-        self.configure((50, 0))
-        status = [sys.executable, "-I", "-B", str(self.selector.with_name("quota_status.py")), "--json"]
-        self.assertEqual(json.loads(subprocess.check_output(status))["pools"], [])
-        self.assertFalse(self.calls("usage"))
-        manual = json.loads(subprocess.check_output(status + ["--refresh"]))
-        self.assertEqual(self.calls("usage"), [["usage", "--refresh", "--json"]])
-        self.assertEqual(json.loads(subprocess.check_output(status)), manual)
-        pending = self.select("worker", expected=2)
-        self.assertTrue(pending["requires_refresh"])
-        self.assertFalse(any(call[0] == "usage" for call in self.batch))
-        self.configure((50, 50))
-        subprocess.check_output(status + ["--refresh"])
-        self.assertFalse(self.select("worker")["fallback"])
-        self.assertFalse(any(call[0] == "usage" for call in self.batch))
-
-    def test_pair_order_and_unsupported_choices(self):
-        self.routes["roles"].update(worker=["missing", "bad-thinking", "primary", "backup"],
-                                    reviewer=["paseo_eng_reviewer_gemini", "paseo_eng_reviewer_codex"])
+    def test_pure_priority_order_across_any_active_provider_and_unknown_quota(self):
+        self.routes["roles"].update(
+            worker=["missing", "bad-thinking", "claude_pro", "or_claude", "primary", "backup"],
+            reviewer=["or_claude", "paseo_eng_reviewer_gemini"],
+        )
         self.configure((None, None))
         result = self.select("worker")
+        self.assertEqual(result["reason"], "role_priority")
+        self.assertEqual(result["selected"]["id"], "claude_pro")
+        self.assertEqual(result["selected"]["route"], "claude/claude-opus-4-8[1m]")
+        self.assertEqual(result["reviewer"]["id"], "or_claude")
+        self.assertEqual(result["reviewer"]["model"], "anthropic/claude-3.7-sonnet")
+        skipped = {(r["role"], r["id"]): r["reason"] for r in result["skipped"]}
+        self.assertEqual(skipped[("worker", "missing")], "missing_profile")
+        self.assertEqual(skipped[("worker", "bad-thinking")], "unsupported_thinking")
+        self.assertEqual(skipped[("worker", "primary")], "lower_priority")
+
+    def test_same_family_priority_does_not_reorder_or_request_refresh(self):
+        self.routes["roles"].update(worker=["primary", "backup"], reviewer=["paseo_eng_reviewer_gemini", "paseo_eng_reviewer_codex"])
+        self.configure((50, 50))
+        result = self.select("worker")
+        self.assertEqual(result["reason"], "role_priority")
         self.assertEqual(result["selected"]["id"], "primary")
         self.assertEqual(result["selected"]["modeId"], "known")
-        self.assertEqual(result["reviewer"]["provider"], "codex")
-        self.assertIn("unsupported_thinking", [row["reason"] for row in result["skipped"]])
-        self.assertFalse(result["fallback"])
-        self.assertEqual([c for c in self.batch if c[0] == "usage"], [["usage", "--json"]])
-        # A reversed pair takes precedence over the first same-family pair.
-        self.routes["roles"]["reviewer"] = ["paseo_eng_reviewer_gemini"]
-        result = self.select("worker")
+        self.assertEqual(result["reviewer"]["id"], "paseo_eng_reviewer_gemini")
+        # Even when Gemini is exhausted, selects next non-exhausted candidate directly (no requires_refresh).
+        self.configure((50, 0))
+        result = self.select("worker", "--refresh")
         self.assertEqual(result["selected"]["id"], "backup")
         self.assertEqual(result["selected"]["requestedModeId"], "requested")
         self.assertFalse(result["selected"]["modeVerified"])
         self.assertIsNone(result["selected"]["modeId"])
+        self.assertEqual(result["reviewer"]["id"], "paseo_eng_reviewer_codex")
+        skipped = {(r["role"], r["id"]): r["reason"] for r in result["skipped"]}
+        self.assertEqual(skipped[("worker", "primary")], "quota_exhausted")
+        self.assertEqual(skipped[("reviewer", "paseo_eng_reviewer_gemini")], "quota_exhausted")
 
-    def test_requested_reviewer_cannot_hide_an_eligible_opposite_reviewer(self):
-        self.configure((50, 50))
-        self.routes["roles"]["worker"] = ["backup", "primary"]
-        result = self.select("worker", "--counterpart", "codex/gpt-6.2-astra")
+    def test_agy_3p_exhaustion_skips_claude_and_gpt_while_preserving_agy_gemini(self):
+        now = datetime.now(timezone.utc)
+        stamp, reset = now.isoformat(), (now + timedelta(hours=2)).isoformat()
+        reports = [
+            dict(id="antigravity:local", sourceId="antigravity", fetchedAt=stamp, successfulAt=stamp,
+                 report=dict(status="available", windows=[
+                     dict(id="gemini-weekly", remainingPct=80, resetsAt=reset),
+                     dict(id="3p-weekly", remainingPct=0, resetsAt=reset),
+                 ])),
+        ]
+        self.configure((None, None), reports=reports)
+        self.routes["roles"].update(worker=["agy_claude", "agy_gpt", "primary"], reviewer=["primary"])
+        result = self.select("worker", "--refresh")
         self.assertEqual(result["selected"]["id"], "primary")
-        self.assertFalse(result["fallback"])
-        self.routes["roles"]["worker"] = ["backup"]
-        blocked = self.select("worker", "--counterpart", "codex/gpt-6.2-astra", expected=2)
-        self.assertFalse(blocked["fallback"])
-        self.assertEqual(self.select("worker")["reviewer"]["route"], REVIEWER)
+        skipped = {(r["role"], r["id"]): r["reason"] for r in result["skipped"]}
+        self.assertEqual(skipped[("worker", "agy_claude")], "quota_exhausted")
+        self.assertEqual(skipped[("worker", "agy_gpt")], "quota_exhausted")
 
-    def test_cross_with_counterpart_and_standalone_priority(self):
+    def test_counterpart_validation_and_fixed_reviewer_without_family_filter(self):
         self.configure((50, 50))
-        for role in ("reviewer", "redteam"):
-            result = self.select(role, "--counterpart", REVIEWER)
-            self.assertEqual(result["selected"]["family"], "openai")
-            self.assertFalse(result["fallback"])
-            self.select(role, "--counterpart", "codex/gpt-missing", expected=2)
+        self.routes["roles"].update(worker=["backup", "primary"],
+                                    reviewer=["paseo_eng_reviewer_codex", "paseo_eng_reviewer_gemini"])
+        # Fixed Codex reviewer pairs with top-priority Codex worker without cross-family rejection.
+        result = self.select("worker", "--counterpart", "codex/gpt-6.2-astra")
+        self.assertEqual(result["selected"]["id"], "backup")
+        self.assertEqual(result["reviewer"]["route"], "codex/gpt-6.2-astra")
+        # Unverified counterpart returns specific counterpart_unverified reason.
+        for role in ("worker", "reviewer", "redteam"):
+            bad = self.select(role, "--counterpart", "codex/gpt-missing", expected=2)
+            self.assertEqual(bad["reason"], "counterpart_unverified")
         for role in ("coordinator", "triage", "explorer"):
             self.routes["roles"][role] = ["primary", "backup"]
             self.assertEqual(self.select(role)["selected"]["id"], "primary")
 
-    def test_both_directions_use_refresh_and_wait_on_recovery_or_uncertainty(self):
-        for budgets, provider, worker in (((50, 0), "codex", WORKER),
-                                          ((0, 50), "antigravity", "antigravity/gemini-4-carbon")):
-            self.configure(budgets)
-            if provider == "antigravity":
-                self.select("worker", "--refresh")
-            for role, args in (("worker", ()), ("reviewer", ("--counterpart", worker)),
-                               ("redteam", ("--counterpart", worker))):
-                pending = self.select(role, *args, expected=2)
-                self.assertTrue(pending["requires_refresh"])
-                self.assertNotIn(["usage", "--refresh", "--json"], self.batch)
-                result = self.select(role, *args, "--refresh")
-                self.assertEqual(result["selected"]["provider"], provider)
-                self.assertTrue(result["requires_disclosure"] and result["refreshed"])
-                self.assertIn(["usage", "--refresh", "--json"], self.batch)
-                self.assertTrue(result["eligibility"]["reason"])
-            cached = json.loads(self.data.read_bytes())["reports"]
-            self.configure((50, 50), cached_reports=cached)
-            self.assertFalse(self.select("worker", "--refresh")["fallback"])
-            self.configure((None, None), cached_reports=cached, refresh_fails=True)
-            self.select("worker", "--refresh", expected=2)
-        self.configure((50, 0))
-        flow.write_private(self.policy, json.dumps(dict(evidence.policy(), quota_fallback=False)))
-        self.select("worker", "--refresh", expected=2)
-        self.assertEqual([c for c in self.batch if c[0] == "usage"], [["usage", "--refresh", "--json"]])
+    def test_all_exhausted_returns_quota_exhausted_wait_reason(self):
+        self.configure((0, 0))
+        self.routes["roles"].update(worker=["backup", "primary"], reviewer=["paseo_eng_reviewer_gemini"])
+        blocked = self.select("worker", "--refresh", expected=2)
+        self.assertEqual(blocked["reason"], "quota_exhausted")
+        rev_blocked = self.select("reviewer", "--counterpart", WORKER, expected=2)
+        self.assertEqual(rev_blocked["reason"], "quota_exhausted")
 
-    def test_ambiguous_or_missing_opposite_never_proves_exhaustion(self):
-        self.configure((50, 0))
-        for ids in (["backup"], ["backup", "missing"], ["backup", "bad-thinking"]):
-            self.routes["roles"]["reviewer"] = ids
-            self.select("worker", expected=2)
-        self.profiles.append(dict(self.profiles[-2]))
-        self.routes["roles"]["reviewer"] = ["backup", "primary"]
-        self.configure((50, 0))
-        self.select("worker", expected=2)
-
-    def test_gate_and_selector_share_custom_candidates_and_redteam_routes(self):
-        self.profiles.append(dict(self.profiles[1], id="challenge"))
-        self.routes["roles"].update(worker=["backup", "primary"], reviewer=["backup", "challenge", "primary"],
-                                    redteam=["challenge", "primary"])
-        self.configure((50, 0))
-        self.assertEqual(self.select("worker", "--refresh")["selected"]["id"], "backup")
-        self.assertEqual(self.select("redteam", "--counterpart", WORKER, "--refresh")["selected"]["id"], "challenge")
-        with patch.object(evidence, "ROLE_ROUTES", self.config):
-            self.begin("2")
-            author = self.child("Explorer", model=WORKER)
-            self.register(author)
-            self.command("record-explore", "--author-models", WORKER, "--author-agent-ids", author["id"],
-                         "--summary", "choices")
-            for model in (WORKER, "codex/gpt-6.2-astra"):
-                agent = self.registered("Red-Team", model, None, runtime=dict(thinkingOptionId="high"))
-                args = ("record-redteam", "--model", model, "--agent-id", agent, "--summary", "analysis",
-                        "--disclosure", "Separate reviewer using verified quota")
-                (self.refused if model == WORKER else self.command)(*args)
+    @unittest.skipUnless(os.name == "posix", "requires POSIX DeepSeek credential guarantees")
+    def test_expired_deepseek_cooldown_still_skips_deepseek_candidate(self):
+        flow.write_private(self.home / ".config/deepseek/api-key", "fixture-key\n")
+        device = flow.quota_cache.Device(self.home, evidence)
+        balance = flow._load_helper("deepseek_quota").Balance(flow, device)
+        binding = balance.current()
+        old = flow.quota_cache.utc(datetime.now(timezone.utc) - timedelta(hours=2))
+        row = dict(binding=binding, checked=old, state="exhausted", cooldown=True)
+        doc = dict(version=1, balance=row, checksum=flow.quota_cache.digest(row))
+        flow.write_private(balance.path, json.dumps(doc, sort_keys=True))
+        self.configure((50, 50))
+        self.routes["roles"].update(worker=["ds_flash", "primary"], reviewer=["paseo_eng_reviewer_gemini"])
+        result = self.select("worker")
+        self.assertEqual(result["selected"]["id"], "primary")
+        skipped = {(r["role"], r["id"]): r["reason"] for r in result["skipped"]}
+        self.assertEqual(skipped[("worker", "ds_flash")], "quota_exhausted")
+        self.assertNotIn("deepseek", (self.home / "quota-v1/state.json").read_text())

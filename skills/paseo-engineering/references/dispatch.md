@@ -9,11 +9,11 @@ Use `plan` only for a verified Antigravity (AGY) deployment whose `agy usage --j
 The plan offers advice for one round of launches and follow-ups. It cannot hold a slot or authorize dispatch. Skip it when using [shared reservations](watchdog.md) to avoid duplicate usage queries. Check role, exact model, effort, workspace and family eligibility first. From the skill root, pass one verified class per candidate in priority order, including repeats.
 
 ```sh
-python3 -B scripts/dispatch.py plan agy/gemini agy/gpt codex
-python3 -B scripts/dispatch.py plan agy/gpt agy/gpt
+python3 -B scripts/dispatch.py plan agy/gemini agy/claude agy/gpt codex
+python3 -B scripts/dispatch.py plan agy/3p deepseek claude
 ```
 
-AGY Gemini uses `gemini`. AGY GPT shares `3p` with Claude. The quota label and legacy routes grant no dispatch permission. Apply the [dispatch policy](../SKILL.md#dispatch-policy) first. A plan or reservation cannot establish family exhaustion or eligible sessions. Codex and other verified `non-agy` routes return `native` even on AGY failure. Skip plan for native-only rounds. Hold unknown routes. Use actual provider/model identities for Gatekeeper commands.
+AGY Gemini uses `gemini`. AGY Claude (`agy/claude`), AGY GPT (`agy/gpt`), and generic `agy/3p` share the `3p` pool. Apply the [dispatch policy](../SKILL.md#dispatch-policy) first. A plan or reservation cannot substitute for verified session independence. Native routes (`claude`, `deepseek`, `gemini`, `codex`, `non-agy`) return `native` even on AGY failure. Skip plan for native-only rounds. Hold unknown routes. Use actual provider/model identities for Gatekeeper commands.
 
 Read `routes` in argument order. One `agy usage --json` call (20 s bound) covers both groups. Each active window shows remaining fraction and UTC reset. Use the smaller active fraction. Explicitly disabled windows contribute nothing. With weekly active, `week_elapsed` measures progress through the seven days ending at reset. If consumption leads this by over 10 percentage points (`ahead`), cap normal and steady at serial.
 
@@ -27,7 +27,7 @@ Read `routes` in argument order. One `agy usage --json` call (20 s bound) covers
 | 0 | cooldown | Block the entire group through the latest exhausted reset (`until`). |
 
 - For serial and reserve, the helper queues later same-group candidates. The plan sees only its argument list. If group availability is uncertain, queue the group. Only explicitly essential tasks may use the reserve tier.
-- Before registration, prefer an eligible equal-strength candidate in a different available pool or a native route. Recheck every family and role constraint. Otherwise queue until completion or reset, or report blocked if no safe route exists. Never substitute under an existing reviewer registration. Resume the recorded reviewer or stop at that checkpoint.
+- Before registration, prefer an eligible equal-strength candidate in a different available pool or a native route. Recheck every session-independence and role constraint. Otherwise queue until completion or reset, or report blocked if no safe route exists. Never substitute under an existing reviewer registration. Resume the recorded reviewer or stop at that checkpoint.
 - Missing, stale, ambiguous or invalid data, no active bucket, command failure and timeouts give no admission for affected AGY groups. Treat missing helper output as unknown. Never retry within the group on unknown or exhaustion, including by changing models. On runtime exhaustion stop the group, record available reset evidence and reconcile the original session. Without reliable reset evidence require clarification or corrected usage data.
 - Record compact group, route, observation and reset evidence in the current task evidence or next applicable `--summary`. Respect recorded cooldowns across resumes, even after a shorter window recovers. Never poll AGY or reuse an expired snapshot. No private payloads or preference writes.
 
