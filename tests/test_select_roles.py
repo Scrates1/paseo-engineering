@@ -189,3 +189,39 @@ class SelectionTests(ReviewFixture):
         skipped = {(r["role"], r["id"]): r["reason"] for r in result["skipped"]}
         self.assertEqual(skipped[("worker", "ds_flash")], "quota_exhausted")
         self.assertNotIn("deepseek", (self.home / "quota-v1/state.json").read_text())
+
+    def test_personal_agent_system_prompt_passthrough_and_disabled_skip(self):
+        self.profiles.append(dict(
+            self.profiles[2],
+            id="personal_off",
+            name="Disabled Personal Agent",
+            enabled=False,
+            systemPrompt="Should be skipped when disabled",
+        ))
+        self.profiles.append(dict(
+            self.profiles[2],
+            id="personal_bad_prompt",
+            name="Bad Prompt Agent",
+            systemPrompt=123,
+        ))
+        self.profiles.append(dict(
+            self.profiles[2],
+            id="personal_architect",
+            name="  Personal Architect  ",
+            systemPrompt="  Focus on clean root invariants.\r\nZero redundant compatibility shims.  ",
+        ))
+        self.routes["roles"].update(
+            worker=["personal_off", "personal_bad_prompt", "personal_architect", "primary"],
+            reviewer=["paseo_eng_reviewer_gemini"],
+        )
+        self.configure((50, 50))
+        result = self.select("worker")
+        self.assertEqual(result["selected"]["id"], "personal_architect")
+        self.assertEqual(result["selected"]["profileName"], "Personal Architect")
+        self.assertEqual(
+            result["selected"]["systemPrompt"],
+            "Focus on clean root invariants.\nZero redundant compatibility shims.",
+        )
+        skipped = {(r["role"], r["id"]): r["reason"] for r in result["skipped"]}
+        self.assertEqual(skipped[("worker", "personal_off")], "inactive_profile")
+        self.assertEqual(skipped[("worker", "personal_bad_prompt")], "invalid_system_prompt")

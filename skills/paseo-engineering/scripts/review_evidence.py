@@ -303,6 +303,17 @@ def verified_model(client, full):
     return provider, leaf, group, matches[0]
 
 
+def _normalize_system_prompt(raw):
+    if raw is None:
+        return None
+    _require(isinstance(raw, str) and "\0" not in raw, "invalid_system_prompt")
+    normalized = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        return None
+    _require(len(normalized) <= 16384, "invalid_system_prompt")
+    return normalized
+
+
 def _options(profile, provider, model):
     thinking, mode = profile.get("thinkingOptionId"), profile.get("modeId")
     choices = model.get("thinkingOptionIds")
@@ -319,8 +330,16 @@ def _options(profile, provider, model):
                 ids = entry["modeIds"]
                 _require(isinstance(ids, list) and ids.count(mode) == 1, "unsupported_mode")
                 known = True
+    raw_name = profile.get("name")
+    profile_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+    system_prompt = _normalize_system_prompt(profile.get("systemPrompt"))
+    extra = {}
+    if profile_name is not None:
+        extra["profileName"] = profile_name
+    if system_prompt is not None:
+        extra["systemPrompt"] = system_prompt
     return dict(thinkingOptionId=thinking, requestedModeId=mode, modeVerified=known,
-                modeId=mode if known else None)
+                modeId=mode if known else None, **extra)
 
 
 def _candidate(client, rows, key, quota):

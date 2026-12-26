@@ -900,7 +900,7 @@ class RepoValidationTest(unittest.TestCase):
                 prompt = fleet["append_system_prompt"]
                 self.assertIn(choice, prompt)
                 self.assertIn("[Explorer]", prompt.split("Gear 1")[0])
-                self.assertNotRegex(prompt + " ".join(p["notes"] for p in fleet["profiles"]), ban)
+                self.assertNotRegex(prompt + " ".join(p.get("notes", "") for p in fleet["profiles"]), ban)
                 readme = (REPO_ROOT / f"README{suffix}.md").read_text(encoding="utf-8")
                 self.assertNotRegex(readme, r"primary session without children|不提前调用子会话|single-session discovery|主会话探源")
                 diagram = readme.split("sequenceDiagram", 1)[1].split("```", 1)[0]
@@ -915,9 +915,11 @@ class RepoValidationTest(unittest.TestCase):
             self.assertEqual(en[key], zh[key], f"Top-level technical field drift: {key}")
 
         self.assertEqual(len(en["profiles"]), len(zh["profiles"]))
-        localized = ("name", "notes")
+        localized = ("name",)
         for en_p, zh_p in zip(en["profiles"], zh["profiles"]):
             with self.subTest(profile=en_p.get("id")):
+                self.assertNotIn("notes", en_p)
+                self.assertNotIn("notes", zh_p)
                 self.assertEqual(set(en_p.keys()), set(zh_p.keys()))
                 for key in en_p:
                     if key not in localized:
@@ -959,7 +961,8 @@ class RepoValidationTest(unittest.TestCase):
                     "paseo_eng_reviewer_codex": ("gpt-6.3-astra", "xhigh"),
                 })
                 for profile in data[key]:
-                    self.assertNotRegex(" ".join(profile[k] for k in ("provider", "model", "name", "notes")),
+                    self.assertNotIn("notes", profile)
+                    self.assertNotRegex(" ".join(profile[k] for k in ("provider", "model", "name")),
                                         r"(?i)claude|anthropic|opus|sonnet|haiku")
                 ag_entries = [p for p in data[key] if p.get("provider") == "antigravity"]
                 self.assertEqual(len(ag_entries), len(expected_antigravity))
@@ -1043,6 +1046,22 @@ class RepoValidationTest(unittest.TestCase):
         self.assertIn("Perspective Allocation Across Existing Roles", eng_skill)
         self.assertIn("no new profile", eng_skill)
         self.assertIn("zero nested subagent dispatching", eng_skill)
+
+    def test_workflow_manifest_declares_six_roles_and_three_gears_cleanly(self) -> None:
+        wf_path = REPO_ROOT / "skills" / "paseo-engineering" / "workflow.json"
+        wf = json.loads(wf_path.read_text(encoding="utf-8"))
+        self.assertEqual(wf["version"], 1)
+        self.assertEqual(wf["skill"], "paseo-engineering")
+        role_ids = [r["id"] for r in wf["roles"]]
+        self.assertEqual(role_ids, ["coordinator", "triage", "explorer", "redteam", "worker", "reviewer"])
+        writable_ids = [r["id"] for r in wf["roles"] if r.get("writable")]
+        self.assertEqual(writable_ids, ["worker"])
+        self.assertEqual([m["id"] for m in wf["modes"]], ["gear-1", "gear-2", "gear-3"])
+        role_set = set(role_ids)
+        for mode in wf["modes"]:
+            self.assertTrue(mode["stages"])
+            for stage in mode["stages"]:
+                self.assertIn(stage["role"], role_set)
 
 
 if __name__ == "__main__":

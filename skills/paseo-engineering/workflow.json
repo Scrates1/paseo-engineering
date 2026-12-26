@@ -1,0 +1,247 @@
+{
+  "version": 1,
+  "skill": "paseo-engineering",
+  "roles": [
+    {
+      "id": "coordinator",
+      "tag": "[Coordinator]",
+      "writable": false,
+      "name": {
+        "en": "Coordinator",
+        "zh-CN": "总诊·协调官"
+      },
+      "summary": {
+        "en": "Leads read-only diagnosis, aligns architecture, enforces workflow gates, and runs conflict-free merges.",
+        "zh-CN": "主导只读诊断与方案对齐，维护流程门禁并执行无冲突合入，不直接编写业务代码。"
+      }
+    },
+    {
+      "id": "triage",
+      "tag": "[Triage]",
+      "writable": false,
+      "name": {
+        "en": "Essence Triage",
+        "zh-CN": "本质分流官"
+      },
+      "summary": {
+        "en": "Traces symptoms back to root invariant violations, sweeps sibling defects, and slices compound tasks.",
+        "zh-CN": "顺因果链定位不变量破坏根因，普查同源漏点并拆分隔离任务切片。"
+      }
+    },
+    {
+      "id": "explorer",
+      "tag": "[Explorer]",
+      "writable": false,
+      "name": {
+        "en": "Orthogonal Explorer",
+        "zh-CN": "正交探路员"
+      },
+      "summary": {
+        "en": "Conducts read-only source comparisons, external prior-art surveys, and candidate design trade-offs.",
+        "zh-CN": "按需执行只读源码对照、外部先验调研与多候选方案权衡。"
+      }
+    },
+    {
+      "id": "redteam",
+      "tag": "[Red-Team]",
+      "writable": false,
+      "name": {
+        "en": "Red-Team Skeptic",
+        "zh-CN": "独立红队官"
+      },
+      "summary": {
+        "en": "Falsifies candidate designs against live code, boundary bypasses, and worst-case failure modes.",
+        "zh-CN": "对照真实源码独立证伪候选方案，挖掘绕过边界与最坏失效场景。"
+      }
+    },
+    {
+      "id": "worker",
+      "tag": "[Worker]",
+      "writable": true,
+      "name": {
+        "en": "Isolated Worker",
+        "zh-CN": "隔离执行员"
+      },
+      "summary": {
+        "en": "Sole writable role inside an isolated Git worktree: reproduces root cause, implements clean fixes, and commits tests.",
+        "zh-CN": "唯一可写角色，在独立 Git worktree 中复现根因、完成源头实现并提交反例测试。"
+      }
+    },
+    {
+      "id": "reviewer",
+      "tag": "[Reviewer]",
+      "writable": false,
+      "name": {
+        "en": "Independent Reviewer",
+        "zh-CN": "独立审查官"
+      },
+      "summary": {
+        "en": "Audits committed diffs, counterexample tests, and verification logs from an independent read-only session.",
+        "zh-CN": "在独立只读会话中审查已提交差异、反例单测与原始验证日志。"
+      }
+    }
+  ],
+  "modes": [
+    {
+      "id": "gear-1",
+      "name": {
+        "en": "Gear 1 · Fast Fix",
+        "zh-CN": "Gear 1 · 快速修复"
+      },
+      "summary": {
+        "en": "Localized single-module bug fix with isolated implementation and independent diff audit.",
+        "zh-CN": "面向边界清晰的单点问题：本质分流 → 隔离实现 → 独立终审 → 合入验证。"
+      },
+      "stages": [
+        {
+          "id": "triage",
+          "name": { "en": "Root Triage", "zh-CN": "本质分流" },
+          "role": "triage",
+          "count": "1"
+        },
+        {
+          "id": "implement",
+          "name": { "en": "Isolated Fix", "zh-CN": "隔离实现" },
+          "role": "worker",
+          "count": "1"
+        },
+        {
+          "id": "postreview",
+          "name": { "en": "Post-Review", "zh-CN": "独立终审" },
+          "role": "reviewer",
+          "count": "1"
+        },
+        {
+          "id": "integrate",
+          "name": { "en": "Merge & Verify", "zh-CN": "合入验证" },
+          "role": "coordinator",
+          "count": "1"
+        }
+      ]
+    },
+    {
+      "id": "gear-2",
+      "name": {
+        "en": "Gear 2 · Deep Solve",
+        "zh-CN": "Gear 2 · 深度攻坚"
+      },
+      "summary": {
+        "en": "Cross-module feature or architecture work with Red-Team falsification, dual Pre-Review, and dual Post-Review.",
+        "zh-CN": "面向跨模块架构与复杂特性：探路反证 → 人工拍板 → 双路预审 → 隔离实现 → 双路终审 → 合入。"
+      },
+      "stages": [
+        {
+          "id": "triage",
+          "name": { "en": "Root Triage", "zh-CN": "本质分流" },
+          "role": "triage",
+          "count": "1"
+        },
+        {
+          "id": "explore",
+          "name": { "en": "Explore", "zh-CN": "正交探路" },
+          "role": "explorer",
+          "count": "0..2",
+          "parallel": true
+        },
+        {
+          "id": "redteam",
+          "name": { "en": "Red-Team", "zh-CN": "红队反证" },
+          "role": "redteam",
+          "count": "1"
+        },
+        {
+          "id": "align",
+          "name": { "en": "User Align", "zh-CN": "方案对齐" },
+          "role": "coordinator",
+          "count": "1",
+          "humanStop": true
+        },
+        {
+          "id": "prereview",
+          "name": { "en": "Dual Pre-Review", "zh-CN": "双路预审 A/B" },
+          "role": "reviewer",
+          "count": "2",
+          "parallel": true
+        },
+        {
+          "id": "implement",
+          "name": { "en": "Isolated Build", "zh-CN": "隔离实现" },
+          "role": "worker",
+          "count": "1..2",
+          "parallel": true
+        },
+        {
+          "id": "postreview",
+          "name": { "en": "Dual Post-Review", "zh-CN": "双路终审 A/B" },
+          "role": "reviewer",
+          "count": "2",
+          "parallel": true
+        },
+        {
+          "id": "integrate",
+          "name": { "en": "Merge & Verify", "zh-CN": "合入验证" },
+          "role": "coordinator",
+          "count": "1"
+        }
+      ]
+    },
+    {
+      "id": "gear-3",
+      "name": {
+        "en": "Gear 3 · Explore & Spike",
+        "zh-CN": "Gear 3 · 探索试炼"
+      },
+      "summary": {
+        "en": "High-uncertainty research & PoC validation with bounded throwaway spike, data audit, and Go/Pivot/Kill decision.",
+        "zh-CN": "面向高不确定性课题：正交调研 → 事前验尸 → 试炼契约 → 轻量 PoC → 实证审计 → 路线裁决。"
+      },
+      "stages": [
+        {
+          "id": "triage",
+          "name": { "en": "Problem Framing", "zh-CN": "问题界定" },
+          "role": "triage",
+          "count": "1"
+        },
+        {
+          "id": "explore",
+          "name": { "en": "Prior-Art Survey", "zh-CN": "正交调研" },
+          "role": "explorer",
+          "count": "1..2",
+          "parallel": true
+        },
+        {
+          "id": "redteam",
+          "name": { "en": "Pre-Mortem", "zh-CN": "事前验尸" },
+          "role": "redteam",
+          "count": "1"
+        },
+        {
+          "id": "spike-contract",
+          "name": { "en": "Spike Contract", "zh-CN": "试炼契约" },
+          "role": "coordinator",
+          "count": "1",
+          "humanStop": true
+        },
+        {
+          "id": "spike",
+          "name": { "en": "PoC Spike", "zh-CN": "隔离试炼" },
+          "role": "worker",
+          "count": "1"
+        },
+        {
+          "id": "audit",
+          "name": { "en": "Evidence Audit", "zh-CN": "实证审计" },
+          "role": "reviewer",
+          "count": "1"
+        },
+        {
+          "id": "decision",
+          "name": { "en": "Go / Pivot / Kill", "zh-CN": "路线裁决" },
+          "role": "coordinator",
+          "count": "1",
+          "humanStop": true
+        }
+      ]
+    }
+  ]
+}

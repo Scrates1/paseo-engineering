@@ -7,8 +7,7 @@
       "provider": "antigravity",
       "model": "gemini-4-carbon",
       "modeId": "full-access",
-      "thinkingOptionId": "high",
-      "notes": "Lead read-only diagnosis and research, delegate checks as needed and own the final judgment. Maintain snapshots and the ledger. Once a plan is chosen and implementation authorized, follow the gear gates, merge without conflicts and verify. Never write production code or resolve conflicts manually."
+      "thinkingOptionId": "high"
     },
     {
       "id": "paseo_eng_triage",
@@ -16,8 +15,7 @@
       "provider": "antigravity",
       "model": "gemini-4-carbon",
       "modeId": "full-access",
-      "thinkingOptionId": "high",
-      "notes": "Read-only bound (prompt + snapshot verified): traces causal chains from symptom site X to root invariant violation Y, sweeps for sibling defects, slices compound tasks, and emits the Essence Triage & Dispatch Card."
+      "thinkingOptionId": "high"
     },
     {
       "id": "paseo_eng_explorer",
@@ -25,8 +23,7 @@
       "provider": "antigravity",
       "model": "gemini-4-carbon",
       "modeId": "full-access",
-      "thinkingOptionId": "high",
-      "notes": "Independently check sources or compare code on request. Read-only (prompt and snapshot verified). Compare three designs in Gear 2 or external approaches and real samples in Gear 3. Return evidence to the Coordinator without spawning children."
+      "thinkingOptionId": "high"
     },
     {
       "id": "paseo_eng_redteam_codex",
@@ -34,8 +31,7 @@
       "provider": "codex",
       "model": "gpt-6.3-astra",
       "modeId": "auto-review",
-      "thinkingOptionId": "xhigh",
-      "notes": "Read-only independent skeptic under review-policy.json. This role falsifies candidate designs against live source/bytecode (Gear 2) or runs pre-mortems on real hard samples (Gear 3)."
+      "thinkingOptionId": "xhigh"
     },
     {
       "id": "paseo_eng_worker_gemini",
@@ -43,8 +39,7 @@
       "provider": "antigravity",
       "model": "gemini-4-carbon",
       "modeId": "full-access",
-      "thinkingOptionId": "high",
-      "notes": "Bound to a dedicated Git worktree (--workspace + --cwd) & isolated package cache: verifies root hypothesis dynamically first (re-triages on mismatch), then commits root fixes + counterexample tests or throwaway PoC spikes."
+      "thinkingOptionId": "high"
     },
     {
       "id": "paseo_eng_reviewer_gemini",
@@ -52,8 +47,7 @@
       "provider": "antigravity",
       "model": "gemini-4-neon",
       "modeId": "full-access",
-      "thinkingOptionId": "xhigh",
-      "notes": "Independent read-only auditor under review-policy.json. This role audits committed worktree git diffs, counterexample tests, artifact purity, and raw PoC/benchmark logs. BLOCKING requires a constructible counterexample."
+      "thinkingOptionId": "xhigh"
     },
     {
       "id": "paseo_eng_worker_codex",
@@ -61,8 +55,7 @@
       "provider": "codex",
       "model": "gpt-6.3-astra",
       "modeId": "full-access",
-      "thinkingOptionId": "high",
-      "notes": "Bound to a dedicated Git worktree (--workspace + --cwd) & isolated package cache: verifies root-cause assumptions first, commits root fixes and counterexample tests, and returns raw verification logs."
+      "thinkingOptionId": "high"
     },
     {
       "id": "paseo_eng_reviewer_codex",
@@ -70,8 +63,7 @@
       "provider": "codex",
       "model": "gpt-6.3-astra",
       "modeId": "auto-review",
-      "thinkingOptionId": "xhigh",
-      "notes": "Read-only bound (prompt + Coordinator main/worktree snapshot verified) independent skeptic/auditor under review-policy.json. This role performs Red-Team falsification, dual-lens diff review, and raw data audits."
+      "thinkingOptionId": "xhigh"
     }
   ]
 }
