@@ -1052,6 +1052,7 @@ class RepoValidationTest(unittest.TestCase):
         wf = json.loads(wf_path.read_text(encoding="utf-8"))
         self.assertEqual(wf["version"], 1)
         self.assertEqual(wf["skill"], "paseo-engineering")
+        self.assertEqual(wf["defaultMode"], "gear-2")
         role_ids = [r["id"] for r in wf["roles"]]
         self.assertEqual(role_ids, ["coordinator", "triage", "explorer", "redteam", "worker", "reviewer"])
         writable_ids = [r["id"] for r in wf["roles"] if r.get("writable")]
@@ -1060,8 +1061,13 @@ class RepoValidationTest(unittest.TestCase):
         role_set = set(role_ids)
         for mode in wf["modes"]:
             self.assertTrue(mode["stages"])
+            self.assertTrue(mode.get("edges"))
+            stage_ids = {st["id"] for st in mode["stages"]}
             for stage in mode["stages"]:
                 self.assertIn(stage["role"], role_set)
+            for edge in mode["edges"]:
+                self.assertIn(edge["from"], stage_ids)
+                self.assertIn(edge["to"], stage_ids)
 
 
 if __name__ == "__main__":

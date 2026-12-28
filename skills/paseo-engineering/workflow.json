@@ -1,6 +1,7 @@
 {
   "version": 1,
   "skill": "paseo-engineering",
+  "defaultMode": "gear-2",
   "roles": [
     {
       "id": "coordinator",
@@ -12,7 +13,7 @@
       },
       "summary": {
         "en": "Leads read-only diagnosis, aligns architecture, enforces workflow gates, and runs conflict-free merges.",
-        "zh-CN": "主导只读诊断与方案对齐，维护流程门禁并执行无冲突合入，不直接编写业务代码。"
+        "zh-CN": "主导只读诊断与方案对齐，维护流程门禁并执行串行无冲突合入，不直接编写业务代码。"
       }
     },
     {
@@ -24,8 +25,8 @@
         "zh-CN": "本质分流官"
       },
       "summary": {
-        "en": "Traces symptoms back to root invariant violations, sweeps sibling defects, and slices compound tasks.",
-        "zh-CN": "顺因果链定位不变量破坏根因，普查同源漏点并拆分隔离任务切片。"
+        "en": "Traces symptoms back to broken root invariants, sweeps sibling defects, and slices compound tasks.",
+        "zh-CN": "顺因果链定位被破坏的不变量根因，普查同源漏点并切分隔离任务。"
       }
     },
     {
@@ -38,7 +39,7 @@
       },
       "summary": {
         "en": "Conducts read-only source comparisons, external prior-art surveys, and candidate design trade-offs.",
-        "zh-CN": "按需执行只读源码对照、外部先验调研与多候选方案权衡。"
+        "zh-CN": "执行只读源码对照、外部先验调研与多范式候选方案权衡。"
       }
     },
     {
@@ -51,7 +52,7 @@
       },
       "summary": {
         "en": "Falsifies candidate designs against live code, boundary bypasses, and worst-case failure modes.",
-        "zh-CN": "对照真实源码独立证伪候选方案，挖掘绕过边界与最坏失效场景。"
+        "zh-CN": "对照真实源码独立证伪候选方案，挖掘绕过边界、锁序反转与最坏失效场景。"
       }
     },
     {
@@ -76,8 +77,8 @@
         "zh-CN": "独立审查官"
       },
       "summary": {
-        "en": "Audits committed diffs, counterexample tests, and verification logs from an independent read-only session.",
-        "zh-CN": "在独立只读会话中审查已提交差异、反例单测与原始验证日志。"
+        "en": "Audits specs, committed diffs, counterexample tests, and raw benchmark logs in distinct read-only sessions.",
+        "zh-CN": "在独立只读会话中执行预审、代码差异终审、反例覆盖核验与原始数据审计。"
       }
     }
   ],
@@ -89,34 +90,56 @@
         "zh-CN": "Gear 1 · 快速修复"
       },
       "summary": {
-        "en": "Localized single-module bug fix with isolated implementation and independent diff audit.",
-        "zh-CN": "面向边界清晰的单点问题：本质分流 → 隔离实现 → 独立终审 → 合入验证。"
+        "en": "Unambiguous single-cause fix: Root Triage → Isolated Worktree Fix → Independent Post-Review → Serial Merge.",
+        "zh-CN": "面向因果清晰的单点问题：本质分流 → 隔离工作树修复 → 独立终审（含退回闭环）→ 合入验证。"
       },
       "stages": [
         {
           "id": "triage",
           "name": { "en": "Root Triage", "zh-CN": "本质分流" },
+          "summary": {
+            "en": "Pinpoint broken invariant and sweep sibling sites.",
+            "zh-CN": "定位单一根因并排查同源漏点。"
+          },
           "role": "triage",
           "count": "1"
         },
         {
           "id": "implement",
-          "name": { "en": "Isolated Fix", "zh-CN": "隔离实现" },
+          "name": { "en": "Isolated Fix", "zh-CN": "隔离工作树修复" },
+          "summary": {
+            "en": "Fix root cause and commit regression test in isolated worktree.",
+            "zh-CN": "在独立 worktree 完成根因修复与回归单测。"
+          },
           "role": "worker",
           "count": "1"
         },
         {
           "id": "postreview",
-          "name": { "en": "Post-Review", "zh-CN": "独立终审" },
+          "name": { "en": "Independent Review", "zh-CN": "跨会话独立终审" },
+          "summary": {
+            "en": "Distinct read-only session verifies diff and raw test output.",
+            "zh-CN": "独立只读会话核验代码差异与测试结果。"
+          },
           "role": "reviewer",
           "count": "1"
         },
         {
           "id": "integrate",
-          "name": { "en": "Merge & Verify", "zh-CN": "合入验证" },
+          "name": { "en": "Merge & Verify", "zh-CN": "合入与全量验证" },
+          "summary": {
+            "en": "Fast-forward merge, verify clean main tree, and archive worktree.",
+            "zh-CN": "无冲突合入主干，通过全量验证后归档工作树。"
+          },
           "role": "coordinator",
           "count": "1"
         }
+      ],
+      "edges": [
+        { "from": "triage", "to": "implement" },
+        { "from": "implement", "to": "postreview" },
+        { "from": "postreview", "to": "integrate", "label": "PASS" },
+        { "from": "postreview", "to": "implement", "kind": "feedback", "label": "BLOCKING" }
       ]
     },
     {
@@ -126,63 +149,132 @@
         "zh-CN": "Gear 2 · 深度攻坚"
       },
       "summary": {
-        "en": "Cross-module feature or architecture work with Red-Team falsification, dual Pre-Review, and dual Post-Review.",
-        "zh-CN": "面向跨模块架构与复杂特性：探路反证 → 人工拍板 → 双路预审 → 隔离实现 → 双路终审 → 合入。"
+        "en": "Cross-module architecture & complex features: 3-paradigm explore → Red-Team → Human Align → Dual Pre-Review (1→2) → Isolated Worktree → Dual Post-Review (1→2) → Serial Merge.",
+        "zh-CN": "面向跨模块架构与复杂特性：本质分流 → 三范式探路 → 红队证伪 → 人工拍板 → 双路并行预审(1→2) → 隔离实现 → 双路并行终审(1→2) → 串行合入。"
       },
       "stages": [
         {
           "id": "triage",
           "name": { "en": "Root Triage", "zh-CN": "本质分流" },
+          "summary": {
+            "en": "Trace symptom X to broken invariant Y and classify risk before any code edit.",
+            "zh-CN": "定位不变量破坏根因与风险分级，登记分流卡。"
+          },
           "role": "triage",
           "count": "1"
         },
         {
           "id": "explore",
-          "name": { "en": "Explore", "zh-CN": "正交探路" },
+          "name": { "en": "3-Paradigm Explore", "zh-CN": "三范式探路" },
+          "summary": {
+            "en": "Compare Incremental, Structural, and Boundary-Shift designs with live source evidence.",
+            "zh-CN": "对比局部增量、结构重塑与边界消解三种范式。"
+          },
           "role": "explorer",
           "count": "0..2",
           "parallel": true
         },
         {
           "id": "redteam",
-          "name": { "en": "Red-Team", "zh-CN": "红队反证" },
+          "name": { "en": "Red-Team Falsify", "zh-CN": "独立红队证伪" },
+          "summary": {
+            "en": "Independent session hunts for premise flaws, unguarded entry points, and over-engineering.",
+            "zh-CN": "独立会话查重、猎捕绕过路径与过度设计。"
+          },
           "role": "redteam",
           "count": "1"
         },
         {
           "id": "align",
-          "name": { "en": "User Align", "zh-CN": "方案对齐" },
+          "name": { "en": "Align & Bind Plan", "zh-CN": "方案拍板与绑定" },
+          "summary": {
+            "en": "Single default human stop: confirm slices and pin SHA-256 verification command.",
+            "zh-CN": "唯一默认人工停点：确认切片并锁定验证命令哈希。"
+          },
           "role": "coordinator",
           "count": "1",
           "humanStop": true
         },
         {
-          "id": "prereview",
-          "name": { "en": "Dual Pre-Review", "zh-CN": "双路预审 A/B" },
+          "id": "prereview-a",
+          "name": { "en": "Pre-Review A · Semantics", "zh-CN": "预审 A · 语义不变量" },
+          "summary": {
+            "en": "Audits spec behavioral equivalence, state lifecycle, and concurrency safety.",
+            "zh-CN": "独立审查规格的语义等价性、状态生命周期与并发安全。"
+          },
           "role": "reviewer",
-          "count": "2",
+          "count": "1",
+          "parallel": true
+        },
+        {
+          "id": "prereview-b",
+          "name": { "en": "Pre-Review B · Isolation", "zh-CN": "预审 B · 验证与隔离" },
+          "summary": {
+            "en": "Audits counterexample test sharpness, zero cache pollution, and benchmark fairness.",
+            "zh-CN": "独立审查反例单测有效性、工作树零污染与对比公平性。"
+          },
+          "role": "reviewer",
+          "count": "1",
           "parallel": true
         },
         {
           "id": "implement",
-          "name": { "en": "Isolated Build", "zh-CN": "隔离实现" },
+          "name": { "en": "Isolated Worktree Build", "zh-CN": "隔离工作树实现" },
+          "summary": {
+            "en": "Reproduces root cause, implements clean fix, and commits counterexample tests in isolated worktree.",
+            "zh-CN": "在隔离 Git worktree 中复现根因、实现修复并提交反例测试。"
+          },
           "role": "worker",
           "count": "1..2",
           "parallel": true
         },
         {
-          "id": "postreview",
-          "name": { "en": "Dual Post-Review", "zh-CN": "双路终审 A/B" },
+          "id": "postreview-a",
+          "name": { "en": "Post-Review A · Lens A", "zh-CN": "终审 A · 差异与锁序" },
+          "summary": {
+            "en": "Line-by-line diff audit on pinned HEAD for semantic equivalence and lock/error safety.",
+            "zh-CN": "锁定提交哈希逐行审查代码语义、锁顺序与异常降级。"
+          },
           "role": "reviewer",
-          "count": "2",
+          "count": "1",
+          "parallel": true
+        },
+        {
+          "id": "postreview-b",
+          "name": { "en": "Post-Review B · Lens B", "zh-CN": "终审 B · 反例与纯净度" },
+          "summary": {
+            "en": "Audits counterexample test coverage, raw verification logs, and zero main-tree pollution.",
+            "zh-CN": "独立核验反例覆盖率、原始测试日志与主工作区零污染。"
+          },
+          "role": "reviewer",
+          "count": "1",
           "parallel": true
         },
         {
           "id": "integrate",
-          "name": { "en": "Merge & Verify", "zh-CN": "合入验证" },
+          "name": { "en": "Serial Merge & Verify", "zh-CN": "串行合入与总验" },
+          "summary": {
+            "en": "Requires PASS from both lenses on identical HEAD, runs conflict-free merge and bound full suite.",
+            "zh-CN": "双路终审同提交全过方可无冲突合入，跑通全量绑定测试后归档。"
+          },
           "role": "coordinator",
           "count": "1"
         }
+      ],
+      "edges": [
+        { "from": "triage", "to": "explore" },
+        { "from": "explore", "to": "redteam" },
+        { "from": "redteam", "to": "align" },
+        { "from": "align", "to": "prereview-a" },
+        { "from": "align", "to": "prereview-b" },
+        { "from": "prereview-a", "to": "implement" },
+        { "from": "prereview-b", "to": "implement" },
+        { "from": "implement", "to": "postreview-a" },
+        { "from": "implement", "to": "postreview-b" },
+        { "from": "postreview-a", "to": "integrate", "label": "PASS" },
+        { "from": "postreview-b", "to": "integrate", "label": "PASS" },
+        { "from": "postreview-a", "to": "implement", "kind": "feedback", "label": "BLOCKING" },
+        { "from": "postreview-b", "to": "implement", "kind": "feedback", "label": "BLOCKING" }
       ]
     },
     {
@@ -192,55 +284,129 @@
         "zh-CN": "Gear 3 · 探索试炼"
       },
       "summary": {
-        "en": "High-uncertainty research & PoC validation with bounded throwaway spike, data audit, and Go/Pivot/Kill decision.",
-        "zh-CN": "面向高不确定性课题：正交调研 → 事前验尸 → 试炼契约 → 轻量 PoC → 实证审计 → 路线裁决。"
+        "en": "Unproven 0→1 directions: Dual External/Internal Recon (1→2) → Pre-Mortem → Spike Contract → Throwaway PoC → Raw Data Audit → Go / Pivot / Kill.",
+        "zh-CN": "面向高不确定性课题：外部/内部双路摸底(1→2) → 事前验尸 → 试炼契约 → 隔离 PoC → 原始数据审计 → Go / Pivot / Kill 路线分流。"
       },
       "stages": [
         {
           "id": "triage",
           "name": { "en": "Problem Framing", "zh-CN": "问题界定" },
+          "summary": {
+            "en": "Define core uncertainty and hard resource/latency constraints.",
+            "zh-CN": "界定核心不确定性与硬性资源时延边界。"
+          },
           "role": "triage",
           "count": "1"
         },
         {
-          "id": "explore",
-          "name": { "en": "Prior-Art Survey", "zh-CN": "正交调研" },
+          "id": "explore-ext",
+          "name": { "en": "External Prior-Art", "zh-CN": "外部先验与上限" },
+          "summary": {
+            "en": "Survey 2–4 external approaches, structural ceilings, and known failure modes.",
+            "zh-CN": "调研外部成熟方案的结构上限与已知失效模式。"
+          },
           "role": "explorer",
-          "count": "1..2",
+          "count": "1",
+          "parallel": true
+        },
+        {
+          "id": "explore-int",
+          "name": { "en": "Internal Hard Samples", "zh-CN": "内部硬样本摸底" },
+          "summary": {
+            "en": "Extract 3–5 real hard workload samples and map host extension points.",
+            "zh-CN": "提取仓库真实硬痛点样本与扩展点约束。"
+          },
+          "role": "explorer",
+          "count": "1",
           "parallel": true
         },
         {
           "id": "redteam",
           "name": { "en": "Pre-Mortem", "zh-CN": "事前验尸" },
+          "summary": {
+            "en": "Assume the direction failed 6 months later—identify what killed it against real samples.",
+            "zh-CN": "假设半年后路线失败，基于真实硬样本反推致命死因。"
+          },
           "role": "redteam",
           "count": "1"
         },
         {
           "id": "spike-contract",
-          "name": { "en": "Spike Contract", "zh-CN": "试炼契约" },
+          "name": { "en": "Spike Contract", "zh-CN": "锁定试炼契约" },
+          "summary": {
+            "en": "Human Gate 1: lock single hypothesis, real samples, and Go vs Kill thresholds.",
+            "zh-CN": "人工停点 1：锁定单一假设、真实样本与量化 Go/Kill 阈值。"
+          },
           "role": "coordinator",
           "count": "1",
           "humanStop": true
         },
         {
           "id": "spike",
-          "name": { "en": "PoC Spike", "zh-CN": "隔离试炼" },
+          "name": { "en": "Throwaway Worktree PoC", "zh-CN": "隔离抛弃式试炼" },
+          "summary": {
+            "en": "Fast signal PoC in isolated spike worktree; never merged directly into main.",
+            "zh-CN": "在隔离试炼分支快速验证真实信号，严禁直接合入主干。"
+          },
           "role": "worker",
-          "count": "1"
+          "count": "1..2",
+          "parallel": true
         },
         {
           "id": "audit",
-          "name": { "en": "Evidence Audit", "zh-CN": "实证审计" },
+          "name": { "en": "Raw Data Audit", "zh-CN": "原始数据独立审计" },
+          "summary": {
+            "en": "Verifies zero hardcoded stubs, clean main tree, and genuine latency/accuracy metrics.",
+            "zh-CN": "核查无硬编码作弊、主树未受污染且实测指标真实可复现。"
+          },
           "role": "reviewer",
           "count": "1"
         },
         {
           "id": "decision",
           "name": { "en": "Go / Pivot / Kill", "zh-CN": "路线裁决" },
+          "summary": {
+            "en": "Human Gate 2: decide Go (fresh Gear 2 slices), Pivot (new contract), or Kill (archive proof).",
+            "zh-CN": "人工停点 2：裁决转入 Gear 2 生产切片、Pivot 重签契约或 Kill 归档销毁。"
+          },
           "role": "coordinator",
           "count": "1",
           "humanStop": true
+        },
+        {
+          "id": "go-gear2",
+          "name": { "en": "Go → Fresh Gear 2", "zh-CN": "Go · 转入正式生产" },
+          "summary": {
+            "en": "Retires throwaway spike branch and opens clean Gear 2 production slices.",
+            "zh-CN": "销毁抛弃式试炼分支，开启全新 Gear 2 正式生产切片。"
+          },
+          "role": "coordinator",
+          "count": "1"
+        },
+        {
+          "id": "kill-archive",
+          "name": { "en": "Kill → Archive Proof", "zh-CN": "Kill · 归档证伪结论" },
+          "summary": {
+            "en": "Archives empirical proof of infeasibility and removes temporary spike worktree.",
+            "zh-CN": "归档不可行实证数据并清理临时试炼工作树。"
+          },
+          "role": "coordinator",
+          "count": "1"
         }
+      ],
+      "edges": [
+        { "from": "triage", "to": "explore-ext" },
+        { "from": "triage", "to": "explore-int" },
+        { "from": "explore-ext", "to": "redteam" },
+        { "from": "explore-int", "to": "redteam" },
+        { "from": "redteam", "to": "spike-contract" },
+        { "from": "spike-contract", "to": "spike" },
+        { "from": "spike", "to": "audit" },
+        { "from": "audit", "to": "decision", "label": "PASS" },
+        { "from": "decision", "to": "go-gear2", "label": "Go" },
+        { "from": "decision", "to": "kill-archive", "label": "Kill" },
+        { "from": "audit", "to": "spike", "kind": "feedback", "label": "BLOCKING" },
+        { "from": "decision", "to": "spike-contract", "kind": "feedback", "label": "Pivot" }
       ]
     }
   ]
