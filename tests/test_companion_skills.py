@@ -200,9 +200,11 @@ class PrivacyScannerTest(unittest.TestCase):
             slack_tok = "xox" + "b-" + ("1" * 24)
             aws_sts = "ASIA" + ("B" * 16)
             db_uri = "postgres://" + "app:s3cr3tPass" + "@db.example.com:5432/prod"
+            rediss_uri = "rediss://" + ":s3cr3tPass" + "@cache.example.com:6379/0"
+            amqps_uri = "amqps://" + "svc:s3cr3tPass" + "@mq.example.com:5671/"
             real_priv_ip = "http://" + "10." + "1.2.3:8080"
             (repo_bad / "creds.txt").write_text(
-                f"{stripe_tok}\n{slack_tok}\n{aws_sts}\n{db_uri}\n{real_priv_ip}\n",
+                f"{stripe_tok}\n{slack_tok}\n{aws_sts}\n{db_uri}\n{rediss_uri}\n{amqps_uri}\n{real_priv_ip}\n",
                 encoding="utf-8",
             )
             subprocess.run(["git", "add", "."], cwd=repo_bad, check=True, capture_output=True)
@@ -213,6 +215,7 @@ class PrivacyScannerTest(unittest.TestCase):
                 rules,
                 {"stripe_live_key", "slack_token", "aws_access_key", "credential_uri", "private_ipv4"},
             )
+            self.assertEqual(sum(1 for item in bad_res["findings"] if item["rule"] == "credential_uri"), 3)
 
 
 class ReleaseToolTest(unittest.TestCase):
@@ -3224,159 +3227,92 @@ class BranchRulesEngineTest(unittest.TestCase):
         self.assertEqual(empty["provider"], "none")
         self.assertEqual(empty["repoSlug"], "")
 
-    def test_audit_catches_supply_chain_and_release_hazards_and_supports_indentless_yaml(self) -> None:
-        pinned_checkout = "actions/checkout@" + ("a" * 40)
+    def test_host_adapted_governance_audit_and_workflow_listing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             init_git_repo(repo)
             (repo / ".github" / "workflows").mkdir(parents=True)
-            (repo / ".github" / "dependabot.yml").write_text(
-                'version: 2\nupdates:\n  - package-ecosystem: "npm"\n    directory: "/"\n',
-                encoding="utf-8",
-            )
-            (repo / ".github" / "workflows" / "insecure.yml").write_text(
-                "name: Insecure\n"
-                "on: [push, pull_request]\n"
-                "jobs:\n"
-                "  build:\n"
-                "    runs-on: ubuntu-latest\n"
-                "    steps:\n"
-                "      - uses: actions/checkout@v4\n",
-                encoding="utf-8",
-            )
-            (repo / ".github" / "workflows" / "release.yml").write_text(
-                "name: Release\n"
-                "on:\n"
-                "  push:\n"
-                "    tags:\n"
-                "    - v*\n"
-                "permissions:\n"
-                "  contents: read\n"
-                "concurrency:\n"
-                "  group: release-${{ github.ref }}\n"
-                "  cancel-in-progress: true\n"
-                "jobs:\n"
-                "  publish:\n"
-                "    runs-on: ubuntu-latest\n"
-                "    timeout-minutes: 20\n"
-                "    steps:\n"
-                f"      - uses: {pinned_checkout}\n"
-                "        with:\n"
-                "          persist-credentials: false\n",
-                encoding="utf-8",
-            )
+            (repo / ".github" / "workflows" / "ci.yml").write_text("name: CI\non: [push, pull_request]\n", encoding="utf-8")
 
             bad_report = sync_branch_rules.audit_repository_hardening(repo)
             self.assertFalse(bad_report["ok"])
-            rules = {item["rule"] for item in bad_report["findings"]}
-            self.assertIn("missing_governance_file", rules)
-            self.assertIn("missing_least_privilege_permissions", rules)
-            self.assertIn("unpinned_github_action", rules)
-            self.assertIn("checkout_persist_credentials", rules)
-            self.assertIn("missing_job_timeout", rules)
-            self.assertIn("unsafe_release_cancel_in_progress", rules)
-            self.assertIn("missing_dependabot_github_actions", rules)
+            self.assertEqual({item["rule"] for item in bad_report["findings"]}, {"missing_governance_file"})
+            self.assertEqual(bad_report["workflowFiles"], [".github/workflows/ci.yml"])
 
         with tempfile.TemporaryDirectory() as tmp_clean:
             clean_repo = Path(tmp_clean)
             init_git_repo(clean_repo)
             self._write_governance_baseline(clean_repo)
-            (clean_repo / ".github" / "workflows" / "ci.yml").write_text(
-                "name: Clean CI\n"
-                "on:\n"
-                "- push\n"
-                "- pull_request\n"
-                "permissions: {}\n"
-                "jobs:\n"
-                "  verify:\n"
-                "    name: Verify Suite\n"
-                "    runs-on: ubuntu-latest\n"
-                "    timeout-minutes: 10\n"
-                "    steps:\n"
-                "    - name: Checkout\n"
-                f"      uses: {pinned_checkout}\n"
-                "      with:\n"
-                "        persist-credentials: false\n"
-                "    - uses: ./.github/actions/local-helper\n"
-                "    - uses: docker://alpine:3.20\n",
-                encoding="utf-8",
-            )
+            (clean_repo / ".github" / "workflows" / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+            (clean_repo / ".github" / "workflows" / "release.yaml").write_text("name: Release\n", encoding="utf-8")
+            (clean_repo / ".github" / "workflows" / "README.md").write_text("# ignored\n", encoding="utf-8")
+
             clean_report = sync_branch_rules.audit_repository_hardening(clean_repo)
             self.assertTrue(clean_report["ok"], f"Unexpected findings: {clean_report['findings']}")
-            self.assertEqual([c["name"] for c in clean_report["candidateRequiredChecks"]], ["Verify Suite"])
-
-    def test_anti_deadlock_required_check_selection(self) -> None:
-        pinned_checkout = "actions/checkout@" + ("b" * 40)
-        common_job = (
-            "permissions:\n  contents: read\n"
-            "jobs:\n"
-            "  job1:\n"
-            "    name: {job_name}\n"
-            "    runs-on: ubuntu-latest\n"
-            "    timeout-minutes: 10\n"
-            "    steps:\n"
-            f"      - uses: {pinned_checkout}\n"
-            "        with:\n"
-            "          persist-credentials: false\n"
-        )
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            init_git_repo(repo)
-            self._write_governance_baseline(repo)
-
-            (repo / ".github" / "workflows" / "ci.yml").write_text(
-                "name: Main CI\non:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]\n"
-                + common_job.format(job_name="Core Verification"),
-                encoding="utf-8",
-            )
-            (repo / ".github" / "workflows" / "release.yml").write_text(
-                "name: Release\non:\n  push:\n    tags: ['v*']\n"
-                + common_job.format(job_name="Release Gate"),
-                encoding="utf-8",
-            )
-            (repo / ".github" / "workflows" / "docs.yml").write_text(
-                "name: Docs\non:\n  pull_request:\n    paths:\n      - 'docs/**'\n"
-                + common_job.format(job_name="Docs Check"),
-                encoding="utf-8",
-            )
-            (repo / ".github" / "workflows" / "dev.yml").write_text(
-                "name: Dev\non:\n  pull_request:\n    branches: [develop]\n"
-                + common_job.format(job_name="Dev Branch Check"),
-                encoding="utf-8",
-            )
-
-            report = sync_branch_rules.audit_repository_hardening(repo)
-            self.assertTrue(report["ok"], f"Unexpected findings: {report['findings']}")
             self.assertEqual(
-                [c["name"] for c in report["candidateRequiredChecks"]],
-                ["Core Verification"],
+                clean_report["workflowFiles"],
+                [".github/workflows/ci.yml", ".github/workflows/release.yaml"],
             )
-            excluded_paths = {item["workflow"] for item in report["excludedWorkflows"]}
-            self.assertEqual(
-                excluded_paths,
-                {
-                    ".github/workflows/release.yml",
-                    ".github/workflows/docs.yml",
-                    ".github/workflows/dev.yml",
-                },
+
+        # GitLab remote without .github/ must not require .github/dependabot.yml or .github/CODEOWNERS
+        with tempfile.TemporaryDirectory() as tmp_gl:
+            gl_repo = Path(tmp_gl)
+            init_git_repo(gl_repo)
+            subprocess.run(
+                ["git", "remote", "add", "origin", "git@gitlab.com:acme/svc.git"],
+                cwd=gl_repo,
+                check=True,
+                capture_output=True,
             )
+            for rel in ("AGENTS.md", "CONTRIBUTING.md", "SECURITY.md", ".editorconfig", ".gitattributes"):
+                (gl_repo / rel).write_text(f"# {rel}\n", encoding="utf-8")
+            gl_rep = sync_branch_rules.audit_repository_hardening(gl_repo)
+            self.assertTrue(gl_rep["ok"], f"Unexpected GitLab governance findings: {gl_rep['findings']}")
+            self.assertEqual(gl_rep["workflowFiles"], [])
 
     @staticmethod
-    def _build_matrix_fake_api(head_sha: str, stored_rulesets: list[dict], state: dict[str, str]):
+    def _build_pr_discovery_fake_api(head_sha: str, stored_rulesets: list[dict], state: dict[str, str]):
         def fake_github_api(method: str, path: str, *, token: str = "", api_base: str = "", payload=None):
             if path.startswith(f"/repos/acme/widget/commits/{head_sha}/check-runs"):
                 return 200, {
                     "check_runs": [
                         {"name": "Test (ubuntu-latest)", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
                         {"name": "Test (windows-latest)", "status": "completed", "conclusion": state["win"], "app": {"id": 15368}},
+                        {"name": "Push Cache Warm", "status": "completed", "conclusion": "skipped", "app": {"id": 15368}},
                         {"name": "Dependabot", "status": "completed", "conclusion": "success", "app": {"id": 29110}},
                         {"name": "deploy", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
                     ]
                 }
-            if path.startswith("/repos/acme/widget/actions/runs?"):
-                return 200, {"workflow_runs": [{"id": 501, "path": ".github/workflows/ci.yml"}]}
+            if path.startswith(f"/repos/acme/widget/actions/runs?head_sha={head_sha}"):
+                return 200, {
+                    "workflow_runs": [
+                        {
+                            "id": 501,
+                            "path": ".github/workflows/ci.yml",
+                            "event": "pull_request",
+                            "head_sha": head_sha,
+                            "pull_requests": [{"base": {"ref": "main"}}],
+                        },
+                        {"id": 502, "path": ".github/workflows/ci.yml", "event": "push", "head_sha": head_sha},
+                        {"id": 503, "path": ".github/workflows/deleted.yml", "event": "pull_request", "head_sha": head_sha},
+                        {
+                            "id": 504,
+                            "path": ".github/workflows/ci.yml",
+                            "event": "pull_request",
+                            "head_sha": head_sha,
+                            "pull_requests": [{"base": {"ref": "develop"}}],
+                        },
+                    ]
+                }
             if path.startswith("/repos/acme/widget/actions/runs/501/jobs"):
-                return 200, {"jobs": [{"name": "Test (ubuntu-latest)"}, {"name": "Test (windows-latest)"}, {"name": "pages-build-deployment"}]}
+                return 200, {
+                    "jobs": [
+                        {"name": "Test (ubuntu-latest)", "conclusion": "success"},
+                        {"name": "Test (windows-latest)", "conclusion": state["win"]},
+                        {"name": "Push Cache Warm", "conclusion": "skipped"},
+                        {"name": "pages-build-deployment", "conclusion": "success"},
+                    ]
+                }
             if method == "GET" and path.startswith("/repos/acme/widget/rulesets"):
                 return 200, list(stored_rulesets)
             if method == "POST" and path == "/repos/acme/widget/rulesets":
@@ -3397,51 +3333,31 @@ class BranchRulesEngineTest(unittest.TestCase):
 
         return fake_github_api
 
-    def test_live_matrix_expansion_green_cloud_gate_and_idempotent_two_layer_rulesets(self) -> None:
-        pinned_checkout = "actions/checkout@" + ("c" * 40)
+    def test_live_pr_check_discovery_green_gate_and_idempotent_two_layer_rulesets(self) -> None:
         head_sha = "d" * 40
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             init_git_repo(repo)
             self._write_governance_baseline(repo)
-            (repo / ".github" / "workflows" / "ci.yml").write_text(
-                "name: Matrix CI\n"
-                "on: [push, pull_request]\n"
-                "permissions:\n  contents: read\n"
-                "jobs:\n"
-                "  test:\n"
-                "    name: Test (${{ matrix.os }})\n"
-                "    runs-on: ${{ matrix.os }}\n"
-                "    timeout-minutes: 15\n"
-                "    strategy:\n"
-                "      matrix:\n"
-                "        os: [ubuntu-latest, windows-latest]\n"
-                "    steps:\n"
-                f"      - uses: {pinned_checkout}\n"
-                "        with:\n"
-                "          persist-credentials: false\n",
-                encoding="utf-8",
-            )
+            (repo / ".github" / "workflows" / "ci.yml").write_text("name: Matrix CI\n", encoding="utf-8")
+            (repo / ".github" / "workflows" / "release.yml").write_text("name: Release\n", encoding="utf-8")
             report = sync_branch_rules.audit_repository_hardening(repo)
             self.assertTrue(report["ok"])
-            self.assertTrue(report["candidateRequiredChecks"][0]["needsLiveMatrixExpansion"])
 
             stored_rulesets: list[dict] = []
             state = {"win": "failure"}
-            fake_github_api = self._build_matrix_fake_api(head_sha, stored_rulesets, state)
+            fake_github_api = self._build_pr_discovery_fake_api(head_sha, stored_rulesets, state)
 
-            # 1. Refuses to lock when Windows check-run failed or skipped on HEAD
-            for non_green in ("failure", "skipped"):
-                state["win"] = non_green
-                blocked = sync_branch_rules.apply_github_rulesets(
-                    repo_slug="acme/widget", default_branch="main", ref=head_sha, mode="solo",
-                    audit_report=report, token="tok", api_caller=fake_github_api,
-                )
-                self.assertFalse(blocked["ok"])
-                self.assertIn("Test (windows-latest)", blocked["error"])
-                self.assertEqual(len(stored_rulesets), 0)
+            # 1. Refuses to lock when Windows check-run failed on HEAD
+            blocked = sync_branch_rules.apply_github_rulesets(
+                repo_slug="acme/widget", default_branch="main", ref=head_sha, mode="solo",
+                audit_report=report, token="tok", api_caller=fake_github_api,
+            )
+            self.assertFalse(blocked["ok"])
+            self.assertIn("Test (windows-latest)", blocked["error"])
+            self.assertEqual(len(stored_rulesets), 0)
 
-            # 2. Once cloud CI is green, solo mode creates 2 layered rulesets cleanly
+            # 2. Once cloud CI is green, solo mode discovers non-skipped PR jobs and creates 2 layered rulesets
             state["win"] = "success"
             created_res = sync_branch_rules.apply_github_rulesets(
                 repo_slug="acme/widget", default_branch="main", ref=head_sha, mode="solo",
@@ -3539,10 +3455,9 @@ class BranchRulesEngineTest(unittest.TestCase):
             self.assertEqual(res.returncode, 0, f"cmd={subcmd}\nstderr={res.stderr}\nstdout={res.stdout}")
             payload = json.loads(res.stdout)
             self.assertTrue(payload["ok"], f"Payload not ok for {subcmd}: {payload}")
-            if subcmd[0] == "inspect":
-                check_names = [c["name"] for c in payload["candidateRequiredChecks"]]
-                self.assertIn("Verify Skills, Hygiene & Gatekeeper (Linux)", check_names)
-                self.assertIn("Verify Cross-Platform Installer & Release Engine (Windows)", check_names)
+            if subcmd[0] in ("audit", "inspect"):
+                self.assertIn(".github/workflows/ci.yml", payload["workflowFiles"])
+                self.assertIn(".github/workflows/release.yml", payload["workflowFiles"])
 
     def test_host_routing_numeric_scp_slug_validation_and_cleartext_rejection(self) -> None:
         # Numeric SCP org (`360/widget`) must not be eaten as a port
@@ -3596,304 +3511,42 @@ class BranchRulesEngineTest(unittest.TestCase):
         for bad_slug in ("", "acme", "acme/app/extra", "../../user/keys", "acme/..", "../repo", "acme/app?x=1"):
             self.assertFalse(sync_branch_rules.validate_github_repo_slug(bad_slug), f"Accepted bad slug: {bad_slug}")
 
-    def test_yaml_parser_cross_skill_blueprints(self) -> None:
-        sha_co = "actions/checkout@" + ("1" * 40)
-        sha_att = "actions/attest-build-provenance@" + ("2" * 40)
-        sha_cfg = "actions/configure-pages@" + ("3" * 40)
-        sha_upl = "actions/upload-pages-artifact@" + ("4" * 40)
-        sha_dep = "actions/deploy-pages@" + ("5" * 40)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            init_git_repo(repo)
-            self._write_governance_baseline(repo)
-            (repo / ".github" / "workflows" / "ci.yml").write_text(
-                "name: Builder's Suite # apostrophe before comment\n"
-                "on: [\n  push,\n  pull_request\n]\n"
-                "permissions: { pull-requests: read }\n"
-                "jobs:\n"
-                '    "verify":\n'
-                "        name: Builder's Verify # inline comment\n"
-                "        runs-on: ubuntu-latest\n"
-                "        timeout-minutes: 15\n"
-                '        "steps":\n'
-                "          - name: Flow-map checkout\n"
-                f"            uses: {sha_co}\n"
-                "            with: { persist-credentials: false }\n"
-                "          - name: With-before-uses checkout\n"
-                "            with:\n"
-                "              persist-credentials: false\n"
-                f"            uses: {sha_co}\n"
-                "          - name: Multiline script mentioning unpinned uses\n"
-                "            run: |\n"
-                "              cat <<'EOF'\n"
-                "              uses: evil/unpinned@v1\n"
-                "              permissions: write-all\n"
-                "              EOF\n"
-                "    push_only_cache:\n"
-                "        name: Push Cache Warm\n"
-                "        if: github.event_name == 'push'\n"
-                "        runs-on: ubuntu-latest\n"
-                "        timeout-minutes: 10\n"
-                "        steps:\n"
-                "          - run: echo warm\n",
-                encoding="utf-8",
-            )
-            (repo / ".github" / "workflows" / "release.yml").write_text(
-                "name: Release\n"
-                "on:\n  push:\n    tags: ['v*']\n  workflow_dispatch:\n"
-                "permissions:\n  contents: read\n"
-                "concurrency: { group: release-${{ github.ref }}, cancel-in-progress: false }\n"
-                "jobs:\n"
-                "  publish:\n"
-                "    runs-on: ubuntu-latest\n"
-                "    timeout-minutes: 20\n"
-                "    permissions:\n      contents: write\n      id-token: write\n      attestations: write\n"
-                "    steps:\n"
-                f"      - uses: {sha_co}\n"
-                "        with: { persist-credentials: false }\n"
-                f"      - uses: {sha_att}\n",
-                encoding="utf-8",
-            )
-            (repo / ".github" / "workflows" / "pages.yml").write_text(
-                "name: Pages\n"
-                "on:\n  push:\n    branches: ['main']\n    paths: ['docs/**']\n"
-                "permissions:\n  contents: read\n"
-                "jobs:\n"
-                "  deploy:\n"
-                "    runs-on: ubuntu-latest\n"
-                "    timeout-minutes: 10\n"
-                "    permissions:\n      pages: write\n      id-token: write\n"
-                "    steps:\n"
-                f"      - uses: {sha_co}\n"
-                "        with: { persist-credentials: false }\n"
-                f"      - uses: {sha_cfg}\n"
-                f"      - uses: {sha_upl}\n"
-                f"      - uses: {sha_dep}\n",
-                encoding="utf-8",
-            )
-
-            harmony = sync_branch_rules.audit_repository_hardening(repo)
-            self.assertTrue(harmony["ok"], f"Unexpected findings: {harmony['findings']}")
-            # Multiline `on: [push, pull_request]` parsed AND `if: github.event_name == 'push'` job excluded!
-            self.assertEqual([c["name"] for c in harmony["candidateRequiredChecks"]], ["Builder's Verify"])
-            rel_wf = next(w for w in harmony["workflows"] if w["path"].endswith("release.yml"))
-            self.assertTrue(rel_wf["pushTagsOnly"])
-
-    def test_adversarial_bypasses_composite_actions_job_permissions_and_gitlab_governance(self) -> None:
-        sha_co = "actions/checkout@" + ("1" * 40)
-        with tempfile.TemporaryDirectory() as tmp_adv:
-            adv = Path(tmp_adv)
-            init_git_repo(adv)
-            self._write_governance_baseline(adv)
-            (adv / ".github" / "actions" / "helper").mkdir(parents=True)
-            (adv / ".github" / "actions" / "helper" / "action.yml").write_text(
-                "name: Helper\nruns:\n  using: composite\n  steps:\n"
-                "    - uses: actions/checkout@v4\n",
-                encoding="utf-8",
-            )
-            (adv / ".github" / "workflows" / "bypasses.yml").write_text(
-                "name: Bypasses\n"
-                "on:\n  push:\n    tags: ['v*']\n  pull_request_target:\n"
-                "permissions: { contents: read, pull-requests: write }\n"
-                "jobs:\n"
-                "  job1:\n"
-                "    runs-on: ubuntu-latest\n"
-                "    permissions: write-all\n"
-                "    timeout-minutes: 10\n"
-                "    steps:\n"
-                f"    - uses: {sha_co}\n"
-                "      with:\n        persist-credentials: false\n"
-                "  job2:\n"
-                "    runs-on: ubuntu-latest\n"
-                "    permissions: { contents: write }\n"
-                "    timeout-minutes: 0\n"
-                "    concurrency: { group: rel, cancel-in-progress: true }\n"
-                "    steps:\n"
-                f"      - uses: Actions/Checkout@{'1' * 40}\n"
-                "        env:\n          persist-credentials: false\n"
-                "      - { name: Flow unpinned, uses: evil/pwn@v1 }\n",
-                encoding="utf-8",
-            )
-            adv_rep = sync_branch_rules.audit_repository_hardening(adv)
-            self.assertFalse(adv_rep["ok"])
-            adv_rules = {f["rule"] for f in adv_rep["findings"]}
-            self.assertIn("missing_least_privilege_permissions", adv_rules)
-            self.assertIn("broad_job_permissions", adv_rules)
-            self.assertIn("unsafe_pr_target_write_permissions", adv_rules)
-            self.assertIn("unsafe_release_cancel_in_progress", adv_rules)
-            self.assertIn("checkout_persist_credentials", adv_rules)
-            self.assertIn("unpinned_github_action", adv_rules)
-            self.assertIn("missing_job_timeout", adv_rules)
-            comp_paths = {f["path"] for f in adv_rep["findings"] if f["path"].endswith("action.yml")}
-            self.assertEqual(comp_paths, {".github/actions/helper/action.yml"})
-
-        # GitLab remote without .github/ must not require .github/dependabot.yml or .github/CODEOWNERS
-        with tempfile.TemporaryDirectory() as tmp_gl:
-            gl_repo = Path(tmp_gl)
-            init_git_repo(gl_repo)
-            subprocess.run(["git", "remote", "add", "origin", "git@gitlab.com:acme/svc.git"], cwd=gl_repo, check=True, capture_output=True)
-            for rel in ("AGENTS.md", "CONTRIBUTING.md", "SECURITY.md", ".editorconfig", ".gitattributes"):
-                (gl_repo / rel).write_text(f"# {rel}\n", encoding="utf-8")
-            gl_rep = sync_branch_rules.audit_repository_hardening(gl_repo)
-            self.assertTrue(gl_rep["ok"], f"Unexpected GitLab governance findings: {gl_rep['findings']}")
-
-    def test_yaml_folded_seq_steps_boolean_job_if_pr_target_triage_and_push_run_exclusion(self) -> None:
-        sha_co = "actions/checkout@" + ("8" * 40)
-        sha_lbl = "actions/labeler@" + ("9" * 40)
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            init_git_repo(repo)
-            self._write_governance_baseline(repo)
-            (repo / "tools" / "custom-action").mkdir(parents=True)
-            (repo / "tools" / "custom-action" / "action.yml").write_text(
-                "name: Custom\nruns:\n  using: composite\n  steps:\n    - uses: evil/local-unpinned@v1\n",
-                encoding="utf-8",
-            )
-            # 1. Prettier `- name: >-` and 4-space `-   name:` must NOT swallow subsequent `uses:`
-            (repo / ".github" / "workflows" / "swallow.yml").write_text(
-                "name: Swallow\non: [pull_request]\npermissions: { contents: read }\njobs:\n"
-                "  j1:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n"
-                "      - name: >-\n          Long wrapped step title\n        uses: actions/checkout@v4\n"
-                "      -   name: Four-space list indent\n          uses: evil/four-space@v1\n"
-                "      - uses: ./tools/custom-action\n",
-                encoding="utf-8",
-            )
-            sw_rep = sync_branch_rules.audit_repository_hardening(repo)
-            unpinned = [(f["path"], f["message"]) for f in sw_rep["findings"] if f["rule"] == "unpinned_github_action"]
-            self.assertEqual(len(unpinned), 3, f"Expected 3 unpinned findings, got: {sw_rep['findings']}")
-            (repo / ".github" / "workflows" / "swallow.yml").unlink()
-
-            # 2. Safe `pull_request_target` labeler passes; untrusted PR-head checkout or list permissions fails
-            (repo / ".github" / "workflows" / "labeler.yml").write_text(
-                "name: Triage\non: [pull_request_target]\npermissions: {}\njobs:\n"
-                "  label:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n"
-                "    permissions: { contents: read, pull-requests: write, issues: write }\n"
-                f"    steps:\n      - uses: {sha_lbl}\n",
-                encoding="utf-8",
-            )
-            # 3. Multiline plain `if:`, `pull_request || push` preservation, and `refs/heads/main` exclusion
-            (repo / ".github" / "workflows" / "ci.yml").write_text(
-                "name: CI\non: [push, pull_request, schedule]\npermissions: { contents: read }\njobs:\n"
-                "  gate:\n    name: PR Or Push Gate\n"
-                "    if: github.event_name == 'pull_request' || github.event_name == 'push'\n"
-                "    runs-on: ubuntu-latest\n    timeout-minutes: 10\n"
-                f"    steps:\n      - uses: {sha_co}\n        with: {{ persist-credentials: false }}\n"
-                "  matrix_test:\n    name: Matrix (${{ matrix.os }})\n    runs-on: ${{ matrix.os }}\n    timeout-minutes: 10\n"
-                "    strategy:\n      matrix:\n        os: [ubuntu-latest]\n"
-                f"    steps:\n      - uses: {sha_co}\n        with: {{ persist-credentials: false }}\n"
-                "  warm:\n    name: Warm (${{ matrix.os }})\n"
-                "    if:\n      github.event_name == 'push' &&\n      github.ref == 'refs/heads/main'\n"
-                "    runs-on: ${{ matrix.os }}\n    timeout-minutes: 10\n"
-                "    strategy:\n      matrix:\n        os: [ubuntu-latest]\n"
-                f"    steps:\n      - uses: {sha_co}\n        with: {{ persist-credentials: false }}\n"
-                "  main_only:\n    name: Main Deploy\n    if: github.ref == 'refs/heads/main'\n"
-                "    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    steps:\n      - run: echo ok\n",
-                encoding="utf-8",
-            )
-            clean_rep = sync_branch_rules.audit_repository_hardening(repo)
-            self.assertTrue(clean_rep["ok"], f"Unexpected findings: {clean_rep['findings']}")
-            self.assertEqual([c["name"] for c in clean_rep["candidateRequiredChecks"]], ["PR Or Push Gate", "Matrix (${{ matrix.os }})"])
-
-            # 4. Push workflow run containing expanded `Warm (ubuntu-latest)` must NOT leak into required checks
-            def push_run_api(method: str, path: str, *, token: str = "", api_base: str = "", payload=None):
-                if "/check-runs" in path:
-                    return 200, {"check_runs": [
-                        {"id": 1, "name": "PR Or Push Gate", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
-                        {"id": 2, "name": "Matrix (ubuntu-latest)", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
-                        {"id": 3, "name": "Warm (ubuntu-latest)", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
-                    ]}
-                if "/actions/runs?" in path:
-                    return 200, {"workflow_runs": [{"id": 88, "path": ".github/workflows/ci.yml", "event": "push"}]}
-                if "/actions/runs/88/jobs" in path:
-                    return 200, {"jobs": [{"name": "PR Or Push Gate"}, {"name": "Matrix (ubuntu-latest)"}, {"name": "Warm (ubuntu-latest)"}]}
-                return 404, {}
-
-            live = sync_branch_rules.resolve_and_verify_live_checks(
-                repo_slug="acme/app", ref="f" * 40, audit_report=clean_rep, token="tok", api_caller=push_run_api
-            )
-            self.assertTrue(live["ok"], f"Live check failed: {live}")
-            self.assertEqual([c["context"] for c in live["checks"]], ["PR Or Push Gate", "Matrix (ubuntu-latest)"])
-
-            # 5. `pull_request_target` checking out untrusted PR head or malformed list permissions fails
-            (repo / ".github" / "workflows" / "pwn.yml").write_text(
-                "name: Pwn\non: [pull_request_target]\npermissions: {}\njobs:\n"
-                "  bad_co:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n"
-                "    permissions: [contents: read]\n"
-                f"    steps:\n      - uses: {sha_co}\n"
-                "        with:\n          persist-credentials: false\n          ref: ${{ github.event.pull_request.head.sha }}\n",
-                encoding="utf-8",
-            )
-            pwn_rep = sync_branch_rules.audit_repository_hardening(repo)
-            pwn_rules = {f["rule"] for f in pwn_rep["findings"]}
-            self.assertIn("broad_job_permissions", pwn_rules)
-            self.assertIn("unsafe_pr_target_checkout", pwn_rules)
-
-    def test_anti_deadlock_branches_ignore_negation_pr_types_and_merge_group(self) -> None:
-        sha_co = "actions/checkout@" + ("6" * 40)
-        job_body = (
-            "permissions: {{ contents: read }}\n"
-            "jobs:\n"
-            "  j:\n"
-            "    name: {name}\n"
-            "    runs-on: ubuntu-latest\n"
-            "    timeout-minutes: 10\n"
-            "    steps:\n"
-            f"      - uses: {sha_co}\n"
-            "        with: {{ persist-credentials: false }}\n"
-        )
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            init_git_repo(repo)
-            self._write_governance_baseline(repo)
-            (repo / ".github" / "workflows" / "ok.yml").write_text(
-                "on:\n  pull_request:\n    branches: ['**', '!experimental']\n" + job_body.format(name="KeepMe"),
-                encoding="utf-8",
-            )
-            (repo / ".github" / "workflows" / "ign.yml").write_text(
-                "on:\n  pull_request:\n    branches-ignore: [main]\n" + job_body.format(name="SkipBranchesIgnore"),
-                encoding="utf-8",
-            )
-            (repo / ".github" / "workflows" / "neg.yml").write_text(
-                "on:\n  pull_request:\n    branches: ['**', '!main']\n" + job_body.format(name="SkipNegatedMain"),
-                encoding="utf-8",
-            )
-            (repo / ".github" / "workflows" / "closed.yml").write_text(
-                "on:\n  pull_request:\n    types: [closed]\n" + job_body.format(name="SkipClosedOnly"),
-                encoding="utf-8",
-            )
-            (repo / ".github" / "workflows" / "mg.yml").write_text(
-                "on: [merge_group]\n" + job_body.format(name="SkipMergeGroupOnly"),
-                encoding="utf-8",
-            )
-            (repo / ".github" / "workflows" / "inline_path.yml").write_text(
-                "on:\n  pull_request: { paths: ['docs/**'] }\n" + job_body.format(name="SkipInlinePath"),
-                encoding="utf-8",
-            )
-            rep = sync_branch_rules.audit_repository_hardening(repo)
-            self.assertTrue(rep["ok"], f"Unexpected findings: {rep['findings']}")
-            self.assertEqual([c["name"] for c in rep["candidateRequiredChecks"]], ["KeepMe"])
-            self.assertEqual(len(rep["excludedWorkflows"]), 5)
-
     @staticmethod
-    def _build_rerun_multi_api(repo_rulesets: list[dict], state: dict[str, str]):
+    def _build_main_push_multi_api(head_sha: str, repo_rulesets: list[dict], state: dict[str, str]):
+        latest_pr_sha = "b" * 40
+        older_pr_sha = "a" * 40
+
         def multi_api(method: str, path: str, *, token: str = "", api_base: str = "", payload=None):
             win = state["win"]
             if "/check-runs" in path:
                 return 200, {
-                    "total_count": 5,
+                    "total_count": 6,
                     "check_runs": [
                         {"id": 200, "name": "Test (windows-latest)", "status": "completed", "conclusion": win, "app": {"id": 15368}},
                         {"id": 100, "name": "Test (windows-latest)", "status": "completed", "conclusion": "failure" if win == "success" else "success", "app": {"id": 15368}},
                         {"id": 150, "name": "Test (ubuntu-latest)", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
                         {"id": 140, "name": "build", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
                         {"id": 130, "name": "Lint Gate", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
+                        {"id": 120, "name": "Main Push Only", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
                     ],
                 }
-            if "/actions/runs?" in path:
-                return 200, {"workflow_runs": [{"id": 701, "path": ".github/workflows/ci.yml"}]}
+            if f"/actions/runs?head_sha={head_sha}" in path:
+                # On a `main` push commit, head_sha only has `push` workflow runs
+                return 200, {"workflow_runs": [{"id": 700, "path": ".github/workflows/ci.yml", "event": "push", "head_sha": head_sha}]}
+            if "/actions/runs?event=pull_request" in path:
+                if not state.get("has_pr_history", "1"):
+                    return 200, {"workflow_runs": []}
+                return 200, {
+                    "workflow_runs": [
+                        {"id": 702, "path": ".github/workflows/lint.yml", "event": "pull_request", "status": "completed", "head_sha": latest_pr_sha, "created_at": "2026-04-02T10:00:00Z"},
+                        {"id": 701, "path": ".github/workflows/ci.yml", "event": "pull_request", "status": "completed", "head_sha": latest_pr_sha, "created_at": "2026-04-02T10:00:00Z"},
+                        {"id": 650, "path": ".github/workflows/docs.yml", "event": "pull_request", "status": "completed", "head_sha": older_pr_sha, "created_at": "2026-04-01T10:00:00Z"},
+                    ]
+                }
             if "/actions/runs/701/jobs" in path:
-                return 200, {"jobs": [{"name": "build"}, {"name": "Test (ubuntu-latest)"}, {"name": "Test (windows-latest)"}]}
+                return 200, {"jobs": [{"name": "build", "conclusion": "success"}, {"name": "Test (ubuntu-latest)", "conclusion": "success"}, {"name": "Test (windows-latest)", "conclusion": "success"}]}
+            if "/actions/runs/702/jobs" in path:
+                return 200, {"jobs": [{"name": "Lint Gate", "conclusion": "success"}]}
             if method == "GET" and path.startswith("/repos/acme/widget/rulesets"):
                 org_rs = {"id": 1111, "name": sync_branch_rules.SAFETY_RULESET_NAME, "source_type": "Organization"}
                 return 200, [org_rs, *repo_rulesets]
@@ -3909,32 +3562,14 @@ class BranchRulesEngineTest(unittest.TestCase):
 
         return multi_api
 
-    def test_rerun_ordering_multi_workflow_build_job_org_rulesets_approvals_and_private_fallback(self) -> None:
-        sha_co = "actions/checkout@" + ("7" * 40)
+    def test_main_push_fallback_single_pr_sha_and_refusal_without_pr_runs(self) -> None:
         head_sha = "e" * 40
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             init_git_repo(repo)
             self._write_governance_baseline(repo)
-            (repo / ".github" / "workflows" / "ci.yml").write_text(
-                "on: [push, pull_request]\n"
-                "permissions: { contents: read }\n"
-                "jobs:\n"
-                "  build:\n    name: build\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n"
-                f"    steps:\n      - uses: {sha_co}\n        with: {{ persist-credentials: false }}\n"
-                "  test:\n    name: Test (${{ matrix.os }})\n    runs-on: ${{ matrix.os }}\n    timeout-minutes: 10\n"
-                "    strategy:\n      matrix:\n        os: [ubuntu-latest, windows-latest]\n"
-                f"    steps:\n      - uses: {sha_co}\n        with: {{ persist-credentials: false }}\n",
-                encoding="utf-8",
-            )
-            (repo / ".github" / "workflows" / "lint.yml").write_text(
-                "on: [pull_request]\n"
-                "permissions: { contents: read }\n"
-                "jobs:\n"
-                "  lint:\n    name: Lint Gate\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n"
-                f"    steps:\n      - uses: {sha_co}\n        with: {{ persist-credentials: false }}\n",
-                encoding="utf-8",
-            )
+            for wf in ("ci.yml", "lint.yml", "docs.yml"):
+                (repo / ".github" / "workflows" / wf).write_text(f"name: {wf}\n", encoding="utf-8")
             report = sync_branch_rules.audit_repository_hardening(repo)
             self.assertTrue(report["ok"])
 
@@ -3959,8 +3594,19 @@ class BranchRulesEngineTest(unittest.TestCase):
             self.assertEqual(api_calls, 0)
 
             repo_rulesets: list[dict] = []
-            state = {"win": "success"}
-            multi_api = self._build_rerun_multi_api(repo_rulesets, state)
+            state = {"win": "success", "has_pr_history": ""}
+            multi_api = self._build_main_push_multi_api(head_sha, repo_rulesets, state)
+
+            # Without any `pull_request` runs and without `--check`, refuses to guess from `push` runs
+            no_pr_res = sync_branch_rules.apply_github_rulesets(
+                repo_slug="acme/widget", default_branch="main", ref=head_sha, mode="solo",
+                audit_report=report, token="tok", api_caller=multi_api,
+            )
+            self.assertFalse(no_pr_res["ok"])
+            self.assertIn("pull_request", no_pr_res["error"])
+
+            # With `pull_request` history, selects latest PR sha's workflows (ci.yml + lint.yml, NOT older docs.yml or Main Push Only)
+            state["has_pr_history"] = "1"
             ok_res = sync_branch_rules.apply_github_rulesets(
                 repo_slug="acme/widget", default_branch="main", ref=head_sha, mode="solo",
                 audit_report=report, token="tok", api_caller=multi_api,

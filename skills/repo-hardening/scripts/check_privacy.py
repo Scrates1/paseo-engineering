@@ -49,7 +49,7 @@ TOKEN_PATTERNS = [
     ),
 ]
 CREDENTIAL_URI_RE = re.compile(
-    r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://([^/\s:@\"']+):([^/\s@\"']+)@",
+    r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?)://([^/\s:@\"']*):([^/\s@\"']+)@",
     re.IGNORECASE,
 )
 _PLACEHOLDER_URI_PASSWORDS = {

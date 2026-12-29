@@ -29,10 +29,16 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install zizmor workflow security auditor
+        run: 'python3 -m pip install --quiet --disable-pip-version-check --only-binary=:all: zizmor==1.30.1'
+
       - name: Privacy & secret leak scan
         run: python3 -B skills/repo-hardening/scripts/check_privacy.py --repo .
 
-      - name: CI workflow & governance security audit
+      - name: GitHub Actions workflow & Dependabot security audit (zizmor)
+        run: zizmor --strict-collection .
+
+      - name: Repository governance hygiene audit
         run: python3 -B skills/repo-hardening/scripts/sync_branch_rules.py audit --repo .
 
       - name: Architectural layers, complexity & code-health ratchet check
@@ -136,7 +142,7 @@ jobs:
       - name: Privacy & secret leak scan (Windows)
         run: python -B skills/repo-hardening/scripts/check_privacy.py --repo .
 
-      - name: CI workflow & governance security audit (Windows)
+      - name: Repository governance hygiene audit (Windows)
         run: python -B skills/repo-hardening/scripts/sync_branch_rules.py audit --repo .
 
       - name: Architectural layers, complexity & code-health ratchet check (Windows)

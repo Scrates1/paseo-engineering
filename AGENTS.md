@@ -17,6 +17,7 @@
 ```bash
 python3 -B skills/repo-hardening/scripts/check_privacy.py --repo . --include-untracked
 python3 -B skills/repo-hardening/scripts/sync_branch_rules.py audit --repo .
+zizmor --strict-collection .  # when zizmor is installed locally (mandatory in CI)
 python3 -B skills/repo-hardening/scripts/check_code_health.py verify --repo .
 python3 -B skills/oss-showcase/scripts/verify_showcase.py --repo .
 python3 -B -m unittest discover -s tests -p "test_*.py" -v

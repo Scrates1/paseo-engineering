@@ -10,7 +10,7 @@ Never use regex lexers to imitate non-Python compilers, and never vendor multi-t
 | :--- | :--- | :--- |
 | **TypeScript / JS / Rust / Go / JVM semantics, complexity & import boundaries** | Native compilers & millisecond Rust/Go binaries (`tsc`, `Biome`/`oxlint`/`typescript-eslint`, `cargo clippy`, `golangci-lint`, `ArchUnit`, `ast-grep`) | True type-checked AST/HIR precision, catches anonymous callbacks/closures, zero false syntax errors, and zero vendored script drift. |
 | **Python stdlib-only AST boundaries & tracked file-line ratchets** | `ruff` + `pyright`/`mypy` (and optional `<skill-dir>/scripts/check_code_health.py` + `code-health.json`) | `check_code_health.py` uses Python's real `ast` + `tokenize` modules for `.py` imports/complexity and tracks honest file-line ceilings across tracked files—failing explicitly (`invalid_layer_rule`) if `layerRules` match 0 Python files. |
-| **Secrets, privacy & workflow supply-chain security** | `check_privacy.py` + `gitleaks` (CI history) + `sync_branch_rules.py audit` | Fast working-tree path/IP/token hygiene locally, full Git history scanning in CI, and 40-char SHA + permission verification across workflows and composite actions. |
+| **Secrets, privacy & workflow supply-chain security** | `check_privacy.py` + `gitleaks` (CI history) + `zizmor` (+ optional `actionlint`) + `sync_branch_rules.py` | Fast working-tree path/IP/token hygiene locally, full Git history scanning in CI, real YAML/expression AST workflow security auditing via `zizmor` (`unpinned-uses`, `artipacked`, `excessive-permissions`, `dangerous-triggers`, `template-injection`, `dependabot-cooldown`), and live cloud PR check-run verification before Ruleset locking. |
 
 ---
 
