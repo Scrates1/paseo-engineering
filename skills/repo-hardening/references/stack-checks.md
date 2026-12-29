@@ -9,7 +9,7 @@ Never use regex lexers to imitate non-Python compilers, and never vendor multi-t
 | Responsibility | Tooling Choice | Why |
 | :--- | :--- | :--- |
 | **TypeScript / JS / Rust / Go / JVM semantics, complexity & import boundaries** | Native compilers & millisecond Rust/Go binaries (`tsc`, `Biome`/`oxlint`/`typescript-eslint`, `cargo clippy`, `golangci-lint`, `ArchUnit`, `ast-grep`) | True type-checked AST/HIR precision, catches anonymous callbacks/closures, zero false syntax errors, and zero vendored script drift. |
-| **Python stdlib-only AST boundaries & tracked file-line ratchets** | `ruff` + `pyright`/`mypy` (and optional `<skill-dir>/scripts/check_code_health.py` + `code-health.json`) | `check_code_health.py` uses Python's real `ast` + `tokenize` modules for `.py` imports/complexity and tracks honest file-line ceilings across tracked files—failing explicitly (`invalid_layer_rule`) if `layerRules` target non-Python or empty paths. |
+| **Python stdlib-only AST boundaries & tracked file-line ratchets** | `ruff` + `pyright`/`mypy` (and optional `<skill-dir>/scripts/check_code_health.py` + `code-health.json`) | `check_code_health.py` uses Python's real `ast` + `tokenize` modules for `.py` imports/complexity and tracks honest file-line ceilings across tracked files—failing explicitly (`invalid_layer_rule`) if `layerRules` match 0 Python files. |
 | **Secrets, privacy & workflow supply-chain security** | `check_privacy.py` + `gitleaks` (CI history) + `sync_branch_rules.py audit` | Fast working-tree path/IP/token hygiene locally, full Git history scanning in CI, and 40-char SHA + permission verification across workflows and composite actions. |
 
 ---
@@ -67,7 +67,7 @@ python3 <skill-dir>/scripts/check_code_health.py verify --repo . [--update-ratch
 ```
 
 - **Tracked Files by Default**: Scans `git ls-files --cached` by default so untracked local scratch files never cause false failures; pass `--include-untracked` only when desired.
-- **No Silent False-Greens**: `layerRules` only evaluate Python `ast` imports. If `from` matches `.java`/`.ts`/`.go`/`.rs` files or `0` `.py` files, `verify` fails immediately with `invalid_layer_rule`.
+- **No Silent False-Greens**: `layerRules` only evaluate Python `ast` imports. If `from` matches `0` `.py` files (for example, non-Python or stale paths), `verify` fails immediately with `invalid_layer_rule`.
 
 ---
 

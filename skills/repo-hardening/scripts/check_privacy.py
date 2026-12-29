@@ -44,14 +44,21 @@ TOKEN_PATTERNS = [
     ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
     ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
     (
-        "credential_uri",
-        re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://[^/\s:@\"']+:[^/\s@\"']+@"),
-    ),
-    (
         "hardcoded_password",
         re.compile(r"""\bpassword\s*[:=]\s*["'][^"'\s]{4,}["']""", re.IGNORECASE),
     ),
 ]
+CREDENTIAL_URI_RE = re.compile(
+    r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://([^/\s:@\"']+):([^/\s@\"']+)@",
+    re.IGNORECASE,
+)
+_PLACEHOLDER_URI_PASSWORDS = {
+    "password", "passwd", "pass", "pwd", "secret", "token", "changeme", "replace_me",
+    "your_password", "your-password", "example", "dummy", "placeholder", "redacted", "xxx", "xxxx",
+}
+_LOCAL_SERVICE_DEFAULTS = {
+    "postgres", "mysql", "mariadb", "redis", "mongo", "mongodb", "guest", "root", "admin", "user", "test", "dev", "app",
+}
 
 _OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
 PRIVATE_IPV4_RE = re.compile(
@@ -100,7 +107,19 @@ SAFE_TEMPLATE_FILENAMES = {
     ".env.defaults",
 }
 
-SKIPPED_WALK_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv"}
+SKIPPED_WALK_DIRS = {".git", "node_modules", "dist", "build", "target", "__pycache__", ".venv", "venv"}
+
+
+def _has_live_credential_uri(line: str) -> bool:
+    for match in CREDENTIAL_URI_RE.finditer(line):
+        user, pwd = match.group(1).strip(), match.group(2).strip()
+        if any(ch in pwd for ch in ("$", "{", "}", "<", ">", "%", "*")):
+            continue
+        u_low, p_low = user.lower(), pwd.lower()
+        if p_low in _PLACEHOLDER_URI_PASSWORDS or (u_low == p_low and p_low in _LOCAL_SERVICE_DEFAULTS):
+            continue
+        return True
+    return False
 
 
 def _has_private_ipv4(line: str) -> bool:
@@ -133,21 +152,27 @@ def _is_contained_regular_file(path: Path, repo_root: Path) -> bool:
 
 def list_target_files(repo_root: Path, include_untracked: bool) -> list[str]:
     repo_root = repo_root.resolve()
-    if (repo_root / ".git").exists():
-        cmd = ["git", "-C", str(repo_root), "ls-files", "-z"]
+    has_own_git = (repo_root / ".git").exists()
+    tracked = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-files", "-z", "--cached"],
+        capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", check=False,
+    )
+    if tracked.returncode == 0 and (has_own_git or bool(tracked.stdout.strip("\0"))):
+        entries = list(tracked.stdout.split("\0"))
         if include_untracked:
-            cmd.extend(["--cached", "--others", "--exclude-standard"])
-        res = subprocess.run(
-            cmd, capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", check=False
-        )
-        if res.returncode == 0:
-            seen: set[str] = set()
-            ordered: list[str] = []
-            for entry in res.stdout.split("\0"):
-                if entry and entry not in seen:
-                    seen.add(entry)
-                    ordered.append(entry)
-            return ordered
+            others = subprocess.run(
+                ["git", "-C", str(repo_root), "ls-files", "-z", "--others", "--exclude-standard"],
+                capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", check=False,
+            )
+            if others.returncode == 0:
+                entries.extend(others.stdout.split("\0"))
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for entry in entries:
+            if entry and entry not in seen:
+                seen.add(entry)
+                ordered.append(entry)
+        return ordered
 
     files: list[str] = []
     for path in repo_root.rglob("*"):
@@ -224,6 +249,13 @@ def scan_repository(
                         "rule": rule_name,
                         "detail": f"Matched {rule_name} pattern.",
                     })
+            if _has_live_credential_uri(line):
+                findings.append({
+                    "path": norm_rel,
+                    "line": lineno,
+                    "rule": "credential_uri",
+                    "detail": "Matched credential_uri pattern.",
+                })
             if not allow_private_ips and _has_private_ipv4(line):
                 findings.append({
                     "path": norm_rel,

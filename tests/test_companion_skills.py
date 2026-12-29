@@ -180,12 +180,18 @@ class PrivacyScannerTest(unittest.TestCase):
             (repo / "README.md").write_text(
                 f"See section {sec_num} and release {ver_num}.\n"
                 f"RFC 1918 blocks {cidr_ten} and {cidr_192}.\n"
-                f"Mount {data_mount}, {user_placeholder}, {node_container}, or {shared_macos}.\n",
+                f"Mount {data_mount}, {user_placeholder}, {node_container}, or {shared_macos}.\n"
+                "DATABASE_URL=postgres://${DB_USER}:${DB_PASSWORD}@localhost:5432/app\n"
+                "LOCAL_DB=postgres://postgres:postgres@localhost:5432/test_db\n"
+                "AMQP_URL=amqp://<user>:<password>@broker.example.com:5672/\n",
                 encoding="utf-8",
             )
             subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
             clean_res = check_privacy.scan_repository(repo)
             self.assertTrue(clean_res["ok"], f"False positives: {clean_res['findings']}")
+
+        sub_res = check_privacy.scan_repository(REPO_ROOT / "skills" / "repo-hardening")
+        self.assertTrue(sub_res["ok"], f"Subdir scan failed: {sub_res['findings']}")
 
         with tempfile.TemporaryDirectory() as tmp_bad:
             repo_bad = Path(tmp_bad)
@@ -3732,6 +3738,97 @@ class BranchRulesEngineTest(unittest.TestCase):
             gl_rep = sync_branch_rules.audit_repository_hardening(gl_repo)
             self.assertTrue(gl_rep["ok"], f"Unexpected GitLab governance findings: {gl_rep['findings']}")
 
+    def test_yaml_folded_seq_steps_boolean_job_if_pr_target_triage_and_push_run_exclusion(self) -> None:
+        sha_co = "actions/checkout@" + ("8" * 40)
+        sha_lbl = "actions/labeler@" + ("9" * 40)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            init_git_repo(repo)
+            self._write_governance_baseline(repo)
+            (repo / "tools" / "custom-action").mkdir(parents=True)
+            (repo / "tools" / "custom-action" / "action.yml").write_text(
+                "name: Custom\nruns:\n  using: composite\n  steps:\n    - uses: evil/local-unpinned@v1\n",
+                encoding="utf-8",
+            )
+            # 1. Prettier `- name: >-` and 4-space `-   name:` must NOT swallow subsequent `uses:`
+            (repo / ".github" / "workflows" / "swallow.yml").write_text(
+                "name: Swallow\non: [pull_request]\npermissions: { contents: read }\njobs:\n"
+                "  j1:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n"
+                "      - name: >-\n          Long wrapped step title\n        uses: actions/checkout@v4\n"
+                "      -   name: Four-space list indent\n          uses: evil/four-space@v1\n"
+                "      - uses: ./tools/custom-action\n",
+                encoding="utf-8",
+            )
+            sw_rep = sync_branch_rules.audit_repository_hardening(repo)
+            unpinned = [(f["path"], f["message"]) for f in sw_rep["findings"] if f["rule"] == "unpinned_github_action"]
+            self.assertEqual(len(unpinned), 3, f"Expected 3 unpinned findings, got: {sw_rep['findings']}")
+            (repo / ".github" / "workflows" / "swallow.yml").unlink()
+
+            # 2. Safe `pull_request_target` labeler passes; untrusted PR-head checkout or list permissions fails
+            (repo / ".github" / "workflows" / "labeler.yml").write_text(
+                "name: Triage\non: [pull_request_target]\npermissions: {}\njobs:\n"
+                "  label:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n"
+                "    permissions: { contents: read, pull-requests: write, issues: write }\n"
+                f"    steps:\n      - uses: {sha_lbl}\n",
+                encoding="utf-8",
+            )
+            # 3. Multiline plain `if:`, `pull_request || push` preservation, and `refs/heads/main` exclusion
+            (repo / ".github" / "workflows" / "ci.yml").write_text(
+                "name: CI\non: [push, pull_request, schedule]\npermissions: { contents: read }\njobs:\n"
+                "  gate:\n    name: PR Or Push Gate\n"
+                "    if: github.event_name == 'pull_request' || github.event_name == 'push'\n"
+                "    runs-on: ubuntu-latest\n    timeout-minutes: 10\n"
+                f"    steps:\n      - uses: {sha_co}\n        with: {{ persist-credentials: false }}\n"
+                "  matrix_test:\n    name: Matrix (${{ matrix.os }})\n    runs-on: ${{ matrix.os }}\n    timeout-minutes: 10\n"
+                "    strategy:\n      matrix:\n        os: [ubuntu-latest]\n"
+                f"    steps:\n      - uses: {sha_co}\n        with: {{ persist-credentials: false }}\n"
+                "  warm:\n    name: Warm (${{ matrix.os }})\n"
+                "    if:\n      github.event_name == 'push' &&\n      github.ref == 'refs/heads/main'\n"
+                "    runs-on: ${{ matrix.os }}\n    timeout-minutes: 10\n"
+                "    strategy:\n      matrix:\n        os: [ubuntu-latest]\n"
+                f"    steps:\n      - uses: {sha_co}\n        with: {{ persist-credentials: false }}\n"
+                "  main_only:\n    name: Main Deploy\n    if: github.ref == 'refs/heads/main'\n"
+                "    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            clean_rep = sync_branch_rules.audit_repository_hardening(repo)
+            self.assertTrue(clean_rep["ok"], f"Unexpected findings: {clean_rep['findings']}")
+            self.assertEqual([c["name"] for c in clean_rep["candidateRequiredChecks"]], ["PR Or Push Gate", "Matrix (${{ matrix.os }})"])
+
+            # 4. Push workflow run containing expanded `Warm (ubuntu-latest)` must NOT leak into required checks
+            def push_run_api(method: str, path: str, *, token: str = "", api_base: str = "", payload=None):
+                if "/check-runs" in path:
+                    return 200, {"check_runs": [
+                        {"id": 1, "name": "PR Or Push Gate", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
+                        {"id": 2, "name": "Matrix (ubuntu-latest)", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
+                        {"id": 3, "name": "Warm (ubuntu-latest)", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
+                    ]}
+                if "/actions/runs?" in path:
+                    return 200, {"workflow_runs": [{"id": 88, "path": ".github/workflows/ci.yml", "event": "push"}]}
+                if "/actions/runs/88/jobs" in path:
+                    return 200, {"jobs": [{"name": "PR Or Push Gate"}, {"name": "Matrix (ubuntu-latest)"}, {"name": "Warm (ubuntu-latest)"}]}
+                return 404, {}
+
+            live = sync_branch_rules.resolve_and_verify_live_checks(
+                repo_slug="acme/app", ref="f" * 40, audit_report=clean_rep, token="tok", api_caller=push_run_api
+            )
+            self.assertTrue(live["ok"], f"Live check failed: {live}")
+            self.assertEqual([c["context"] for c in live["checks"]], ["PR Or Push Gate", "Matrix (ubuntu-latest)"])
+
+            # 5. `pull_request_target` checking out untrusted PR head or malformed list permissions fails
+            (repo / ".github" / "workflows" / "pwn.yml").write_text(
+                "name: Pwn\non: [pull_request_target]\npermissions: {}\njobs:\n"
+                "  bad_co:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n"
+                "    permissions: [contents: read]\n"
+                f"    steps:\n      - uses: {sha_co}\n"
+                "        with:\n          persist-credentials: false\n          ref: ${{ github.event.pull_request.head.sha }}\n",
+                encoding="utf-8",
+            )
+            pwn_rep = sync_branch_rules.audit_repository_hardening(repo)
+            pwn_rules = {f["rule"] for f in pwn_rep["findings"]}
+            self.assertIn("broad_job_permissions", pwn_rules)
+            self.assertIn("unsafe_pr_target_checkout", pwn_rules)
+
     def test_anti_deadlock_branches_ignore_negation_pr_types_and_merge_group(self) -> None:
         sha_co = "actions/checkout@" + ("6" * 40)
         job_body = (
@@ -3901,7 +3998,7 @@ class CodeHealthEngineTest(unittest.TestCase):
         for name in ("check_code_health.py", "sync_branch_rules.py", "check_privacy.py"):
             src = (scripts_dir / name).read_text(encoding="utf-8")
             fa = check_code_health._analyze_python_file(f"scripts/{name}", src)
-            line_cap = 600 if name == "check_code_health.py" else 900
+            line_cap = check_code_health.DEFAULT_BUDGETS["maxFileLines"]
             self.assertLessEqual(fa.lines, line_cap, f"{name} exceeded {line_cap} lines ({fa.lines})")
             self.assertEqual(fa.suppression_lines, [], f"{name} contains suppression comments")
             self.assertEqual(fa.empty_catch_lines, [], f"{name} contains broad empty except")
@@ -3920,6 +4017,7 @@ class CodeHealthEngineTest(unittest.TestCase):
 
     def test_python_ast_params_elif_depth_exceptions_suppressions_and_layers(self) -> None:
         self.assertTrue(check_code_health.glob_match("plugin/client/ui/view.py", "plugin/{client,shared}/**/*.py"))
+        self.assertTrue(check_code_health.glob_match("{single}/a.py", "{single}/{a,b}.py"))
         self.assertFalse(check_code_health.glob_match("plugin/server/db.py", "plugin/{client,shared}/**/*.py"))
         self.assertTrue(check_code_health.glob_match("tests/unit/a.py", "**/tests/**"))
 
@@ -4038,6 +4136,33 @@ class CodeHealthEngineTest(unittest.TestCase):
             empty_ver = check_code_health.verify_repository(repo, config=empty_layer_cfg)
             self.assertFalse(empty_ver["ok"])
             self.assertEqual(empty_ver["violations"][0]["rule"], "invalid_layer_rule")
+
+            # Mixed directory with `.py` + sibling `.sh` helper MUST pass `layerRules` without false `invalid_layer_rule`
+            (repo / "skills" / "demo" / "scripts").mkdir(parents=True)
+            (repo / "skills" / "demo" / "scripts" / "tool.py").write_text("X = 1\n", encoding="utf-8")
+            (repo / "skills" / "demo" / "scripts" / "helper.sh").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            # Package `__init__.py` import MUST be caught by file-level `forbid` glob `**/*.py`
+            (repo / "src" / "cli").mkdir(parents=True)
+            (repo / "src" / "cli" / "__init__.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+            (repo / "pkg" / "core.py").write_text("import cli\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+
+            mixed_cfg = check_code_health.default_config()
+            mixed_cfg["layerRules"] = [
+                {"name": "mixed-skill-dir", "from": ["skills/demo/scripts/**"], "forbid": ["pkg/**"]},
+                {"name": "forbid-pkg-init", "from": ["pkg/**/*.py"], "forbid": ["src/cli/**/*.py"]},
+            ]
+            mixed_ver = check_code_health.verify_repository(repo, config=mixed_cfg)
+            self.assertFalse(mixed_ver["ok"])
+            self.assertEqual([(v["rule"], v["ruleName"]) for v in mixed_ver["violations"]], [("layer_violation", "forbid-pkg-init")])
+
+            # Untracked standalone directory nested inside a parent Git repo MUST fall back to filesystem walk (no 0-file false-green)
+            untracked_sub = repo / "untracked_export"
+            untracked_sub.mkdir()
+            (untracked_sub / "broken.py").write_text("def broken(:\n", encoding="utf-8")
+            sub_ver = check_code_health.verify_repository(untracked_sub)
+            self.assertFalse(sub_ver["ok"])
+            self.assertEqual(sub_ver["violations"][0]["rule"], "syntax_error")
 
     def test_ratchet_lifecycle_polyglot_file_lines_and_symlink_containment(self) -> None:
         noqa_tok = "#" + " noqa: F401"

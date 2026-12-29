@@ -3,7 +3,18 @@
 
 from __future__ import annotations
 
-import argparse, ast, bisect, io, json, os, posixpath, re, subprocess, sys, tempfile, tokenize
+import argparse
+import ast
+import bisect
+import io
+import json
+import os
+import posixpath
+import re
+import subprocess
+import sys
+import tempfile
+import tokenize
 from pathlib import Path
 from typing import Any, NamedTuple, Pattern
 
@@ -34,9 +45,33 @@ ALLOWED_TOP_KEYS = {"version", "ignoreGlobs", "fileLineExemptGlobs", "budgets", 
 PY_SUPPRESS_RE = re.compile(r"(?:^|#)\s*(?:(?:(?:ruff|flake8):\s*)?noqa\b|type:\s*ignore\b|pyright:\s*ignore\b|mypy:\s*(?:ignore-errors|disable-error-code)\b|pylint:\s*disable\b)", re.IGNORECASE)
 _GLOB_CACHE: dict[str, Pattern[str]] = {}
 
-FuncMetric = NamedTuple("FuncMetric", [("symbol", str), ("line", int), ("lines", int), ("params", int), ("depth", int), ("branches", int)])
-ImportRef = NamedTuple("ImportRef", [("line", int), ("raw_spec", str), ("resolved_targets", list)])
-FileAnalysis = NamedTuple("FileAnalysis", [("rel_path", str), ("language", str), ("ext", str), ("lines", int), ("raw_text", str), ("stripped_code", Any), ("suppression_lines", list), ("empty_catch_lines", list), ("imports", list), ("functions", list), ("syntax_error", Any)])
+class FuncMetric(NamedTuple):
+    symbol: str
+    line: int
+    lines: int
+    params: int
+    depth: int
+    branches: int
+
+
+class ImportRef(NamedTuple):
+    line: int
+    raw_spec: str
+    resolved_targets: list[str]
+
+
+class FileAnalysis(NamedTuple):
+    rel_path: str
+    language: str
+    ext: str
+    lines: int
+    raw_text: str
+    stripped_code: str | None
+    suppression_lines: list[int]
+    empty_catch_lines: list[int]
+    imports: list[ImportRef]
+    functions: list[FuncMetric]
+    syntax_error: tuple[int, str] | None
 
 
 def _norm_rel_path(path_str: str) -> str:
@@ -176,7 +211,9 @@ def _expand_braces(pattern: str) -> list[str]:
                 seg = idx + 1
             elif pattern[idx] == "}" and depth == 0:
                 parts.append(pattern[seg:idx])
-                return [x for p in parts for x in _expand_braces(pattern[:start] + p + pattern[idx + 1 :])] if len(parts) > 1 else [pattern]
+                if len(parts) > 1:
+                    return [x for p in parts for x in _expand_braces(pattern[:start] + p + pattern[idx + 1 :])]
+                break
     return [pattern]
 
 
@@ -184,8 +221,11 @@ def glob_match(path: str, pattern: str) -> bool:
     compiled = _GLOB_CACHE.get(pattern)
     if compiled is None:
         rep = {"**/": "(?:.+/)?", "/**/": "(?:/|/.+/)", "/**": "/.*", "**": ".*", "*": "[^/]*", "?": "[^/]"}
-        parts = ["^" + "".join(rep[t] if (t in rep and not (t == "**/" and i > 1)) else (".*/" if t == "**/" else re.escape(t)) for i, t in enumerate(re.split(r"(^\*\*/|/\*\*/|/\*\*$|\*\*|\*|\?)", _norm_rel_path(p))) if t) + "$" for p in _expand_braces(pattern)]
-        compiled = _GLOB_CACHE.setdefault(pattern, re.compile("|".join(parts)))
+        regexes = []
+        for pat in _expand_braces(pattern):
+            tokens = [t for t in re.split(r"(^\*\*/|/\*\*/|/\*\*$|\*\*|\*|\?)", _norm_rel_path(pat)) if t]
+            regexes.append("^" + "".join(rep.get(t, re.escape(t)) for t in tokens) + "$")
+        compiled = _GLOB_CACHE.setdefault(pattern, re.compile("|".join(regexes)))
     return compiled.match(_norm_rel_path(path)) is not None
 
 
@@ -195,10 +235,16 @@ def matches_any_glob(path: str, patterns: list[str] | str) -> bool:
 
 def list_repo_files(repo_root: Path, ignore_globs: list[str], *, include_untracked: bool = False) -> list[str]:
     root, candidates = repo_root.resolve(), None
-    cmd = ["git", "-C", str(root), "ls-files", "-z", "--cached", *(["--others", "--exclude-standard"] if include_untracked else [])]
+    has_own_git = (root / ".git").exists()
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
-        candidates = [item.replace("\\", "/") for item in res.stdout.split("\0") if item] if res.returncode == 0 else None
+        tracked = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--cached"], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+        if tracked.returncode == 0 and (has_own_git or bool(tracked.stdout.strip("\0"))):
+            items = [item.replace("\\", "/") for item in tracked.stdout.split("\0") if item]
+            if include_untracked:
+                others = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--others", "--exclude-standard"], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+                if others.returncode == 0:
+                    items.extend(item.replace("\\", "/") for item in others.stdout.split("\0") if item)
+            candidates = items
     except OSError:
         candidates = None
     if candidates is None:
@@ -325,6 +371,13 @@ def _collect_py_functions(stmts: list[ast.stmt], scope: tuple[str, ...], src_lin
     return funcs, catches
 
 
+def _module_path_variants(mod_slash: str, *, include_src: bool) -> list[str]:
+    base = [mod_slash, f"{mod_slash}.py", f"{mod_slash}/__init__.py"]
+    if include_src and mod_slash and not mod_slash.startswith("src/"):
+        base.extend(f"src/{item}" for item in list(base))
+    return base
+
+
 def _resolve_py_imports(tree: ast.AST, rel_path: str, *, has_src_dir: bool = False) -> list[ImportRef]:
     parent_posix = posixpath.dirname(rel_path)
     dir_parts = [p for p in parent_posix.split("/") if p] if parent_posix else []
@@ -333,16 +386,13 @@ def _resolve_py_imports(tree: ast.AST, rel_path: str, *, has_src_dir: bool = Fal
         if isinstance(node, ast.Import):
             for alias in node.names:
                 slash = alias.name.replace(".", "/")
-                targs = [slash, f"{slash}.py", *([f"src/{slash}", f"src/{slash}.py"] if (has_src_dir and not slash.startswith("src/")) else [])]
-                imports.append(ImportRef(node.lineno, alias.name, targs))
+                imports.append(ImportRef(node.lineno, alias.name, _module_path_variants(slash, include_src=has_src_dir)))
         elif isinstance(node, ast.ImportFrom):
             mod_parts, up = (node.module.split(".") if node.module else []), node.level - 1
             base = (([".."] * (up - len(dir_parts)) if up > len(dir_parts) else dir_parts[: len(dir_parts) - up]) + mod_parts) if node.level > 0 else mod_parts
             for alias in node.names:
                 clean = [p for p in (base + ([] if alias.name == "*" else [alias.name])) if p not in ("", ".")]
-                targs = [x for seq in (base, clean) if seq for x in ("/".join(seq), f"{'/'.join(seq)}.py")]
-                if has_src_dir and node.level == 0:
-                    targs.extend([f"src/{t}" for t in list(targs) if t and not t.startswith("src/")])
+                targs = [x for seq in (base, clean) if seq for x in _module_path_variants("/".join(seq), include_src=(has_src_dir and node.level == 0))]
                 imports.append(ImportRef(node.lineno, ".".join(p for p in clean if p != "..") or (node.module or ""), targs))
     return imports
 
@@ -463,19 +513,15 @@ def _evaluate_all_rules(root: Path, rel_files: list[str], analyses: list[FileAna
     violations, py_map = [], {a.rel_path: a for a in analyses if a.language == "python"}
     for idx, rule in enumerate(cfg["layerRules"]):
         rname, rem = str(rule.get("name") or f"layer-rule-{idx}"), str(rule.get("remediation") or REMEDIATIONS["layer_violation"])
-        matched = [r for r in rel_files if matches_any_glob(r, rule["from"])]
-        py_hits = [r for r in matched if r in py_map]
-        non_py = [r for r in matched if r not in py_map and posixpath.splitext(r)[1].lower() in LANG_BY_EXT]
-        if non_py:
-            violations.append(_v("invalid_layer_rule", non_py[0], 1, f"Layer rule '{rname}' targets non-Python file '{non_py[0]}'.", ruleName=rname))
-        elif not py_hits:
+        py_hits = [r for r in rel_files if r in py_map and matches_any_glob(r, rule["from"])]
+        if not py_hits:
             violations.append(_v("invalid_layer_rule", "code-health.json", 1, f"Layer rule '{rname}' matched 0 Python files.", ruleName=rname))
-        else:
-            for r in py_hits:
-                for imp in py_map[r].imports:
-                    hit = next((str(fp) for fp in rule["forbid"] if _import_matches(imp, str(fp))), None)
-                    if hit is not None:
-                        violations.append(_v("layer_violation", r, imp.line, f"Layer rule '{rname}' forbids importing '{imp.raw_spec}' (matched '{hit}').", rem=rem, ruleName=rname))
+            continue
+        for r in py_hits:
+            for imp in py_map[r].imports:
+                hit = next((str(fp) for fp in rule["forbid"] if _import_matches(imp, str(fp))), None)
+                if hit is not None:
+                    violations.append(_v("layer_violation", r, imp.line, f"Layer rule '{rname}' forbids importing '{imp.raw_spec}' (matched '{hit}').", rem=rem, ruleName=rname))
 
     budgets, ratchet, anti = cfg["budgets"], cfg["ratchet"], cfg["antiBypass"]
     specs = (("lines", "max_function_lines", "lines", "max_function_complexity"), ("params", "max_positional_params", "positional parameters", "max_positional_params"), ("depth", "max_function_depth", "control-flow nesting depth", "max_function_complexity"), ("branches", "max_function_branches", "decision branches", "max_function_complexity"))
