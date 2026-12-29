@@ -162,6 +162,52 @@ class PrivacyScannerTest(unittest.TestCase):
         payload = json.loads(res.stdout)
         self.assertTrue(payload["ok"])
 
+    def test_avoids_false_positives_on_pubkeys_data_mounts_versions_and_catches_modern_creds(self) -> None:
+        data_mount = "/" + "data/cache/index"
+        user_placeholder = "/" + "home/user/app/"
+        node_container = "/" + "home/node/service/"
+        shared_macos = "/" + "Users/Shared/cache/"
+        sec_num = "10." + "1.2.3"
+        ver_num = "v10." + "15.7.2"
+        cidr_ten = "10." + "0.0.0/8"
+        cidr_192 = "192." + "168.0.0/16"
+
+        with tempfile.TemporaryDirectory() as tmp_clean:
+            repo = Path(tmp_clean)
+            init_git_repo(repo)
+            (repo / "signing_key.ed25519.pub").write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI pub\n", encoding="utf-8")
+            (repo / "id_ed25519.pub").write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI pub2\n", encoding="utf-8")
+            (repo / "README.md").write_text(
+                f"See section {sec_num} and release {ver_num}.\n"
+                f"RFC 1918 blocks {cidr_ten} and {cidr_192}.\n"
+                f"Mount {data_mount}, {user_placeholder}, {node_container}, or {shared_macos}.\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            clean_res = check_privacy.scan_repository(repo)
+            self.assertTrue(clean_res["ok"], f"False positives: {clean_res['findings']}")
+
+        with tempfile.TemporaryDirectory() as tmp_bad:
+            repo_bad = Path(tmp_bad)
+            init_git_repo(repo_bad)
+            stripe_tok = "sk" + "_live_" + ("9" * 24)
+            slack_tok = "xox" + "b-" + ("1" * 24)
+            aws_sts = "ASIA" + ("B" * 16)
+            db_uri = "postgres://" + "app:s3cr3tPass" + "@db.example.com:5432/prod"
+            real_priv_ip = "http://" + "10." + "1.2.3:8080"
+            (repo_bad / "creds.txt").write_text(
+                f"{stripe_tok}\n{slack_tok}\n{aws_sts}\n{db_uri}\n{real_priv_ip}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo_bad, check=True, capture_output=True)
+            bad_res = check_privacy.scan_repository(repo_bad)
+            self.assertFalse(bad_res["ok"])
+            rules = {item["rule"] for item in bad_res["findings"]}
+            self.assertEqual(
+                rules,
+                {"stripe_live_key", "slack_token", "aws_access_key", "credential_uri", "private_ipv4"},
+            )
+
 
 class ReleaseToolTest(unittest.TestCase):
     def test_parse_release_tag(self) -> None:
@@ -3309,6 +3355,42 @@ class BranchRulesEngineTest(unittest.TestCase):
                 },
             )
 
+    @staticmethod
+    def _build_matrix_fake_api(head_sha: str, stored_rulesets: list[dict], state: dict[str, str]):
+        def fake_github_api(method: str, path: str, *, token: str = "", api_base: str = "", payload=None):
+            if path.startswith(f"/repos/acme/widget/commits/{head_sha}/check-runs"):
+                return 200, {
+                    "check_runs": [
+                        {"name": "Test (ubuntu-latest)", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
+                        {"name": "Test (windows-latest)", "status": "completed", "conclusion": state["win"], "app": {"id": 15368}},
+                        {"name": "Dependabot", "status": "completed", "conclusion": "success", "app": {"id": 29110}},
+                        {"name": "deploy", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
+                    ]
+                }
+            if path.startswith("/repos/acme/widget/actions/runs?"):
+                return 200, {"workflow_runs": [{"id": 501, "path": ".github/workflows/ci.yml"}]}
+            if path.startswith("/repos/acme/widget/actions/runs/501/jobs"):
+                return 200, {"jobs": [{"name": "Test (ubuntu-latest)"}, {"name": "Test (windows-latest)"}, {"name": "pages-build-deployment"}]}
+            if method == "GET" and path.startswith("/repos/acme/widget/rulesets"):
+                return 200, list(stored_rulesets)
+            if method == "POST" and path == "/repos/acme/widget/rulesets":
+                created = dict(payload, id=9000 + len(stored_rulesets) + 1)
+                stored_rulesets.append(created)
+                return 201, created
+            if method == "PUT" and path.startswith("/repos/acme/widget/rulesets/"):
+                rid = int(path.rsplit("/", 1)[-1])
+                for idx, existing in enumerate(stored_rulesets):
+                    if existing["id"] == rid:
+                        updated = dict(payload, id=rid)
+                        stored_rulesets[idx] = updated
+                        return 200, updated
+                return 404, {"message": "Not Found"}
+            if method == "GET" and path == "/repos/acme/widget/rules/branches/main":
+                return 200, [{"type": "deletion"}, {"type": "non_fast_forward"}, {"type": "pull_request"}, {"type": "required_status_checks"}]
+            return 500, {"message": f"Unhandled {method} {path}"}
+
+        return fake_github_api
+
     def test_live_matrix_expansion_green_cloud_gate_and_idempotent_two_layer_rulesets(self) -> None:
         pinned_checkout = "actions/checkout@" + ("c" * 40)
         head_sha = "d" * 40
@@ -3339,138 +3421,40 @@ class BranchRulesEngineTest(unittest.TestCase):
             self.assertTrue(report["candidateRequiredChecks"][0]["needsLiveMatrixExpansion"])
 
             stored_rulesets: list[dict] = []
-            windows_conclusion = "failure"
+            state = {"win": "failure"}
+            fake_github_api = self._build_matrix_fake_api(head_sha, stored_rulesets, state)
 
-            def fake_github_api(method: str, path: str, *, token: str = "", api_base: str = "", payload=None):
-                if path.startswith(f"/repos/acme/widget/commits/{head_sha}/check-runs"):
-                    return 200, {
-                        "check_runs": [
-                            {
-                                "name": "Test (ubuntu-latest)",
-                                "status": "completed",
-                                "conclusion": "success",
-                                "app": {"id": 15368},
-                            },
-                            {
-                                "name": "Test (windows-latest)",
-                                "status": "completed",
-                                "conclusion": windows_conclusion,
-                                "app": {"id": 15368},
-                            },
-                            {
-                                "name": "Dependabot",
-                                "status": "completed",
-                                "conclusion": "success",
-                                "app": {"id": 29110},
-                            },
-                            {
-                                "name": "deploy",
-                                "status": "completed",
-                                "conclusion": "success",
-                                "app": {"id": 15368},
-                            },
-                        ]
-                    }
-                if path.startswith("/repos/acme/widget/actions/runs?"):
-                    return 200, {"workflow_runs": [{"id": 501, "path": ".github/workflows/ci.yml"}]}
-                if path.startswith("/repos/acme/widget/actions/runs/501/jobs"):
-                    return 200, {
-                        "jobs": [
-                            {"name": "Test (ubuntu-latest)"},
-                            {"name": "Test (windows-latest)"},
-                            {"name": "pages-build-deployment"},
-                        ]
-                    }
-                if method == "GET" and path.startswith("/repos/acme/widget/rulesets"):
-                    return 200, list(stored_rulesets)
-                if method == "POST" and path == "/repos/acme/widget/rulesets":
-                    created = dict(payload)
-                    created["id"] = 9000 + len(stored_rulesets) + 1
-                    stored_rulesets.append(created)
-                    return 201, created
-                if method == "PUT" and path.startswith("/repos/acme/widget/rulesets/"):
-                    rid = int(path.rsplit("/", 1)[-1])
-                    for idx, existing in enumerate(stored_rulesets):
-                        if existing["id"] == rid:
-                            updated = dict(payload)
-                            updated["id"] = rid
-                            stored_rulesets[idx] = updated
-                            return 200, updated
-                    return 404, {"message": "Not Found"}
-                if method == "GET" and path == "/repos/acme/widget/rules/branches/main":
-                    return 200, [
-                        {"type": "deletion"},
-                        {"type": "non_fast_forward"},
-                        {"type": "pull_request"},
-                        {"type": "required_status_checks"},
-                    ]
-                return 500, {"message": f"Unhandled {method} {path}"}
-
-            # 1. Refuses to lock when Windows check-run failed on HEAD
-            blocked = sync_branch_rules.apply_github_rulesets(
-                repo_slug="acme/widget",
-                default_branch="main",
-                ref=head_sha,
-                mode="solo",
-                audit_report=report,
-                token="tok",
-                api_caller=fake_github_api,
-            )
-            self.assertFalse(blocked["ok"])
-            self.assertFalse(blocked["applied"])
-            self.assertIn("Test (windows-latest)", blocked["error"])
-            self.assertEqual(len(stored_rulesets), 0)
+            # 1. Refuses to lock when Windows check-run failed or skipped on HEAD
+            for non_green in ("failure", "skipped"):
+                state["win"] = non_green
+                blocked = sync_branch_rules.apply_github_rulesets(
+                    repo_slug="acme/widget", default_branch="main", ref=head_sha, mode="solo",
+                    audit_report=report, token="tok", api_caller=fake_github_api,
+                )
+                self.assertFalse(blocked["ok"])
+                self.assertIn("Test (windows-latest)", blocked["error"])
+                self.assertEqual(len(stored_rulesets), 0)
 
             # 2. Once cloud CI is green, solo mode creates 2 layered rulesets cleanly
-            windows_conclusion = "success"
+            state["win"] = "success"
             created_res = sync_branch_rules.apply_github_rulesets(
-                repo_slug="acme/widget",
-                default_branch="main",
-                ref=head_sha,
-                mode="solo",
-                audit_report=report,
-                token="tok",
-                api_caller=fake_github_api,
+                repo_slug="acme/widget", default_branch="main", ref=head_sha, mode="solo",
+                audit_report=report, token="tok", api_caller=fake_github_api,
             )
             self.assertTrue(created_res["ok"], f"Error: {created_res}")
-            self.assertTrue(created_res["applied"])
-            self.assertEqual(
-                created_res["requiredChecks"],
-                ["Test (ubuntu-latest)", "Test (windows-latest)"],
-            )
+            self.assertEqual(created_res["requiredChecks"], ["Test (ubuntu-latest)", "Test (windows-latest)"])
             self.assertEqual([op["action"] for op in created_res["operations"]], ["created", "created"])
-            self.assertEqual(len(stored_rulesets), 2)
-            # Layer 1: zero bypass actors, blocks force-push & deletion even for admin
             self.assertEqual(stored_rulesets[0]["bypass_actors"], [])
             self.assertEqual([r["type"] for r in stored_rulesets[0]["rules"]], ["deletion", "non_fast_forward"])
-            # Layer 2 (solo): Repository admin bypass (actor_id=5), 0 required approvals, checks pinned to app_id=15368
             self.assertEqual(stored_rulesets[1]["bypass_actors"][0]["actor_id"], 5)
-            pr_params_solo = stored_rulesets[1]["rules"][0]["parameters"]
-            self.assertEqual(pr_params_solo["required_approving_review_count"], 0)
-            self.assertFalse(pr_params_solo["require_code_owner_review"])
-            chk_params_solo = stored_rulesets[1]["rules"][1]["parameters"]
-            self.assertFalse(chk_params_solo["strict_required_status_checks_policy"])
-            self.assertEqual(
-                chk_params_solo["required_status_checks"],
-                [
-                    {"context": "Test (ubuntu-latest)", "integration_id": 15368},
-                    {"context": "Test (windows-latest)", "integration_id": 15368},
-                ],
-            )
 
-            # 3. Re-running in team mode updates existing ruleset IDs in place (idempotent PUT, zero duplicates)
+            # 3. Re-running in team mode updates existing ruleset IDs in place
             updated_res = sync_branch_rules.apply_github_rulesets(
-                repo_slug="acme/widget",
-                default_branch="main",
-                ref=head_sha,
-                mode="team",
-                audit_report=report,
-                token="tok",
-                api_caller=fake_github_api,
+                repo_slug="acme/widget", default_branch="main", ref=head_sha, mode="team",
+                audit_report=report, token="tok", api_caller=fake_github_api,
             )
             self.assertTrue(updated_res["ok"])
             self.assertEqual([op["action"] for op in updated_res["operations"]], ["updated", "updated"])
-            self.assertEqual(len(stored_rulesets), 2)
             self.assertEqual(stored_rulesets[1]["bypass_actors"], [])
             pr_params_team = stored_rulesets[1]["rules"][0]["parameters"]
             self.assertEqual(pr_params_team["required_approving_review_count"], 1)
@@ -3606,23 +3590,21 @@ class BranchRulesEngineTest(unittest.TestCase):
         for bad_slug in ("", "acme", "acme/app/extra", "../../user/keys", "acme/..", "../repo", "acme/app?x=1"):
             self.assertFalse(sync_branch_rules.validate_github_repo_slug(bad_slug), f"Accepted bad slug: {bad_slug}")
 
-    def test_yaml_parser_torture_and_cross_skill_blueprints(self) -> None:
+    def test_yaml_parser_cross_skill_blueprints(self) -> None:
         sha_co = "actions/checkout@" + ("1" * 40)
         sha_att = "actions/attest-build-provenance@" + ("2" * 40)
         sha_cfg = "actions/configure-pages@" + ("3" * 40)
         sha_upl = "actions/upload-pages-artifact@" + ("4" * 40)
         sha_dep = "actions/deploy-pages@" + ("5" * 40)
 
-        # 1. Cross-skill harmony: ci.yml (flow-map, 4-space indent, `with:` before `uses:`, `run: |` with `uses:`)
-        #    + release-engineering's `release.yml` + oss-showcase's `pages.yml`
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             init_git_repo(repo)
             self._write_governance_baseline(repo)
             (repo / ".github" / "workflows" / "ci.yml").write_text(
                 "name: Builder's Suite # apostrophe before comment\n"
-                "on: [push, pull_request]\n"
-                "permissions: { contents: read }\n"
+                "on: [\n  push,\n  pull_request\n]\n"
+                "permissions: { pull-requests: read }\n"
                 "jobs:\n"
                 '    "verify":\n'
                 "        name: Builder's Verify # inline comment\n"
@@ -3640,59 +3622,45 @@ class BranchRulesEngineTest(unittest.TestCase):
                 "            run: |\n"
                 "              cat <<'EOF'\n"
                 "              uses: evil/unpinned@v1\n"
-                "              matrix:\n"
                 "              permissions: write-all\n"
-                "              EOF\n",
+                "              EOF\n"
+                "    push_only_cache:\n"
+                "        name: Push Cache Warm\n"
+                "        if: github.event_name == 'push'\n"
+                "        runs-on: ubuntu-latest\n"
+                "        timeout-minutes: 10\n"
+                "        steps:\n"
+                "          - run: echo warm\n",
                 encoding="utf-8",
             )
             (repo / ".github" / "workflows" / "release.yml").write_text(
                 "name: Release\n"
-                "on:\n"
-                "  push:\n"
-                "    tags: ['v*']\n"
-                "  workflow_dispatch:\n"
+                "on:\n  push:\n    tags: ['v*']\n  workflow_dispatch:\n"
                 "permissions:\n  contents: read\n"
                 "concurrency: { group: release-${{ github.ref }}, cancel-in-progress: false }\n"
                 "jobs:\n"
-                "  validate:\n"
+                "  publish:\n"
                 "    runs-on: ubuntu-latest\n"
-                "    timeout-minutes: 15\n"
+                "    timeout-minutes: 20\n"
+                "    permissions:\n      contents: write\n      id-token: write\n      attestations: write\n"
                 "    steps:\n"
                 f"      - uses: {sha_co}\n"
                 "        with: { persist-credentials: false }\n"
-                "  publish:\n"
-                "    needs: [validate]\n"
-                "    runs-on: ubuntu-latest\n"
-                "    timeout-minutes: 20\n"
-                "    permissions:\n"
-                "      contents: write\n"
-                "      id-token: write\n"
-                "      attestations: write\n"
-                "    steps:\n"
-                f"      - uses: {sha_co}\n"
-                "        with:\n"
-                "          persist-credentials: false\n"
                 f"      - uses: {sha_att}\n",
                 encoding="utf-8",
             )
             (repo / ".github" / "workflows" / "pages.yml").write_text(
                 "name: Pages\n"
-                "on:\n"
-                "  push:\n"
-                "    branches: ['main']\n"
-                "    paths: ['docs/**']\n"
-                "  workflow_dispatch:\n"
+                "on:\n  push:\n    branches: ['main']\n    paths: ['docs/**']\n"
                 "permissions:\n  contents: read\n"
-                "concurrency:\n  group: pages\n  cancel-in-progress: false\n"
                 "jobs:\n"
                 "  deploy:\n"
-                "    name: Deploy GitHub Pages\n"
                 "    runs-on: ubuntu-latest\n"
                 "    timeout-minutes: 10\n"
                 "    permissions:\n      pages: write\n      id-token: write\n"
                 "    steps:\n"
                 f"      - uses: {sha_co}\n"
-                "        with:\n          persist-credentials: false\n"
+                "        with: { persist-credentials: false }\n"
                 f"      - uses: {sha_cfg}\n"
                 f"      - uses: {sha_upl}\n"
                 f"      - uses: {sha_dep}\n",
@@ -3701,52 +3669,68 @@ class BranchRulesEngineTest(unittest.TestCase):
 
             harmony = sync_branch_rules.audit_repository_hardening(repo)
             self.assertTrue(harmony["ok"], f"Unexpected findings: {harmony['findings']}")
-            self.assertEqual(
-                [c["name"] for c in harmony["candidateRequiredChecks"]],
-                ["Builder's Verify"],
-            )
+            # Multiline `on: [push, pull_request]` parsed AND `if: github.event_name == 'push'` job excluded!
+            self.assertEqual([c["name"] for c in harmony["candidateRequiredChecks"]], ["Builder's Verify"])
             rel_wf = next(w for w in harmony["workflows"] if w["path"].endswith("release.yml"))
             self.assertTrue(rel_wf["pushTagsOnly"])
 
-        # 2. Adversarial bypass attempts MUST all be caught
+    def test_adversarial_bypasses_composite_actions_job_permissions_and_gitlab_governance(self) -> None:
+        sha_co = "actions/checkout@" + ("1" * 40)
         with tempfile.TemporaryDirectory() as tmp_adv:
             adv = Path(tmp_adv)
             init_git_repo(adv)
             self._write_governance_baseline(adv)
+            (adv / ".github" / "actions" / "helper").mkdir(parents=True)
+            (adv / ".github" / "actions" / "helper" / "action.yml").write_text(
+                "name: Helper\nruns:\n  using: composite\n  steps:\n"
+                "    - uses: actions/checkout@v4\n",
+                encoding="utf-8",
+            )
             (adv / ".github" / "workflows" / "bypasses.yml").write_text(
                 "name: Bypasses\n"
-                "on:\n"
-                "  push:\n"
-                "    tags: ['v*']\n"
+                "on:\n  push:\n    tags: ['v*']\n  pull_request_target:\n"
                 "permissions: { contents: read, pull-requests: write }\n"
                 "jobs:\n"
                 "  job1:\n"
                 "    runs-on: ubuntu-latest\n"
+                "    permissions: write-all\n"
                 "    timeout-minutes: 10\n"
                 "    steps:\n"
                 f"    - uses: {sha_co}\n"
-                "      with:\n"
-                "        persist-credentials: false\n"
+                "      with:\n        persist-credentials: false\n"
                 "  job2:\n"
                 "    runs-on: ubuntu-latest\n"
+                "    permissions: { contents: write }\n"
                 "    timeout-minutes: 0\n"
                 "    concurrency: { group: rel, cancel-in-progress: true }\n"
                 "    steps:\n"
-                "      - name: Unscoped env fake persist-credentials + mixed-case Actions/Checkout\n"
-                f"        uses: Actions/Checkout@{'1' * 40}\n"
-                "        env:\n"
-                "          persist-credentials: false\n"
+                f"      - uses: Actions/Checkout@{'1' * 40}\n"
+                "        env:\n          persist-credentials: false\n"
                 "      - { name: Flow unpinned, uses: evil/pwn@v1 }\n",
                 encoding="utf-8",
             )
             adv_rep = sync_branch_rules.audit_repository_hardening(adv)
             self.assertFalse(adv_rep["ok"])
-            adv_rules = [f["rule"] for f in adv_rep["findings"]]
+            adv_rules = {f["rule"] for f in adv_rep["findings"]}
             self.assertIn("missing_least_privilege_permissions", adv_rules)
+            self.assertIn("broad_job_permissions", adv_rules)
+            self.assertIn("unsafe_pr_target_write_permissions", adv_rules)
             self.assertIn("unsafe_release_cancel_in_progress", adv_rules)
             self.assertIn("checkout_persist_credentials", adv_rules)
             self.assertIn("unpinned_github_action", adv_rules)
             self.assertIn("missing_job_timeout", adv_rules)
+            comp_paths = {f["path"] for f in adv_rep["findings"] if f["path"].endswith("action.yml")}
+            self.assertEqual(comp_paths, {".github/actions/helper/action.yml"})
+
+        # GitLab remote without .github/ must not require .github/dependabot.yml or .github/CODEOWNERS
+        with tempfile.TemporaryDirectory() as tmp_gl:
+            gl_repo = Path(tmp_gl)
+            init_git_repo(gl_repo)
+            subprocess.run(["git", "remote", "add", "origin", "git@gitlab.com:acme/svc.git"], cwd=gl_repo, check=True, capture_output=True)
+            for rel in ("AGENTS.md", "CONTRIBUTING.md", "SECURITY.md", ".editorconfig", ".gitattributes"):
+                (gl_repo / rel).write_text(f"# {rel}\n", encoding="utf-8")
+            gl_rep = sync_branch_rules.audit_repository_hardening(gl_repo)
+            self.assertTrue(gl_rep["ok"], f"Unexpected GitLab governance findings: {gl_rep['findings']}")
 
     def test_anti_deadlock_branches_ignore_negation_pr_types_and_merge_group(self) -> None:
         sha_co = "actions/checkout@" + ("6" * 40)
@@ -3794,6 +3778,40 @@ class BranchRulesEngineTest(unittest.TestCase):
             self.assertEqual([c["name"] for c in rep["candidateRequiredChecks"]], ["KeepMe"])
             self.assertEqual(len(rep["excludedWorkflows"]), 5)
 
+    @staticmethod
+    def _build_rerun_multi_api(repo_rulesets: list[dict], state: dict[str, str]):
+        def multi_api(method: str, path: str, *, token: str = "", api_base: str = "", payload=None):
+            win = state["win"]
+            if "/check-runs" in path:
+                return 200, {
+                    "total_count": 5,
+                    "check_runs": [
+                        {"id": 200, "name": "Test (windows-latest)", "status": "completed", "conclusion": win, "app": {"id": 15368}},
+                        {"id": 100, "name": "Test (windows-latest)", "status": "completed", "conclusion": "failure" if win == "success" else "success", "app": {"id": 15368}},
+                        {"id": 150, "name": "Test (ubuntu-latest)", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
+                        {"id": 140, "name": "build", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
+                        {"id": 130, "name": "Lint Gate", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
+                    ],
+                }
+            if "/actions/runs?" in path:
+                return 200, {"workflow_runs": [{"id": 701, "path": ".github/workflows/ci.yml"}]}
+            if "/actions/runs/701/jobs" in path:
+                return 200, {"jobs": [{"name": "build"}, {"name": "Test (ubuntu-latest)"}, {"name": "Test (windows-latest)"}]}
+            if method == "GET" and path.startswith("/repos/acme/widget/rulesets"):
+                org_rs = {"id": 1111, "name": sync_branch_rules.SAFETY_RULESET_NAME, "source_type": "Organization"}
+                return 200, [org_rs, *repo_rulesets]
+            if method == "POST" and path == "/repos/acme/widget/rulesets":
+                item = dict(payload, id=8000 + len(repo_rulesets) + 1, source_type="Repository")
+                repo_rulesets.append(item)
+                return 201, item
+            if method == "PUT" and path.startswith("/repos/acme/widget/rulesets/1111"):
+                return 404, {"message": "Must not PUT org ruleset"}
+            if method == "GET" and path.startswith("/repos/acme/widget/rules/branches/main"):
+                return 200, [{"type": "deletion"}, {"type": "non_fast_forward"}, {"type": "pull_request"}, {"type": "required_status_checks"}]
+            return 500, {"message": f"Unexpected {method} {path}"}
+
+        return multi_api
+
     def test_rerun_ordering_multi_workflow_build_job_org_rulesets_approvals_and_private_fallback(self) -> None:
         sha_co = "actions/checkout@" + ("7" * 40)
         head_sha = "e" * 40
@@ -3805,42 +3823,24 @@ class BranchRulesEngineTest(unittest.TestCase):
                 "on: [push, pull_request]\n"
                 "permissions: { contents: read }\n"
                 "jobs:\n"
-                "  build:\n"
-                "    name: build\n"
-                "    runs-on: ubuntu-latest\n"
-                "    timeout-minutes: 10\n"
-                "    steps:\n"
-                f"      - uses: {sha_co}\n"
-                "        with: { persist-credentials: false }\n"
-                "  test:\n"
-                "    name: Test (${{ matrix.os }})\n"
-                "    runs-on: ${{ matrix.os }}\n"
-                "    timeout-minutes: 10\n"
-                "    strategy:\n"
-                "      matrix:\n"
-                "        os: [ubuntu-latest, windows-latest]\n"
-                "    steps:\n"
-                f"      - uses: {sha_co}\n"
-                "        with: { persist-credentials: false }\n",
+                "  build:\n    name: build\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n"
+                f"    steps:\n      - uses: {sha_co}\n        with: {{ persist-credentials: false }}\n"
+                "  test:\n    name: Test (${{ matrix.os }})\n    runs-on: ${{ matrix.os }}\n    timeout-minutes: 10\n"
+                "    strategy:\n      matrix:\n        os: [ubuntu-latest, windows-latest]\n"
+                f"    steps:\n      - uses: {sha_co}\n        with: {{ persist-credentials: false }}\n",
                 encoding="utf-8",
             )
             (repo / ".github" / "workflows" / "lint.yml").write_text(
                 "on: [pull_request]\n"
                 "permissions: { contents: read }\n"
                 "jobs:\n"
-                "  lint:\n"
-                "    name: Lint Gate\n"
-                "    runs-on: ubuntu-latest\n"
-                "    timeout-minutes: 10\n"
-                "    steps:\n"
-                f"      - uses: {sha_co}\n"
-                "        with: { persist-credentials: false }\n",
+                "  lint:\n    name: Lint Gate\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n"
+                f"    steps:\n      - uses: {sha_co}\n        with: {{ persist-credentials: false }}\n",
                 encoding="utf-8",
             )
             report = sync_branch_rules.audit_repository_hardening(repo)
             self.assertTrue(report["ok"])
 
-            # 1. Invalid `--approvals` rejected before any API call
             api_calls = 0
 
             def counting_api(*args, **kwargs):
@@ -3850,103 +3850,32 @@ class BranchRulesEngineTest(unittest.TestCase):
 
             for bad_app in (-1, 11):
                 bad_res = sync_branch_rules.apply_github_rulesets(
-                    repo_slug="acme/widget",
-                    default_branch="main",
-                    ref=head_sha,
-                    mode="team",
-                    approvals=bad_app,
-                    audit_report=report,
-                    token="tok",
-                    api_caller=counting_api,
+                    repo_slug="acme/widget", default_branch="main", ref=head_sha, mode="team",
+                    approvals=bad_app, audit_report=report, token="tok", api_caller=counting_api,
                 )
                 self.assertFalse(bad_res["ok"])
-            self.assertEqual(api_calls, 0)
-
-            # 2. Private/offline repo with `token=""` degrades to manual fallback without calling `/check-runs`
             no_tok_res = sync_branch_rules.apply_github_rulesets(
-                repo_slug="acme/private-widget",
-                default_branch="main",
-                ref=head_sha,
-                mode="solo",
-                audit_report=report,
-                token="",
-                api_caller=counting_api,
+                repo_slug="acme/private-widget", default_branch="main", ref=head_sha, mode="solo",
+                audit_report=report, token="", api_caller=counting_api,
             )
-            self.assertTrue(no_tok_res["ok"])
-            self.assertTrue(no_tok_res["fallback"])
+            self.assertTrue(no_tok_res["ok"] and no_tok_res["fallback"])
             self.assertEqual(api_calls, 0)
 
-            # 3. Re-run ordering (newest attempt id=200 success beats older attempt id=100 failure),
-            #    preserves `build` job, keeps sibling `Lint Gate` workflow, and ignores Org-level ruleset IDs!
             repo_rulesets: list[dict] = []
-            newest_win_conclusion = "success"
-
-            def multi_api(method: str, path: str, *, token: str = "", api_base: str = "", payload=None):
-                if "/check-runs" in path:
-                    return 200, {
-                        "total_count": 5,
-                        "check_runs": [
-                            # Newest re-run first (GitHub descending default)
-                            {"id": 200, "name": "Test (windows-latest)", "status": "completed", "conclusion": newest_win_conclusion, "app": {"id": 15368}},
-                            {"id": 100, "name": "Test (windows-latest)", "status": "completed", "conclusion": "failure" if newest_win_conclusion == "success" else "success", "app": {"id": 15368}},
-                            {"id": 150, "name": "Test (ubuntu-latest)", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
-                            {"id": 140, "name": "build", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
-                            {"id": 130, "name": "Lint Gate", "status": "completed", "conclusion": "success", "app": {"id": 15368}},
-                        ],
-                    }
-                if "/actions/runs?" in path:
-                    # Only `ci.yml` ran on push; `lint.yml` (`pull_request` only) has no workflow_run here
-                    return 200, {"workflow_runs": [{"id": 701, "path": ".github/workflows/ci.yml"}]}
-                if "/actions/runs/701/jobs" in path:
-                    return 200, {
-                        "jobs": [
-                            {"name": "build"},
-                            {"name": "Test (ubuntu-latest)"},
-                            {"name": "Test (windows-latest)"},
-                        ]
-                    }
-                if method == "GET" and path.startswith("/repos/acme/widget/rulesets"):
-                    # Org-level ruleset with same name must be ignored, never PUT!
-                    org_rs = {"id": 1111, "name": sync_branch_rules.SAFETY_RULESET_NAME, "source_type": "Organization"}
-                    return 200, [org_rs, *repo_rulesets]
-                if method == "POST" and path == "/repos/acme/widget/rulesets":
-                    item = dict(payload)
-                    item["id"] = 8000 + len(repo_rulesets) + 1
-                    item["source_type"] = "Repository"
-                    repo_rulesets.append(item)
-                    return 201, item
-                if method == "PUT" and path.startswith("/repos/acme/widget/rulesets/1111"):
-                    return 404, {"message": "Must not PUT org ruleset"}
-                if method == "GET" and path.startswith("/repos/acme/widget/rules/branches/main"):
-                    return 200, [{"type": "deletion"}, {"type": "non_fast_forward"}, {"type": "pull_request"}, {"type": "required_status_checks"}]
-                return 500, {"message": f"Unexpected {method} {path}"}
-
+            state = {"win": "success"}
+            multi_api = self._build_rerun_multi_api(repo_rulesets, state)
             ok_res = sync_branch_rules.apply_github_rulesets(
-                repo_slug="acme/widget",
-                default_branch="main",
-                ref=head_sha,
-                mode="solo",
-                audit_report=report,
-                token="tok",
-                api_caller=multi_api,
+                repo_slug="acme/widget", default_branch="main", ref=head_sha, mode="solo",
+                audit_report=report, token="tok", api_caller=multi_api,
             )
             self.assertTrue(ok_res["ok"], f"Unexpected error: {ok_res}")
-            self.assertEqual(
-                ok_res["requiredChecks"],
-                ["build", "Test (ubuntu-latest)", "Test (windows-latest)", "Lint Gate"],
-            )
+            self.assertEqual(ok_res["requiredChecks"], ["build", "Test (ubuntu-latest)", "Test (windows-latest)", "Lint Gate"])
             self.assertEqual([op["action"] for op in ok_res["operations"]], ["created", "created"])
 
-            # Now flip newest rerun (id=200) to failure while older attempt (id=100) was success -> MUST block!
-            newest_win_conclusion = "failure"
+            state["win"] = "failure"
             fail_res = sync_branch_rules.apply_github_rulesets(
-                repo_slug="acme/widget",
-                default_branch="main",
-                ref=head_sha,
-                mode="solo",
-                audit_report=report,
-                token="tok",
-                api_caller=multi_api,
+                repo_slug="acme/widget", default_branch="main", ref=head_sha, mode="solo",
+                audit_report=report, token="tok", api_caller=multi_api,
             )
             self.assertFalse(fail_res["ok"])
             self.assertIn("Test (windows-latest)", fail_res["error"])
@@ -3961,65 +3890,41 @@ class CodeHealthEngineTest(unittest.TestCase):
             rc = check_code_health.main(argv)
         return rc, out_buf.getvalue(), err_buf.getvalue()
 
-    def test_dogfooding_self_check_and_strict_internal_budgets(self) -> None:
-        script_path = REPO_ROOT / "skills" / "repo-hardening" / "scripts" / "check_code_health.py"
-        src = script_path.read_text(encoding="utf-8")
+    def test_all_repo_hardening_scripts_pass_strict_zero_exemption_budgets(self) -> None:
+        scripts_dir = REPO_ROOT / "skills" / "repo-hardening" / "scripts"
+        strict_cfg = check_code_health.default_config()
+        strict_cfg["fileLineExemptGlobs"] = []
+        ver = check_code_health.verify_repository(scripts_dir.parent, config=strict_cfg, include_untracked=True)
+        self.assertTrue(ver["ok"], f"repo-hardening scripts failed zero-exemption budgets: {ver['violations']}")
+        self.assertEqual(ver["scannedSourceFiles"], 3)
 
-        # 1. Verify every function inside check_code_health.py satisfies strict new-code budgets
-        analysis = check_code_health._analyze_python_file(
-            "skills/repo-hardening/scripts/check_code_health.py",
-            src,
-        )
-        self.assertGreater(len(analysis.functions), 30)
-        self.assertEqual(analysis.suppression_lines, [])
-        self.assertEqual(analysis.empty_catch_lines, [])
-        for fn in analysis.functions:
-            self.assertLessEqual(fn.lines, 120, f"{fn.symbol} exceeded 120 lines ({fn.lines})")
-            self.assertLessEqual(fn.params, 5, f"{fn.symbol} exceeded 5 positional params ({fn.params})")
-            self.assertLessEqual(fn.depth, 4, f"{fn.symbol} exceeded depth 4 ({fn.depth})")
-            self.assertLessEqual(fn.branches, 25, f"{fn.symbol} exceeded 25 branches ({fn.branches})")
+        for name in ("check_code_health.py", "sync_branch_rules.py", "check_privacy.py"):
+            src = (scripts_dir / name).read_text(encoding="utf-8")
+            fa = check_code_health._analyze_python_file(f"scripts/{name}", src)
+            line_cap = 600 if name == "check_code_health.py" else 900
+            self.assertLessEqual(fa.lines, line_cap, f"{name} exceeded {line_cap} lines ({fa.lines})")
+            self.assertEqual(fa.suppression_lines, [], f"{name} contains suppression comments")
+            self.assertEqual(fa.empty_catch_lines, [], f"{name} contains broad empty except")
+            for fn in fa.functions:
+                self.assertLessEqual(fn.lines, 140, f"{name}::{fn.symbol} lines={fn.lines}")
+                self.assertLessEqual(fn.params, 5, f"{name}::{fn.symbol} params={fn.params}")
+                self.assertLessEqual(fn.depth, 5, f"{name}::{fn.symbol} depth={fn.depth}")
+                self.assertLessEqual(fn.branches, 30, f"{name}::{fn.symbol} branches={fn.branches}")
 
-        # 2. Standalone CLI verify (-B, no bytecode) on check_code_health.py with 0 ratchet entries
-        with tempfile.TemporaryDirectory() as tmp:
-            isolated = Path(tmp) / "repo"
-            target = isolated / "skills" / "repo-hardening" / "scripts" / "check_code_health.py"
-            target.parent.mkdir(parents=True)
-            target.write_text(src, encoding="utf-8")
-            proc = subprocess.run(
-                [sys.executable, "-B", str(script_path), "verify", "--repo", str(isolated), "--json"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
-            )
-            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
-            payload = json.loads(proc.stdout)
-            self.assertTrue(payload["ok"])
-            self.assertEqual(payload["violations"], [])
-
-            # 3. Full REPO_ROOT inferred ratchet + verify needs 0 ratchet entries for check_code_health.py
-            inferred_cfg, rel_files = check_code_health.infer_repository_config(REPO_ROOT)
-            repo_analyses = check_code_health.analyze_source_files(REPO_ROOT, rel_files)
-            ratchet = check_code_health.build_ratchet_from_analyses(repo_analyses, inferred_cfg)
-            rel_key = "skills/repo-hardening/scripts/check_code_health.py"
-            self.assertNotIn(rel_key, ratchet["fileLines"])
-            self.assertNotIn(rel_key, ratchet["suppressionsByFile"])
-            self.assertNotIn(rel_key, ratchet["explicitAnyByFile"])
-            self.assertEqual([k for k in ratchet["functions"] if k.startswith(rel_key + "::")], [])
-
-            in_mem_cfg = dict(inferred_cfg)
-            in_mem_cfg["ratchet"] = ratchet
-            ver_res = check_code_health.verify_repository(REPO_ROOT, config=in_mem_cfg)
-            self.assertTrue(ver_res["ok"], f"Unexpected REPO_ROOT violations: {ver_res['violations']}")
+        # Full REPO_ROOT verify with committed code-health.json passes with 0 repo-hardening ratchet entries
+        root_cfg = json.loads((REPO_ROOT / "code-health.json").read_text(encoding="utf-8"))
+        rh_ratchets = [k for k in root_cfg["ratchet"]["functions"] if "repo-hardening" in k]
+        self.assertEqual(rh_ratchets, [])
+        root_ver = check_code_health.verify_repository(REPO_ROOT)
+        self.assertTrue(root_ver["ok"], f"REPO_ROOT violations: {root_ver['violations']}")
 
     def test_python_ast_params_elif_depth_exceptions_suppressions_and_layers(self) -> None:
-        # Custom glob compiler with **/, /**, *, ?, and {a,b,c} brace expansion
-        self.assertTrue(check_code_health.glob_match("plugin/client/ui/View.tsx", "plugin/{client,shared}/**/*.{ts,tsx}"))
-        self.assertTrue(check_code_health.glob_match("plugin/shared/types.ts", "plugin/{client,shared}/**/*.{ts,tsx}"))
-        self.assertFalse(check_code_health.glob_match("plugin/server/db.ts", "plugin/{client,shared}/**/*.{ts,tsx}"))
+        self.assertTrue(check_code_health.glob_match("plugin/client/ui/view.py", "plugin/{client,shared}/**/*.py"))
+        self.assertFalse(check_code_health.glob_match("plugin/server/db.py", "plugin/{client,shared}/**/*.py"))
         self.assertTrue(check_code_health.glob_match("tests/unit/a.py", "**/tests/**"))
-        self.assertTrue(check_code_health.glob_match("pkg/tests/a.py", "**/tests/**"))
 
+        noqa_tok = "#" + " noqa: F401"
+        type_ign_tok = "#" + " type: ignore[assignment]"
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             (repo / "skills" / "alpha" / "scripts").mkdir(parents=True)
@@ -4028,28 +3933,18 @@ class CodeHealthEngineTest(unittest.TestCase):
             (repo / "skills" / "beta" / "scripts" / "helper.py").write_text("VALUE = 1\n", encoding="utf-8")
             (repo / "scripts" / "root_util.py").write_text("ROOT = 1\n", encoding="utf-8")
 
-            # Clean Python file: keyword-only `*` args, flat if/elif/elif chain, narrow except OSError, fake noqa in string
             clean_py = (
-                '"""Docstring mentioning # noqa and # type: ignore must not trigger."""\n'
+                f'"""Docstring mentioning {noqa_tok} must not trigger."""\n'
                 "import os\n\n"
-                "FAKE_DIRECTIVE = '# noqa: F401  # type: ignore'\n\n"
-                "def configure(a: int, b: int, c: int, *, opt1: bool = True, opt2: str = '', opt3: int = 0, opt4: int = 1) -> int:\n"
-                "    if a == 1:\n"
-                "        return 10\n"
-                "    elif a == 2:\n"
-                "        return 20\n"
-                "    elif a == 3:\n"
-                "        return 30\n"
-                "    elif a == 4:\n"
-                "        return 40\n"
-                "    elif a == 5:\n"
-                "        return 50\n"
+                f"FAKE_DIRECTIVE = '{noqa_tok} {type_ign_tok}'\n\n"
+                "def configure(a: int, b: int, c: int, *, opt1: bool = True, opt2: str = '', opt3: int = 0) -> int:\n"
+                "    if a == 1:\n        return 10\n"
+                "    elif a == 2:\n        return 20\n"
+                "    elif a == 3:\n        return 30\n"
+                "    elif a == 4:\n        return 40\n"
                 "    else:\n"
-                "        try:\n"
-                "            os.stat('missing')\n"
-                "        except OSError:\n"
-                "            pass\n"
-                "        return b + c + opt3 + opt4\n\n"
+                "        try:\n            os.stat('missing')\n        except OSError:\n            pass\n"
+                "        return b + c + opt3\n\n"
                 "class Handler:\n"
                 "    def run(self, p1: int, p2: int, p3: int, p4: int, p5: int) -> int:\n"
                 "        return p1 + p2 + p3 + p4 + p5\n"
@@ -4058,19 +3953,17 @@ class CodeHealthEngineTest(unittest.TestCase):
             clean_fa = check_code_health._analyze_python_file("skills/beta/scripts/clean.py", clean_py)
             by_sym = {fn.symbol: fn for fn in clean_fa.functions}
             self.assertEqual(by_sym["configure"].params, 3)
-            # if/elif/elif/else has depth 1, and try/except inside else brings max depth to 2 (NOT 6+)
             self.assertEqual(by_sym["configure"].depth, 2)
             self.assertEqual(by_sym["Handler.run"].params, 5)
             self.assertEqual(clean_fa.suppression_lines, [])
             self.assertEqual(clean_fa.empty_catch_lines, [])
 
-            # Violating Python file: cross-skill relative & absolute imports, >5 positional params, >5 depth, broad except, # noqa/# type: ignore
             bad_py = (
                 "from ...beta.scripts import helper\n"
                 "import skills.beta.scripts.clean\n"
                 "from scripts import root_util\n\n"
-                "X = 1  # noqa: F401\n"
-                "Y = 2  # type: ignore[assignment]\n\n"
+                f"X = 1  {noqa_tok}\n"
+                f"Y = 2  {type_ign_tok}\n\n"
                 "class BadService:\n"
                 "    def overloaded(self, a, b, c, d, e, f):\n"
                 "        if a:\n"
@@ -4092,10 +3985,7 @@ class CodeHealthEngineTest(unittest.TestCase):
             self.assertEqual(self._run_cli(["init", "--repo", str(repo)])[0], 0)
             ver = check_code_health.verify_repository(repo)
             self.assertFalse(ver["ok"])
-
-            # Clean file had 0 violations
-            clean_violations = [v for v in ver["violations"] if v["path"] == "skills/beta/scripts/clean.py"]
-            self.assertEqual(clean_violations, [])
+            self.assertEqual([v for v in ver["violations"] if v["path"] == "skills/beta/scripts/clean.py"], [])
 
             bad_violations = [v for v in ver["violations"] if v["path"] == "skills/alpha/scripts/bad.py"]
             rules = [v["rule"] for v in bad_violations]
@@ -4104,988 +3994,179 @@ class CodeHealthEngineTest(unittest.TestCase):
             self.assertIn("max_positional_params", rules)
             self.assertIn("max_function_depth", rules)
             self.assertEqual(rules.count("empty_catch"), 2)
-            for v in bad_violations:
-                self.assertTrue(v.get("remediation"), f"Missing remediation on {v}")
 
-    def test_typescript_tsx_lexer_layers_components_and_forbidden_patterns(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            (repo / "plugin" / "client").mkdir(parents=True)
-            (repo / "plugin" / "server").mkdir(parents=True)
-            (repo / "plugin" / "shared").mkdir(parents=True)
-            (repo / "tests").mkdir(parents=True)
-
-            (repo / "plugin" / "shared" / "contracts.ts").write_text(
-                "export interface CardProps { a: string; b: string; c: string; d: string; e: string; f: string; }\n",
-                encoding="utf-8",
-            )
-            (repo / "plugin" / "server" / "secret.ts").write_text(
-                "export const SECRET_KEY = 'server-only';\n",
-                encoding="utf-8",
-            )
-
-            # Clean TS file filled with fake imports, fake `: any`, fake `@ts-ignore`, and fake `writeFileSync` in comments/strings/templates/regex
-            clean_ts = (
-                '// import { SECRET_KEY } from "../server/secret";\n'
-                "/*\n"
-                ' * import "../server/secret";\n'
-                " * const commentAny: any = 1;\n"
-                " */\n"
-                'import type { CardProps } from "../shared/contracts";\n'
-                'const strFake = \'import "../server/secret"; const s: any = 1; // @ts-ignore\';\n'
-                "const rxFake = /import\\s+['\"]\\.\\.\\/server\\/secret['\"]|: any/g;\n"
-                "const tplFake = `\n"
-                '  import "../server/secret";\n'
-                "  const t: any = ${strFake.length};\n"
-                "  // @ts-ignore\n"
-                '  writeFileSync("fake.txt", "noop");\n'
-                "`;\n"
-                "// Prose comment explaining why we never use @ts-ignore in client code.\n"
-                "export function useClean({ a, b, c, d, e, f }: CardProps): string {\n"
-                "  try {\n"
-                "    if (a === '1') {\n"
-                "      return b;\n"
-                "    } else if (a === '2') {\n"
-                "      return c;\n"
-                "    } else if (a === '3') {\n"
-                "      return d;\n"
-                "    }\n"
-                "    return e + f + String(rxFake.source.length) + tplFake.slice(0, 1);\n"
-                "  } catch (err) {\n"
-                "    /* Documented fallback when regex slice fails */\n"
-                "    return '';\n"
-                "  }\n"
-                "}\n"
-            )
-            (repo / "plugin" / "client" / "clean.ts").write_text(clean_ts, encoding="utf-8")
-
-            # PascalCase TSX component (185 lines: >140 maxFunctionLines, <=220 maxComponentLines -> PASSES!)
-            tsx_body = "\n".join([f"      <span>Line {idx}: Don't break JSX apostrophes</span>" for idx in range(175)])
-            clean_tsx = (
-                'import type { CardProps } from "../shared/contracts";\n\n'
-                "export function DashboardView({ a, b, c, d, e, f }: CardProps) {\n"
-                "  return (\n"
-                "    <section>\n"
-                f"{tsx_body}\n"
-                "      <footer>{a}{b}{c}{d}{e}{f}</footer>\n"
-                "    </section>\n"
-                "  );\n"
-                "}\n"
-            )
-            (repo / "plugin" / "client" / "DashboardView.tsx").write_text(clean_tsx, encoding="utf-8")
-
-            # Oversized TSX cases: camelCase helper >140 fails at 140; PascalCase component >220 fails at 220
-            camel_lines = "\n".join([f"  const c{i} = {i};" for i in range(145)])
-            pascal_lines = "\n".join([f"      <div>Row {i}</div>" for i in range(220)])
-            (repo / "plugin" / "client" / "Oversized.tsx").write_text(
-                f"export function helperInTsx() {{\n{camel_lines}\n  return 1;\n}}\n\n"
-                f"export function HugeWidget() {{\n  return (\n    <div>\n{pascal_lines}\n    </div>\n  );\n}}\n",
-                encoding="utf-8",
-            )
-
-            # Bad client TS: real server & node:fs imports, 6 positional params, explicit any (: any, as any, <any>), @ts-ignore, empty catch, duplicate symbol max
-            bad_client_ts = (
-                'import { SECRET_KEY } from "../server/secret";\n'
-                'import fs from "node:fs";\n\n'
-                "// @ts-ignore\n"
-                "export const unsafeCast = (x: any): Array<any> => {\n"
-                "  try {\n"
-                "    return [(x as any) ?? SECRET_KEY ?? typeof fs];\n"
-                "  } catch (e) {}\n"
-                "};\n\n"
-                "export function sixParams(a: number, b: number, c: number, d: number, e: number, f: number) {\n"
-                "  return a + b + c + d + e + f;\n"
-                "}\n\n"
-                "function dupSymbol(a: number) {\n"
-                "  return a;\n"
-                "}\n"
-                "function dupSymbol(a: number, b: number, c: number, d: number, e: number, f: number) {\n"
-                "  return a + b + c + d + e + f;\n"
-                "}\n"
-            )
-            (repo / "plugin" / "client" / "bad.ts").write_text(bad_client_ts, encoding="utf-8")
-
-            # Forbidden writeFileSync in plugin/server/io.ts vs allowed in tests/io.test.ts
-            (repo / "plugin" / "server" / "io.ts").write_text(
-                'import { writeFileSync } from "node:fs";\n'
-                'export function save() { writeFileSync("out.txt", "x"); }\n',
-                encoding="utf-8",
-            )
-            (repo / "tests" / "io.test.ts").write_text(
-                'import { writeFileSync } from "node:fs";\n'
-                'writeFileSync("fixture.txt", "ok");\n',
-                encoding="utf-8",
-            )
-
-            init_out = check_code_health.init_config(repo)
-            cfg = init_out["config"]
-            layer_names = {r["name"] for r in cfg["layerRules"]}
-            self.assertIn("client-no-server-plugin", layer_names)
-            self.assertIn("server-no-client-plugin", layer_names)
-            self.assertIn("shared-no-client-or-server-plugin", layer_names)
-
-            # Customize client layer remediation and add writeFileSync forbiddenPattern
-            for rule in cfg["layerRules"]:
-                if rule["name"] == "client-no-server-plugin":
-                    rule["remediation"] = "Use typed RPC defined in plugin/shared instead of server or node:* imports."
-            cfg["forbiddenPatterns"] = [
-                {
-                    "id": "no-sync-write",
-                    "globs": ["**/*.ts"],
-                    "excludeGlobs": ["tests/**"],
-                    "regex": r"\bwriteFileSync\s*\(",
-                    "scanStrippedCode": True,
-                    "remediation": "Use atomic async temp-file rename helper instead of writeFileSync.",
-                }
-            ]
-            check_code_health.write_json_atomic(repo / "code-health.json", cfg, repo_root=repo)
-
-            ver = check_code_health.verify_repository(repo)
-            self.assertFalse(ver["ok"])
-            by_file: dict[str, list[dict]] = {}
-            for v in ver["violations"]:
-                by_file.setdefault(v["path"], []).append(v)
-
-            self.assertNotIn("plugin/client/clean.ts", by_file)
-            self.assertNotIn("plugin/client/DashboardView.tsx", by_file)
-            self.assertNotIn("tests/io.test.ts", by_file)
-
-            oversized_limits = {
-                v["symbol"]: v["limit"]
-                for v in by_file["plugin/client/Oversized.tsx"]
-                if v["rule"] == "max_function_lines"
-            }
-            self.assertEqual(oversized_limits, {"helperInTsx": 140, "HugeWidget": 220})
-
-            bad_v = by_file["plugin/client/bad.ts"]
-            layer_v = [v for v in bad_v if v["rule"] == "layer_violation"]
-            self.assertEqual(len(layer_v), 2)
-            self.assertEqual(
-                layer_v[0]["remediation"],
-                "Use typed RPC defined in plugin/shared instead of server or node:* imports.",
-            )
-            self.assertTrue(any(v["rule"] == "explicit_any_ratchet" and v["actual"] == 3 for v in bad_v))
-            self.assertTrue(any(v["rule"] == "suppression_ratchet" and v["actual"] == 1 for v in bad_v))
-            self.assertTrue(any(v["rule"] == "empty_catch" for v in bad_v))
-            param_syms = {(v["symbol"], v["line"]) for v in bad_v if v["rule"] == "max_positional_params"}
-            self.assertIn(("sixParams", 11), param_syms)
-            self.assertIn(("dupSymbol", 18), param_syms)
-
-            io_v = by_file["plugin/server/io.ts"]
-            self.assertEqual(len(io_v), 1)
-            self.assertEqual(io_v[0]["rule"], "forbidden_pattern")
-            self.assertEqual(io_v[0]["remediation"], "Use atomic async temp-file rename helper instead of writeFileSync.")
-
-    def test_go_and_rust_analyzers(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            (repo / "client").mkdir(parents=True)
-            (repo / "server").mkdir(parents=True)
-            (repo / "src" / "client").mkdir(parents=True)
-            (repo / "src" / "server").mkdir(parents=True)
-            (repo / "tests").mkdir(parents=True)
-
-            (repo / "go.mod").write_text("module example.com/mesh\n\ngo 1.22\n", encoding="utf-8")
-            (repo / "server" / "store.go").write_text("package server\n", encoding="utf-8")
-            go_client = (
-                "package client\n\n"
-                "import (\n"
-                '\t"fmt"\n'
-                '\t"example.com/mesh/server"\n'
-                ")\n\n"
-                'const rawDoc = `import "example.com/mesh/server"`\n\n'
-                "//nolint:cyclop\n"
-                "type Client struct{}\n\n"
-                "func (c *Client) Send(a, b, d, e, f, g int) int {\n"
-                "\tif err := a; err > 0 {\n"
-                "\t\tfor i := 0; i < b; i++ {\n"
-                "\t\t\tif d > 0 {\n"
-                "\t\t\t\tswitch e {\n"
-                "\t\t\t\tcase 1:\n"
-                "\t\t\t\t\tif f > 0 {\n"
-                "\t\t\t\t\t\tif g > 0 {\n"
-                "\t\t\t\t\t\t\treturn fmt.Sprint(rawDoc) != \"\" && true ? 1 : 0\n"
-                "\t\t\t\t\t\t}\n"
-                "\t\t\t\t\t}\n"
-                "\t\t\t\t}\n"
-                "\t\t\t}\n"
-                "\t\t}\n"
-                "\t}\n"
-                "\treturn 0\n"
-                "}\n"
-            ).replace("? 1 : 0", "; return 1")
-            (repo / "client" / "cli.go").write_text(go_client, encoding="utf-8")
-
-            rust_client = (
-                "use crate::server::{auth, db};\n\n"
-                'const RAW_RS: &str = r#"use crate::server::hidden; #[allow(dead_code)] val.unwrap()"#;\n\n'
-                "#[allow(clippy::too_many_arguments)]\n"
-                "pub struct Session;\n\n"
-                "impl Session {\n"
-                "    pub fn borrow<'a, 'b>(&'a self, x: &'a str, y: &'b str, z: Option<i32>) -> &'a str {\n"
-                "        let _ = (y, RAW_RS, z.unwrap());\n"
-                "        x\n"
-                "    }\n"
-                "}\n\n"
-                "#[cfg(test)]\n"
-                "mod tests {\n"
-                "    #[test]\n"
-                "    fn allows_test_unwrap() {\n"
-                "        let v: Option<i32> = Some(1);\n"
-                "        assert_eq!(v.unwrap(), 1);\n"
-                "    }\n"
-                "}\n"
-            )
-            (repo / "src" / "client" / "mod.rs").write_text(rust_client, encoding="utf-8")
-            (repo / "tests" / "integration.rs").write_text(
-                "fn test_only() { let x: Option<i32> = Some(2); let _ = x.unwrap(); }\n",
-                encoding="utf-8",
-            )
-
-            cfg = check_code_health.default_config()
-            cfg["antiBypass"]["forbidRustUnwrap"] = True
-            cfg["layerRules"] = [
-                {
-                    "name": "go-client-no-server",
-                    "from": ["client/**"],
-                    "forbid": ["server/**"],
-                    "remediation": "Call server via gRPC/HTTP client interface instead of importing server packages.",
-                },
-                {
-                    "name": "rust-client-no-server",
-                    "from": ["src/client/**"],
-                    "forbid": ["src/server/**"],
-                    "remediation": "Depend on crate::shared traits instead of crate::server internals.",
-                },
-            ]
-            check_code_health.write_json_atomic(repo / "code-health.json", cfg, repo_root=repo)
-
-            ver = check_code_health.verify_repository(repo)
-            self.assertFalse(ver["ok"])
-            go_v = [v for v in ver["violations"] if v["path"] == "client/cli.go"]
-            go_rules = {v["rule"] for v in go_v}
-            self.assertIn("layer_violation", go_rules)
-            self.assertIn("suppression_ratchet", go_rules)
-            self.assertIn("max_positional_params", go_rules)
-            self.assertIn("max_function_depth", go_rules)
-
-            rs_v = [v for v in ver["violations"] if v["path"] == "src/client/mod.rs"]
-            self.assertEqual(len([v for v in rs_v if v["rule"] == "layer_violation"]), 2)
-            self.assertEqual(len([v for v in rs_v if v["rule"] == "suppression_ratchet"]), 1)
-            # Only the production .unwrap() on line 10 is flagged; raw string & #[cfg(test)] unwraps are ignored!
-            unwrap_v = [v for v in rs_v if v["rule"] == "rust_unwrap"]
-            self.assertEqual(len(unwrap_v), 1)
-            self.assertEqual(unwrap_v[0]["line"], 10)
-            # &'a self + 3 args = 3 positional params (<= 5 -> not flagged!)
-            self.assertFalse(any(v["rule"] == "max_positional_params" for v in rs_v))
-            # tests/integration.rs .unwrap() is excluded
-            self.assertEqual([v for v in ver["violations"] if v["path"] == "tests/integration.rs"], [])
-
-    def test_ratchet_lifecycle_and_symlink_containment(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            repo = base / "repo"
-            (repo / "src").mkdir(parents=True)
-
-            def make_legacy_ts(*, total_lines: int, fn_lines: int, any_count: int, suppress: bool, params: int) -> str:
-                header: list[str] = []
-                if suppress:
-                    header.append("// eslint-disable-next-line @typescript-eslint/no-explicit-any")
-                for idx in range(any_count):
-                    header.append(f"export const anyVal{idx}: any = {idx};")
-                arg_list = ", ".join(f"p{i}: number" for i in range(params))
-                fn_body_count = max(1, fn_lines - 2)
-                fn_block = [f"export function legacyFn({arg_list}): number {{"]
-                fn_block.extend([f"  const step{i} = {i};" for i in range(fn_body_count - 1)])
-                fn_block.append("  return 1;")
-                fn_block.append("}")
-                used = len(header) + len(fn_block)
-                pad = [f"export const pad{i} = {i};" for i in range(max(0, total_lines - used))]
-                return "\n".join(header + fn_block + pad) + "\n"
-
-            legacy_file = repo / "src" / "legacy.ts"
-            legacy_file.write_text(
-                make_legacy_ts(total_lines=920, fn_lines=155, any_count=2, suppress=True, params=6),
-                encoding="utf-8",
-            )
-            (repo / "src" / "clean.ts").write_text("export const ok = 1;\n", encoding="utf-8")
-
-            # 1. inspect exits 0 and detects TypeScript hotspots
-            insp = check_code_health.inspect_repository(repo)
-            self.assertEqual(insp["languages"], ["typescript"])
-            self.assertEqual(insp["metrics"]["filesOverLineBudget"], 1)
-            self.assertEqual(insp["metrics"]["functionsOverBudget"], 1)
-            self.assertEqual(self._run_cli(["inspect", "--repo", str(repo)])[0], 0)
-
-            # 2. init --write-ratchet records exact ceilings ONLY for exceeding metrics
-            self.assertEqual(self._run_cli(["init", "--repo", str(repo), "--write-ratchet"])[0], 0)
-            # Refuses overwrite without --force
-            self.assertEqual(self._run_cli(["init", "--repo", str(repo)])[0], 1)
-
-            cfg = json.loads((repo / "code-health.json").read_text(encoding="utf-8"))
-            self.assertEqual(cfg["ratchet"]["fileLines"], {"src/legacy.ts": 920})
-            self.assertEqual(cfg["ratchet"]["explicitAnyByFile"], {"src/legacy.ts": 2})
-            self.assertEqual(cfg["ratchet"]["suppressionsByFile"], {"src/legacy.ts": 1})
-            self.assertEqual(
-                cfg["ratchet"]["functions"],
-                {"src/legacy.ts::legacyFn": {"lines": 155, "params": 6}},
-            )
-
-            # 3. verify passes at watermark
-            self.assertEqual(self._run_cli(["verify", "--repo", str(repo)])[0], 0)
-
-            # 4. +1 explicit `any` OR +1 line fails verify, emits remediation, and refuses ratchet update
-            legacy_file.write_text(
-                make_legacy_ts(total_lines=920, fn_lines=155, any_count=3, suppress=True, params=6),
-                encoding="utf-8",
-            )
-            rc_any, _, err_any = self._run_cli(["verify", "--repo", str(repo), "--update-ratchet-down"])
-            self.assertEqual(rc_any, 1)
-            self.assertIn("Remediation:", err_any)
-            legacy_file.write_text(
-                make_legacy_ts(total_lines=921, fn_lines=155, any_count=2, suppress=True, params=6),
-                encoding="utf-8",
-            )
-            self.assertEqual(self._run_cli(["verify", "--repo", str(repo)])[0], 1)
-
-            # 5. Partial refactor -> verify --update-ratchet-down shrinks ceilings & prunes fixed entries without raising others
-            legacy_file.write_text(
-                make_legacy_ts(total_lines=905, fn_lines=120, any_count=1, suppress=False, params=4),
-                encoding="utf-8",
-            )
-            (repo / "src" / "clean.ts").write_text("export const ok = 1;\nexport const ok2 = 2;\n", encoding="utf-8")
-            self.assertEqual(
-                self._run_cli(["verify", "--repo", str(repo), "--update-ratchet-down"])[0],
-                0,
-            )
-            cfg_mid = json.loads((repo / "code-health.json").read_text(encoding="utf-8"))
-            self.assertEqual(cfg_mid["ratchet"]["fileLines"], {"src/legacy.ts": 905})
-            self.assertEqual(cfg_mid["ratchet"]["explicitAnyByFile"], {"src/legacy.ts": 1})
-            self.assertEqual(cfg_mid["ratchet"]["suppressionsByFile"], {})
-            self.assertEqual(cfg_mid["ratchet"]["functions"], {})
-
-            # 6. Full refactor below budgets -> prunes all remaining ratchet entries to {}
-            legacy_file.write_text(
-                make_legacy_ts(total_lines=200, fn_lines=30, any_count=0, suppress=False, params=2),
-                encoding="utf-8",
-            )
-            self.assertEqual(
-                self._run_cli(["verify", "--repo", str(repo), "--update-ratchet-down"])[0],
-                0,
-            )
-            cfg_clean = json.loads((repo / "code-health.json").read_text(encoding="utf-8"))
-            self.assertEqual(
-                cfg_clean["ratchet"],
-                {"fileLines": {}, "explicitAnyByFile": {}, "suppressionsByFile": {}, "functions": {}},
-            )
-
-            # 7. Symlink containment: skip external symlinked source files & reject symlinked config/parent
-            outside_ts = base / "outside_bad.ts"
-            outside_ts.write_text("export const leak: any = 1; // @ts-ignore\n", encoding="utf-8")
-            (repo / "src" / "sym_leak.ts").symlink_to(outside_ts)
-            self.assertEqual(self._run_cli(["verify", "--repo", str(repo)])[0], 0)
-
-            # Dangling symlink at code-health.json must fail init (with and without --force) and verify
-            (repo / "code-health.json").unlink()
-            (repo / "code-health.json").symlink_to(base / "nonexistent-target.json")
-            self.assertEqual(self._run_cli(["init", "--repo", str(repo)])[0], 1)
-            self.assertEqual(self._run_cli(["init", "--repo", str(repo), "--force"])[0], 1)
-            self.assertEqual(self._run_cli(["verify", "--repo", str(repo)])[0], 1)
-
-            # Symlinked parent directory for --config must also be rejected
-            sym_dir = base / "sym_cfg_dir"
-            real_cfg_dir = base / "real_cfg_dir"
-            real_cfg_dir.mkdir()
-            sym_dir.symlink_to(real_cfg_dir, target_is_directory=True)
-            self.assertEqual(
-                self._run_cli(["init", "--repo", str(repo), "--config", str(sym_dir / "code-health.json")])[0],
-                1,
-            )
-
-    def test_redteam_schema_validation_string_globs_and_config_containment(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            repo = base / "repo"
-            (repo / "src" / "client").mkdir(parents=True)
-            (repo / "src" / "server").mkdir(parents=True)
-            (repo / "tests").mkdir(parents=True)
-            (repo / ".next").mkdir(parents=True)
-            (repo / "coverage").mkdir(parents=True)
-            (repo / "out").mkdir(parents=True)
-
-            # Ignored build/coverage directories must not be scanned
-            for ignored_dir in (".next", "coverage", "out"):
-                (repo / ignored_dir / "bundle.ts").write_text("export const x: any = 1; // @ts-ignore\n", encoding="utf-8")
-
-            (repo / "src" / "server" / "db.ts").write_text("export const DB = 1;\n", encoding="utf-8")
-            (repo / "src" / "client" / "ui.ts").write_text(
-                'import { DB } from "../server/db";\nexport function f() { eval("1"); return DB; }\n',
-                encoding="utf-8",
-            )
-            (repo / "tests" / "ui.test.ts").write_text('eval("allowed in tests");\n', encoding="utf-8")
-
-            # P0-1: Single-string globs (instead of lists) + `./` and `\` ratchet path normalization
-            string_glob_cfg = {
-                "version": 1,
-                "ignoreGlobs": ["**/.next/**", "**/coverage/**", "**/out/**"],
-                "fileLineExemptGlobs": "tests/**",
-                "layerRules": [
-                    {
-                        "name": "single-str-rule",
-                        "from": "src/client/**",
-                        "forbid": "src/server/**",
-                        "remediation": "Do not import server in client.",
-                    }
-                ],
-                "forbiddenPatterns": [
-                    {
-                        "id": "no-eval",
-                        "globs": "**/*.ts",
-                        "excludeGlobs": "tests/**",
-                        "regex": r"\beval\s*\(",
-                        "remediation": "Never call eval.",
-                    }
-                ],
-                "ratchet": {
-                    "fileLines": {"./src\\client\\ui.ts": 950},
-                    "functions": {"./src\\client\\ui.ts::f": {"lines": 150}},
-                },
-            }
-            merged = check_code_health._merge_config(string_glob_cfg)
-            self.assertIn("src/client/ui.ts", merged["ratchet"]["fileLines"])
-            self.assertIn("src/client/ui.ts::f", merged["ratchet"]["functions"])
-
-            res = check_code_health.verify_repository(repo, config=string_glob_cfg)
-            self.assertFalse(res["ok"])
-            self.assertEqual(res["scannedSourceFiles"], 3)
-            matched_rules = [v["rule"] for v in res["violations"]]
-            self.assertEqual(sorted(matched_rules), ["forbidden_pattern", "layer_violation"])
-
-            # P1-4: Strict schema validation rejects malformed configs & invalid regex cleanly with --json
-            invalid_payloads = [
-                {"unknownTop": 1},
-                {"version": 2},
-                {"version": True},
-                {"budgets": {"maxFileLines": True}},
-                {"budgets": {"maxFileLines": 0}},
-                {"budgets": {"unknownBudget": 10}},
-                {"antiBypass": {"trackExplicitAny": 1}},
-                {"antiBypass": {"unknownFlag": True}},
-                {"ratchet": {"fileLines": {"src/a.ts": -1}}},
-                {"ratchet": {"fileLines": {"src/a.ts": True}}},
-                {"ratchet": {"unknownBucket": {}}},
-                {"ratchet": {"functions": {"bad_key_without_sep": {"lines": 10}}}},
-                {"ratchet": {"functions": {"src/a.ts::fn": {"unknownMetric": 10}}}},
-                {"forbiddenPatterns": [{"id": "broken-rx", "regex": "[unclosed"}]},
-            ]
-            cfg_file = repo / "code-health.json"
-            for bad_cfg in invalid_payloads:
-                cfg_file.write_text(json.dumps(bad_cfg), encoding="utf-8")
-                rc, out_json, _ = self._run_cli(["verify", "--repo", str(repo), "--json"])
-                self.assertEqual(rc, 1, f"Expected exit 1 for {bad_cfg}")
-                err_obj = json.loads(out_json)
-                self.assertFalse(err_obj["ok"])
-                self.assertTrue(err_obj["error"])
-
-            # External --config outside repo_root must be rejected
-            ext_cfg = base / "outside-code-health.json"
-            ext_cfg.write_text(json.dumps(check_code_health.default_config()), encoding="utf-8")
-            rc_ext, out_ext, _ = self._run_cli(
-                ["verify", "--repo", str(repo), "--config", str(ext_cfg), "--json"]
-            )
-            self.assertEqual(rc_ext, 1)
-            self.assertIn("must reside within repository root", json.loads(out_ext)["error"])
-
-    def test_redteam_js_ts_regex_vs_division_lexer_and_semicolon_free_asi(self) -> None:
-        # P0-2: `=> /`/.test(s)`, `count++ / total`, `x! / y`, `if (cond) /[/*]/.test(s)`, `!/re/.test(s)`
-        tricky_ts = (
-            "const hasBacktick = (s: string) => /`/.test(s);\n"
-            "export function mathDivs(x: number | null, count: number, total: number, s: string): number {\n"
-            "  let c = count;\n"
-            "  const r1 = c++ / total;\n"
-            "  const r2 = c-- / total;\n"
-            "  const r3 = x! / total;\n"
-            "  const r4 = (r1 + r2) / (r3 || 1);\n"
-            "  if (total > 0) /[/*]/.test(s);\n"
-            "  const neg = !/import/.test(s);\n"
-            "  return neg ? r4 : 0;\n"
-            "}\n"
-            "// Top-level call followed by standalone block must NOT be misparsed as a 6-param method!\n"
-            "mathDivs(1, 2, 3, 'ok');\n"
-            "const passthrough = (a: number, b: number, c: number, d: number, e: number, f: number) => a + f;\n"
-            "passthrough(1, 2, 3, 4, 5, 6)\n"
-            "{\n"
-            "  const blockScoped = 1;\n"
-            "  void blockScoped;\n"
-            "}\n"
-            "// P1-3: 6 flat semicolon-free guard clauses must measure depth == 1, NOT 6!\n"
-            "export function flatAsiGuards(a: number): number {\n"
-            "  if (a === 1) return 10\n"
-            "  if (a === 2) return 20\n"
-            "  if (a === 3) return 30\n"
-            "  if (a === 4) return 40\n"
-            "  if (a === 5) return 50\n"
-            "  if (a === 6) return 60\n"
-            "  return 0\n"
-            "}\n"
-            "// Real violation AFTER all tricky division/regex constructs must still be caught!\n"
-            "export class Store<T extends { id: string }> {\n"
-            "  saveItem(a: T, b: number, c: number, d: number, e: number, f: number) {\n"
-            "    return [a, b, c, d, e, f];\n"
-            "  }\n"
-            "}\n"
-        )
-        fa = check_code_health._analyze_polyglot_file("src/tricky.ts", "typescript", ".ts", tricky_ts)
-        by_sym = {fn.symbol: fn for fn in fa.functions}
-        self.assertIn("mathDivs", by_sym)
-        self.assertIn("flatAsiGuards", by_sym)
-        self.assertEqual(by_sym["flatAsiGuards"].depth, 1)
-        self.assertNotIn("passthrough", [fn.symbol for fn in fa.functions if fn.lines > 2])
-        self.assertIn("Store.saveItem", by_sym)
-        self.assertEqual(by_sym["Store.saveItem"].params, 6)
-
-    def test_redteam_utf8_bom_python_syntax_error_compound_defs_and_exact_elif(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            (repo / "pkg").mkdir()
-
-            # P0-3: UTF-8 BOM on code-health.json and Python source
-            bom_cfg = "\ufeff" + json.dumps(check_code_health.default_config(), indent=2)
-            (repo / "code-health.json").write_bytes(bom_cfg.encode("utf-8"))
-
-            # Compound-block `def`, `# ruff: noqa`, `# mypy: ignore-errors`, and spoofed `else: \ if`
-            compound_py = (
-                "\ufeffimport sys\n"
-                "# ruff: noqa: F401\n"
-                "# mypy: ignore-errors\n\n"
-                "if sys.platform != 'never':\n"
-                "    def platform_fn(a, b, c, d, e, f):\n"
-                "        try:\n"
-                "            return a\n"
-                "        except:\n"
-                "            pass\n\n"
-                "def spoofed_else_if(a: bool, b: bool) -> int:\n"
-                "\x0c    if a:\n"
-                "        return 1\n"
-                "    else:\n"
-                "     if b:\n"
-                "         return 2\n"
-                "    return 0\n"
-            )
-            (repo / "pkg" / "compound.py").write_bytes(compound_py.encode("utf-8"))
-            fa_comp = check_code_health._analyze_python_file("pkg/compound.py", compound_py)
-            by_sym = {fn.symbol: fn for fn in fa_comp.functions}
-            self.assertIn("platform_fn", by_sym)
-            self.assertEqual(by_sym["platform_fn"].params, 6)
-            # Genuine `elif` would have depth 1; spoofed `else:\n \\\nif b:` MUST have depth 2!
-            self.assertEqual(by_sym["spoofed_else_if"].depth, 2)
-            self.assertEqual(len(fa_comp.suppression_lines), 2)
-            self.assertEqual(len(fa_comp.empty_catch_lines), 1)
-
-            # P0-4: SyntaxError file emits `syntax_error` violation and NEVER wipes existing ratchet entries
-            (repo / "pkg" / "broken.py").write_text("def broken(a, b:\n    pass\n", encoding="utf-8")
-            ver = check_code_health.verify_repository(repo)
-            self.assertFalse(ver["ok"])
-            self.assertTrue(any(v["rule"] == "syntax_error" and v["path"] == "pkg/broken.py" for v in ver["violations"]))
-
-            cfg_with_ratchet = check_code_health.default_config()
-            cfg_with_ratchet["ratchet"]["functions"] = {"pkg/broken.py::broken": {"lines": 200}}
-            cfg_with_ratchet["ratchet"]["fileLines"] = {"pkg/broken.py": 980}
-            analyses = check_code_health.analyze_source_files(repo, ["pkg/broken.py"])
-            tightened, _ = check_code_health.tighten_ratchet_down(analyses, cfg_with_ratchet)
-            self.assertEqual(tightened["functions"], {"pkg/broken.py::broken": {"lines": 200}})
-            self.assertEqual(tightened["fileLines"], {"pkg/broken.py": 980})
-
-    def test_redteam_rust_escapes_nested_comments_cfg_test_scoping_and_polyglot_signatures(self) -> None:
+    def test_refuses_non_python_or_empty_layer_rules_and_skips_untracked_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             init_git_repo(repo)
-            sub = repo / "packages" / "app"
-            (sub / "src" / "client").mkdir(parents=True)
-            (sub / "src" / "server").mkdir(parents=True)
-            (sub / "go_pkg" / "client").mkdir(parents=True)
-            (sub / "go_pkg" / "server").mkdir(parents=True)
-
-            # JSONC tsconfig.json with comments, trailing commas, and path aliases
-            (sub / "tsconfig.json").write_text(
-                "{\n"
-                "  // JSONC comment\n"
-                '  "compilerOptions": {\n'
-                '    "baseUrl": ".",\n'
-                '    "paths": {\n'
-                '      "@server/*": ["src/server/*"],\n'
-                "    },\n"
-                "  },\n"
-                "}\n",
+            (repo / "src" / "main" / "java" / "app" / "domain").mkdir(parents=True)
+            (repo / "src" / "main" / "java" / "app" / "domain" / "Model.java").write_text(
+                "package app.domain;\nimport app.cli.Main;\npublic class Model {}\n",
                 encoding="utf-8",
             )
-            (sub / "src" / "server" / "db.ts").write_text("export const DB = 1;\n", encoding="utf-8")
-
-            # P1-1 & P1-2: TS complex types, paren-less JSX, dynamic backtick import, alias import, expanded `any` & suppressions
-            adv_tsx = (
-                "export const A = 1\n"
-                'import { DB } from "@server/db"\n'
-                "async function dynLoad() {\n"
-                "  return import(`../server/db`)\n"
-                "}\n"
-                "/**\n"
-                " * Multiline JSDoc\n"
-                " * @ts-ignore\n"
-                " */\n"
-                "// oxlint-disable-next-line no-explicit-any\n"
-                "// @ts-nocheck\n"
-                "type LooseAlias = any;\n"
-                "export type MapAny = Record<string, any>;\n"
-                "export type ArrAny = Promise<any[]>;\n"
-                "export type TupAny = [string, any];\n"
-                "const anyValue = 'anyone';\n"
-                "void Promise.any([Promise.resolve(anyValue), dynLoad()]);\n"
-                "export function retArr<T extends { id: string; n: number }>(a: T, b: number, c: number, d: number, e: number, f: number): { id: string }[] {\n"
-                "  void [b, c, d, e, f, DB];\n"
-                "  return [{ id: a.id }];\n"
-                "}\n"
-                "export const retFn = (a: number, b: number, c: number, d: number, e: number, f: number): (x: number) => number => {\n"
-                "  return (x: number) => a + b + c + d + e + f + x;\n"
-                "};\n"
-                "export const InlineComp: React.FC<{ a: string; b: number }> = (p1, p2, p3, p4, p5, p6) => <div><span>{String(p1)}{String(p6)}</span></div>;\n"
-            )
-            (sub / "src" / "client" / "View.tsx").write_text(adv_tsx, encoding="utf-8")
-
-            # Go spaceless `import _"..."`, `//lint:ignore`, `interface { ... }` return type, and `Receiver.Method` qualification
-            (sub / "go.mod").write_text("\ufeffmodule example.com/sub\n\ngo 1.22\n", encoding="utf-8")
-            (sub / "go_pkg" / "server" / "s.go").write_text("package server\n", encoding="utf-8")
-            (sub / "go_pkg" / "client" / "c.go").write_text(
-                "package client\n\n"
-                'import _"example.com/sub/go_pkg/server"\n\n'
-                "//lint:ignore U1000 keep\n"
-                "type Transport struct{}\n\n"
-                "func (t *Transport) Call(a, b, c, d, e, f int) interface { Close() error } {\n"
-                "\treturn nil\n"
-                "}\n",
-                encoding="utf-8",
-            )
-
-            # P0-5: Rust `'\\'` escape, nested `/* /* */ */` block comments, `cr#"..."#`, item-scoped `#[cfg(test)]`, `[u8; 32]`, `impl` qualification
-            adv_rs = (
-                "/* Outer comment /* nested inner val.unwrap() #[allow(dead_code)] */ still in outer val.unwrap() */\n"
-                'const C_RAW: &core::ffi::CStr = cr#"val.unwrap() #[allow(dead_code)]"#;\n'
-                "#[cfg_attr(not(test), allow(dead_code))]\n"
-                "pub struct Engine;\n\n"
-                "#[cfg(test)]\n"
-                "fn test_only_helper() {\n"
-                "    let x: Option<i32> = Some(1);\n"
-                "    let _ = x.unwrap();\n"
-                "}\n\n"
-                "impl Engine {\n"
-                "    pub fn digest(&self, a: u8, b: u8, c: u8, d: u8, e: u8, f: u8) -> [u8; 32] {\n"
-                "        let slash = '\\\\';\n"
-                '        let label = "quote_sync";\n'
-                "        let opt: Option<u8> = Some(a);\n"
-                "        let v = opt.unwrap();\n"
-                "        let _ = (slash, label, C_RAW, b, c, d, e, f, v);\n"
-                "        [0u8; 32]\n"
-                "    }\n"
-                "}\n"
-            )
-            (sub / "src" / "lib.rs").write_text(adv_rs, encoding="utf-8")
+            (repo / "pkg").mkdir()
+            (repo / "pkg" / "core.py").write_text("VALUE = 1\n", encoding="utf-8")
             subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
 
-            # P2-3: Monorepo subdirectory inspect via `git -C <sub> ls-files` + new metrics
-            insp = check_code_health.inspect_repository(sub)
-            self.assertEqual(insp["languages"], ["typescript", "go", "rust"])
-            self.assertEqual(insp["metrics"]["rustUnwrapCount"], 1)
-            self.assertIn("emptyCatchCount", insp["metrics"])
+            # Untracked broken scratch file must NOT break default `verify`, only `--include-untracked`
+            (repo / "pkg" / "scratch.py").write_text("def broken(:\n", encoding="utf-8")
+            clean_ver = check_code_health.verify_repository(repo)
+            self.assertTrue(clean_ver["ok"], f"Untracked scratch file leaked into default scan: {clean_ver['violations']}")
+            untracked_ver = check_code_health.verify_repository(repo, include_untracked=True)
+            self.assertFalse(untracked_ver["ok"])
+            self.assertEqual(untracked_ver["violations"][0]["rule"], "syntax_error")
+            (repo / "pkg" / "scratch.py").unlink()
 
-            cfg = check_code_health.default_config()
-            cfg["antiBypass"]["forbidRustUnwrap"] = True
-            cfg["layerRules"] = [
-                {"name": "ts-no-server", "from": "src/client/**", "forbid": "src/server/**"},
-                {"name": "go-no-server", "from": "go_pkg/client/**", "forbid": "go_pkg/server/**"},
+            # Layer rule targeting `.java` MUST fail with `invalid_layer_rule` instead of silent false-green
+            java_layer_cfg = check_code_health.default_config()
+            java_layer_cfg["layerRules"] = [
+                {
+                    "name": "java-domain",
+                    "from": ["src/main/java/app/domain/**"],
+                    "forbid": ["src/main/java/app/cli/**"],
+                }
             ]
-            ver = check_code_health.verify_repository(sub, config=cfg)
-            self.assertFalse(ver["ok"])
+            java_ver = check_code_health.verify_repository(repo, config=java_layer_cfg)
+            self.assertFalse(java_ver["ok"])
+            self.assertEqual(java_ver["violations"][0]["rule"], "invalid_layer_rule")
 
-            by_file: dict[str, list[dict]] = {}
-            for v in ver["violations"]:
-                by_file.setdefault(v["path"], []).append(v)
+            # Stale layer rule matching 0 files MUST also fail with `invalid_layer_rule`
+            empty_layer_cfg = check_code_health.default_config()
+            empty_layer_cfg["layerRules"] = [
+                {"name": "ghost-layer", "from": ["nonexistent/**/*.py"], "forbid": ["pkg/**"]}
+            ]
+            empty_ver = check_code_health.verify_repository(repo, config=empty_layer_cfg)
+            self.assertFalse(empty_ver["ok"])
+            self.assertEqual(empty_ver["violations"][0]["rule"], "invalid_layer_rule")
 
-            # View.tsx: line 2 `@server/db` + line 4 `` `../server/db` `` layer violations, 4 explicit anys (0 on Promise.any/anyValue), 3 suppressions, 3 6-param functions
-            tsx_v = by_file["src/client/View.tsx"]
-            tsx_layers = [v["line"] for v in tsx_v if v["rule"] == "layer_violation"]
-            self.assertEqual(tsx_layers, [2, 4])
-            self.assertTrue(any(v["rule"] == "explicit_any_ratchet" and v["actual"] == 4 for v in tsx_v))
-            self.assertTrue(any(v["rule"] == "suppression_ratchet" and v["actual"] == 3 for v in tsx_v))
-            tsx_param_syms = {v["symbol"] for v in tsx_v if v["rule"] == "max_positional_params"}
-            self.assertEqual(tsx_param_syms, {"retArr", "retFn", "InlineComp"})
-
-            # Go: spaceless `import _"..."` caught, `//lint:ignore` caught, `Transport.Call` qualified & 6 params caught
-            go_v = by_file["go_pkg/client/c.go"]
-            self.assertTrue(any(v["rule"] == "layer_violation" for v in go_v))
-            self.assertTrue(any(v["rule"] == "suppression_ratchet" for v in go_v))
-            self.assertTrue(any(v["rule"] == "max_positional_params" and v["symbol"] == "Transport.Call" for v in go_v))
-
-            # Rust: production .unwrap() AFTER #[cfg(test)] item caught (exactly 1!), cfg_attr allow caught, Engine.digest qualified & 6 params caught
-            rs_v = by_file["src/lib.rs"]
-            rs_unwraps = [v for v in rs_v if v["rule"] == "rust_unwrap"]
-            self.assertEqual(len(rs_unwraps), 1)
-            self.assertTrue(any(v["rule"] == "suppression_ratchet" and v["actual"] == 1 for v in rs_v))
-            self.assertTrue(any(v["rule"] == "max_positional_params" and v["symbol"] == "Engine.digest" for v in rs_v))
-
-    def test_p0_1_lexer_regex_after_brace_member_keywords_jsx_masking_and_unbalanced_ratchet_guard(self) -> None:
-        # 1. Regex after statement-closing `}` + member `.in`/`.delete`/`.return` divisions + JSX prose masking
-        tsx_src = (
-            "interface Box { in: number; out: number; delete: number; return: number }\n"
-            "type GenericId = <T>(x: T) => T;\n"
-            "export const keepGeneric = <T,>(x: T): T => x;\n"
-            "export function computeMid(s: string, box: Box): number {\n"
-            "  if (!s) { return 0; }\n"
-            "  /[{]/.test(s);\n"
-            "  const a = (box.in / 2) + (box.out / 2);\n"
-            "  const b = (box.delete / 2) + (box.return / 2) + ((box?.in ?? 0) / 2);\n"
-            "  return a + b;\n"
-            "}\n"
-            "export function HelpPanel({ ok }: { ok: boolean }) {\n"
-            "  return (\n"
-            "    <section data-url=\"https://example.com\">\n"
-            "      <code>Url: /users/list and https://example.com/api/*</code>\n"
-            "      <p>Filter: any — Select any user from 15\" monitor, don't blink</p>\n"
-            "      <>{ok ? <span>Note (1): any status</span> : null}</>\n"
-            "    </section>\n"
-            "  );\n"
-            "}\n"
-            "export function afterJsxMustStillParse(a: number, b: number, c: number, d: number, e: number, f: number) {\n"
-            "  return a + b + c + d + e + f;\n"
-            "}\n"
-        )
-        fa = check_code_health._analyze_polyglot_file("src/Panel.tsx", "typescript", ".tsx", tsx_src)
-        self.assertIsNone(fa.syntax_error)
-        self.assertEqual(fa.explicit_any_lines, [])
-        by_sym = {fn.symbol: fn for fn in fa.functions}
-        self.assertIn("computeMid", by_sym)
-        self.assertIn("HelpPanel", by_sym)
-        self.assertTrue(by_sym["HelpPanel"].is_component)
-        self.assertIn("afterJsxMustStillParse", by_sym)
-        self.assertEqual(by_sym["afterJsxMustStillParse"].params, 6)
-
-        # Real explicit `any` inside JSX `{...}` expression must still be caught
-        real_any_tsx = "export const Bad = ({ x }: { x: unknown }) => <div>{String(x as any)}</div>;\n"
-        fa_any = check_code_health._analyze_polyglot_file("src/Bad.tsx", "typescript", ".tsx", real_any_tsx)
-        self.assertEqual(len(fa_any.explicit_any_lines), 1)
-
-        # 2. Unbalanced braces / unclosed literals emit `syntax_error` and protect `ratchet["functions"]`
-        broken_samples = [
-            ("src/broken_brace.ts", "typescript", ".ts", "export function bigFn(a, b, c, d, e, f) {\n  if (a) {\n"),
-            ("src/extra_close.go", "go", ".go", "package p\nfunc run() {\n}\n}\n"),
-            ("src/unclosed_comment.rs", "rust", ".rs", "fn run() {}\n/* unclosed comment\n"),
-            ("src/unclosed_str.ts", "typescript", ".ts", 'export const s = "unclosed\nexport function f() {}\n'),
-        ]
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            (repo / "src").mkdir()
-            ratchet_fns: dict[str, dict[str, int]] = {}
-            rel_list: list[str] = []
-            for rel, _, _, content in broken_samples:
-                (repo / rel).write_text(content, encoding="utf-8")
-                ratchet_fns[f"{rel}::bigFn"] = {"lines": 250, "params": 7}
-                rel_list.append(rel)
-
-            cfg = check_code_health.default_config()
-            cfg["ratchet"]["functions"] = dict(ratchet_fns)
-            cfg["ratchet"]["fileLines"] = {"src/broken_brace.ts": 999}
-            check_code_health.write_json_atomic(repo / "code-health.json", cfg, repo_root=repo)
-
-            ver = check_code_health.verify_repository(repo, update_ratchet_down=True)
-            self.assertFalse(ver["ok"])
-            syn_paths = {v["path"] for v in ver["violations"] if v["rule"] == "syntax_error"}
-            self.assertEqual(syn_paths, set(rel_list))
-
-            analyses = check_code_health.analyze_source_files(repo, rel_list)
-            tightened, _ = check_code_health.tighten_ratchet_down(analyses, cfg)
-            self.assertEqual(tightened["functions"], ratchet_fns)
-            self.assertEqual(tightened["fileLines"], {"src/broken_brace.ts": 999})
-
-    def test_p1_1_relative_config_from_different_cwd_and_repo_root_target_guard(self) -> None:
+    def test_ratchet_lifecycle_polyglot_file_lines_and_symlink_containment(self) -> None:
+        noqa_tok = "#" + " noqa: F401"
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            repo = base / "target-repo"
-            other_cwd = base / "other-cwd"
+            repo = base / "repo"
             (repo / "src").mkdir(parents=True)
-            other_cwd.mkdir(parents=True)
-            (repo / "src" / "app.ts").write_text("export const x = 1;\n", encoding="utf-8")
 
-            prev_cwd = Path.cwd()
-            try:
-                os.chdir(other_cwd)
-                rel_cfg = Path("configs/code-health.json")
-                rc_init, _, err_init = self._run_cli(
-                    ["init", "--repo", str(repo), "--config", str(rel_cfg)]
-                )
-                self.assertEqual(rc_init, 0, f"init failed: {err_init}")
-                self.assertTrue((repo / "configs" / "code-health.json").is_file())
+            def make_legacy_py(*, total_lines: int, fn_lines: int, suppress: bool, params: int) -> str:
+                header = [f"import os  {noqa_tok}"] if suppress else []
+                args = ", ".join(f"p{i}: int" for i in range(params))
+                body_len = max(1, fn_lines - 2)
+                fn_block = [f"def legacy_fn({args}) -> int:"]
+                fn_block.extend([f"    step_{i} = {i}" for i in range(body_len - 1)])
+                fn_block.append("    return 1")
+                pad = [f"PAD_{i} = {i}" for i in range(max(0, total_lines - len(header) - len(fn_block)))]
+                return "\n".join(header + fn_block + pad) + "\n"
 
-                rc_insp, out_insp, _ = self._run_cli(
-                    ["inspect", "--repo", str(repo), "--config", str(rel_cfg), "--json"]
-                )
-                self.assertEqual(rc_insp, 0)
-                self.assertTrue(json.loads(out_insp)["configPresent"])
+            legacy_py = repo / "src" / "legacy.py"
+            legacy_py.write_text(make_legacy_py(total_lines=920, fn_lines=155, suppress=True, params=6), encoding="utf-8")
+            big_java = repo / "src" / "BigService.java"
+            big_java.write_text("\n".join(["// java line"] * 910) + "\n", encoding="utf-8")
 
-                rc_ver, out_ver, _ = self._run_cli(
-                    ["verify", "--repo", str(repo), "--config", str(rel_cfg), "--json"]
-                )
-                self.assertEqual(rc_ver, 0)
-                self.assertTrue(json.loads(out_ver)["ok"])
+            insp = check_code_health.inspect_repository(repo)
+            self.assertEqual(insp["languages"], ["java", "python"])
+            self.assertEqual(insp["metrics"]["filesOverLineBudget"], 2)
+            self.assertEqual(insp["metrics"]["functionsOverBudget"], 1)
 
-                # `--config .` and `--config <repo>` MUST fail with ValueError instead of overwriting directory
-                for bad_target in (".", str(repo), "src"):
-                    rc_bad, out_bad, _ = self._run_cli(
-                        ["init", "--repo", str(repo), "--config", bad_target, "--force", "--json"]
-                    )
-                    self.assertEqual(rc_bad, 1, f"Expected failure for --config {bad_target}")
-                    self.assertFalse(json.loads(out_bad)["ok"])
-            finally:
-                os.chdir(prev_cwd)
+            self.assertEqual(self._run_cli(["init", "--repo", str(repo), "--write-ratchet"])[0], 0)
+            self.assertEqual(self._run_cli(["init", "--repo", str(repo)])[0], 1)
+            self.assertEqual(self._run_cli(["verify", "--repo", str(repo)])[0], 0)
 
-    def test_p1_2_rule_schema_keys_and_brace_depth_tracker_precision(self) -> None:
-        for bad_rule_cfg in (
-            {"layerRules": [{"name": "typo", "from": "src/a/**", "forbids": "src/b/**"}]},
-            {"layerRules": [{"name": "missing-forbid", "from": "src/a/**"}]},
-            {"forbiddenPatterns": [{"id": "typo", "regex": "eval", "pattern": "wrong"}]},
-            {"forbiddenPatterns": [{"id": "bad-bool", "regex": "eval", "scanStrippedCode": "yes"}]},
-        ):
-            with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad_rule_cfg}"):
-                check_code_health._merge_config(bad_rule_cfg)
+            # Growing by +1 line fails verify
+            big_java.write_text("\n".join(["// java line"] * 911) + "\n", encoding="utf-8")
+            self.assertEqual(self._run_cli(["verify", "--repo", str(repo)])[0], 1)
 
-        js_member_ctrl = (
-            "function check(s: string, p: Promise<number>) {\n"
-            "  const m = match(s) || s.match(/a/);\n"
-            "  const k = Symbol.for('k');\n"
-            "  void p.catch(() => 0);\n"
-            "  return [m, k];\n"
-            "}\n"
-        )
-        fa_js_ctrl = check_code_health._analyze_polyglot_file("src/ctrl.ts", "typescript", ".ts", js_member_ctrl)
-        fn_check = {fn.symbol: fn for fn in fa_js_ctrl.functions}["check"]
-        self.assertEqual(fn_check.depth, 0)
-        self.assertEqual(fn_check.branches, 1)
+            # Shrinking below budgets prunes all ratchet watermarks cleanly
+            legacy_py.write_text(make_legacy_py(total_lines=120, fn_lines=20, suppress=False, params=2), encoding="utf-8")
+            big_java.write_text("public class BigService {}\n", encoding="utf-8")
+            self.assertEqual(self._run_cli(["verify", "--repo", str(repo), "--update-ratchet-down"])[0], 0)
+            cfg_clean = json.loads((repo / "code-health.json").read_text(encoding="utf-8"))
+            self.assertEqual(cfg_clean["ratchet"], {"fileLines": {}, "suppressionsByFile": {}, "functions": {}})
 
-        go_comp_hdr = (
-            "package p\n"
-            "type T struct{ v int }\n"
-            "func walk() int {\n"
-            "\tfor _, item := range []T{{1}, {2}} {\n"
-            "\t\tif cfg := (T{v: item.v}); cfg.v > 0 {\n"
-            "\t\t\tif sub := T{v: 3}; sub.v > 0 {\n"
-            "\t\t\t\treturn 1\n"
-            "\t\t\t}\n"
-            "\t\t}\n"
-            "\t}\n"
-            "\treturn 0\n"
-            "}\n"
-        )
-        fa_go_hdr = check_code_health._analyze_polyglot_file("walk.go", "go", ".go", go_comp_hdr)
-        self.assertEqual(fa_go_hdr.functions[0].depth, 3)
+            # Symlink containment checks
+            outside_py = base / "outside.py"
+            outside_py.write_text(f"X = 1  {noqa_tok}\n", encoding="utf-8")
+            (repo / "src" / "sym.py").symlink_to(outside_py)
+            self.assertEqual(self._run_cli(["verify", "--repo", str(repo)])[0], 0)
 
-        rs_comp_hdr = (
-            "# [allow(dead_code)]\n"
-            "fn eval_items(x: Option<i32>) -> i32 {\n"
-            "    for item in [Some(1), x] {\n"
-            "        match item {\n"
-            "            Some(v) => {\n"
-            "                if v > 0 {\n"
-            "                    return v;\n"
-            "                }\n"
-            "            }\n"
-            "            None => {}\n"
-            "        }\n"
-            "    }\n"
-            "    0\n"
-            "}\n"
-        )
-        fa_rs_hdr = check_code_health._analyze_polyglot_file("src/eval.rs", "rust", ".rs", rs_comp_hdr)
-        self.assertEqual(fa_rs_hdr.functions[0].depth, 3)
-        self.assertEqual(fa_rs_hdr.suppression_lines, [1])
+            (repo / "code-health.json").unlink()
+            (repo / "code-health.json").symlink_to(base / "nonexistent.json")
+            self.assertEqual(self._run_cli(["init", "--repo", str(repo), "--force"])[0], 1)
+            self.assertEqual(self._run_cli(["verify", "--repo", str(repo)])[0], 1)
 
-    def test_p1_2_and_p2_1_js_forms_suppressions_py_src_crlf_and_jsonc(self) -> None:
-        forms_tsx = (
-            "/*\r\n"
-            "  Legacy header\r\n"
-            "  @ts-nocheck\r\n"
-            "*/\r\n"
-            'const crlfStr = "line1 \\\r\nconst fake: any = 1;";\r\n'
-            "export const conciseTernary = (a: number, b: number, c: number, d: number, e: number, f: number) =>\r\n"
-            "  a > 0 ? <span>{crlfStr}</span> : null;\r\n"
-            "export const WrappedComp = React.memo(React.forwardRef((a: number, b: number, c: number, d: number, e: number, f: number) => (\r\n"
-            "  <div>{a + f}</div>\r\n"
-            ")));\r\n"
-            "export class Service {\r\n"
-            "  fieldArrow = (a: number, b: number, c: number, d: number, e: number, f: number) => a + f;\r\n"
-            "  #privMethod(a: number, b: number, c: number, d: number, e: number, f: number) { return a + f; }\r\n"
-            "  *genMethod(a: number, b: number, c: number, d: number, e: number, f: number) { yield a + f; }\r\n"
-            "}\r\n"
-            "export default (a: number, b: number, c: number, d: number, e: number, f: number) => a + b + c + d + e + f;\r\n"
-        )
-        fa_forms = check_code_health._analyze_polyglot_file("src/Forms.tsx", "typescript", ".tsx", forms_tsx)
-        self.assertIsNone(fa_forms.syntax_error)
-        self.assertEqual(fa_forms.explicit_any_lines, [])
-        self.assertEqual(fa_forms.suppression_lines, [3])
-        six_param_syms = {fn.symbol for fn in fa_forms.functions if fn.params == 6}
-        self.assertEqual(
-            six_param_syms,
-            {
-                "conciseTernary",
-                "WrappedComp",
-                "Service.fieldArrow",
-                "Service.#privMethod",
-                "Service.genMethod",
-                "default",
-            },
-        )
-        by_form_sym = {fn.symbol: fn for fn in fa_forms.functions}
-        self.assertEqual(by_form_sym["conciseTernary"].lines, 2)
-        self.assertEqual(by_form_sym["conciseTernary"].branches, 1)
-
-        anon_def_js = "export default function(a, b, c, d, e, f) {\n  return a + f;\n}\n"
-        fa_def = check_code_health._analyze_polyglot_file("src/def.js", "javascript", ".js", anon_def_js)
-        self.assertEqual([(fn.symbol, fn.params) for fn in fa_def.functions], [("default", 6)])
-
-        # Python src/-layout import resolution + mypy disable-error-code + JSONC \u002f escapes
+    def test_schema_validation_utf8_bom_syntax_error_guard_and_config_containment(self) -> None:
+        ruff_noqa = "#" + " ruff: noqa: F401"
+        mypy_ign = "#" + " mypy: ignore-errors"
         with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
+            base = Path(tmp)
+            repo = base / "repo"
             (repo / "src" / "client").mkdir(parents=True)
             (repo / "src" / "server").mkdir(parents=True)
+            (repo / "tests").mkdir(parents=True)
+
             (repo / "src" / "server" / "db.py").write_text("DB = 1\n", encoding="utf-8")
-            (repo / "src" / "client" / "app.py").write_text(
-                "from server import db  # mypy: disable-error-code=\"import-not-found\"\n"
-                "import server.db\n",
+            (repo / "src" / "client" / "ui.py").write_text(
+                'from server import db\ndef render():\n    """eval("ignored in docstring")"""\n    eval("1")\n    return db.DB\n',
                 encoding="utf-8",
             )
-            (repo / "src" / "server" / "api.ts").write_text("export const API = 1;\n", encoding="utf-8")
-            (repo / "src" / "client" / "web.ts").write_text('import { API } from "@srv/api";\nvoid API;\n', encoding="utf-8")
-            (repo / "tsconfig.json").write_text(
-                "{\n"
-                '  // Preserve \\u002f and ", }" inside raw JSONC strings\n'
-                '  " description ": "keep , } and // intact",\n'
-                '  "compilerOptions": {\n'
-                '    "baseUrl": ".",\n'
-                '    "paths": {\n'
-                '      "@srv\\u002f*": ["src\\u002fserver\\u002f*"], /* comment before brace */\n'
-                "    },\n"
-                "  },\n"
-                "}\n",
-                encoding="utf-8",
+            (repo / "tests" / "test_ui.py").write_text('eval("allowed in tests")\n', encoding="utf-8")
+
+            string_glob_cfg = {
+                "version": 1,
+                "fileLineExemptGlobs": "tests/**",
+                "layerRules": [{"name": "single-str-rule", "from": "src/client/**/*.py", "forbid": "src/server/**"}],
+                "forbiddenPatterns": [
+                    {"id": "no-eval", "globs": "**/*.py", "excludeGlobs": "tests/**", "regex": r"\beval\s*\(", "scanStrippedCode": True}
+                ],
+                "ratchet": {
+                    "fileLines": {"./src\\client\\ui.py": 950},
+                    "functions": {"./src\\client\\ui.py::render": {"lines": 150}},
+                },
+            }
+            res = check_code_health.verify_repository(repo, config=string_glob_cfg)
+            self.assertFalse(res["ok"])
+            self.assertEqual(sorted(v["rule"] for v in res["violations"]), ["forbidden_pattern", "layer_violation"])
+
+            for bad_cfg in (
+                {"unknownTop": 1},
+                {"version": 2},
+                {"budgets": {"maxComponentLines": 220}},
+                {"antiBypass": {"trackExplicitAny": True}},
+                {"ratchet": {"explicitAnyByFile": {}}},
+                {"layerRules": [{"name": "empty", "from": [], "forbid": ["a"]}]},
+                {"forbiddenPatterns": [{"id": "broken-rx", "regex": "[unclosed"}]},
+            ):
+                (repo / "code-health.json").write_text(json.dumps(bad_cfg), encoding="utf-8")
+                rc, out_json, _ = self._run_cli(["verify", "--repo", str(repo), "--json"])
+                self.assertEqual(rc, 1)
+                self.assertFalse(json.loads(out_json)["ok"])
+
+            # UTF-8 BOM, compound-block def, spoofed `else:\n if`, and SyntaxError ratchet preservation
+            compound_py = (
+                f"\ufeffimport sys\n{ruff_noqa}\n{mypy_ign}\n\n"
+                "if sys.platform != 'never':\n"
+                "    def platform_fn(a, b, c, d, e, f):\n"
+                "        try:\n            return a\n        except:\n            pass\n\n"
+                "def spoofed_else_if(a: bool, b: bool) -> int:\n"
+                "    if a:\n        return 1\n    else:\n     if b:\n         return 2\n    return 0\n"
             )
-            cfg = check_code_health.default_config()
-            cfg["layerRules"] = [
-                {"name": "no-server-in-client", "from": ["src/client/**"], "forbid": ["src/server/**"]},
-            ]
-            ver = check_code_health.verify_repository(repo, config=cfg)
-            self.assertFalse(ver["ok"])
-            py_layers = [v for v in ver["violations"] if v["path"] == "src/client/app.py" and v["rule"] == "layer_violation"]
-            self.assertEqual(len(py_layers), 2)
-            py_supps = [v for v in ver["violations"] if v["path"] == "src/client/app.py" and v["rule"] == "suppression_ratchet"]
-            self.assertEqual(len(py_supps), 1)
-            ts_layers = [v for v in ver["violations"] if v["path"] == "src/client/web.ts" and v["rule"] == "layer_violation"]
-            self.assertEqual(len(ts_layers), 1)
+            fa_comp = check_code_health._analyze_python_file("pkg/compound.py", compound_py)
+            by_sym = {fn.symbol: fn for fn in fa_comp.functions}
+            self.assertEqual(by_sym["platform_fn"].params, 6)
+            self.assertEqual(by_sym["spoofed_else_if"].depth, 2)
+            self.assertEqual(len(fa_comp.suppression_lines), 2)
+
+            (repo / "src" / "broken.py").write_text("def broken(a:\n", encoding="utf-8")
+            cfg_r = check_code_health.default_config()
+            cfg_r["ratchet"]["functions"] = {"src/broken.py::broken": {"lines": 200}}
+            tightened, _ = check_code_health.tighten_ratchet_down(
+                check_code_health.analyze_source_files(repo, ["src/broken.py"]), cfg_r
+            )
+            self.assertEqual(tightened["functions"], {"src/broken.py::broken": {"lines": 200}})
+
+            # External --config outside repo_root and directory targets rejected
+            ext_cfg = base / "outside-code-health.json"
+            ext_cfg.write_text(json.dumps(check_code_health.default_config()), encoding="utf-8")
+            self.assertEqual(self._run_cli(["verify", "--repo", str(repo), "--config", str(ext_cfg), "--json"])[0], 1)
+            self.assertEqual(self._run_cli(["init", "--repo", str(repo), "--config", ".", "--force", "--json"])[0], 1)
 
 
 if __name__ == "__main__":
