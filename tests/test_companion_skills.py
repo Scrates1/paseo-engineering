@@ -177,13 +177,19 @@ class PrivacyScannerTest(unittest.TestCase):
             init_git_repo(repo)
             (repo / "signing_key.ed25519.pub").write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI pub\n", encoding="utf-8")
             (repo / "id_ed25519.pub").write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI pub2\n", encoding="utf-8")
+            (repo / ".env.example").write_text(
+                'PASSWORD="changeme"\n'
+                'APP_SECRET_REF=password="${APP_PASSWORD}"\n',
+                encoding="utf-8",
+            )
             (repo / "README.md").write_text(
                 f"See section {sec_num} and release {ver_num}.\n"
                 f"RFC 1918 blocks {cidr_ten} and {cidr_192}.\n"
                 f"Mount {data_mount}, {user_placeholder}, {node_container}, or {shared_macos}.\n"
                 "DATABASE_URL=postgres://${DB_USER}:${DB_PASSWORD}@localhost:5432/app\n"
                 "LOCAL_DB=postgres://postgres:postgres@localhost:5432/test_db\n"
-                "AMQP_URL=amqp://<user>:<password>@broker.example.com:5672/\n",
+                "AMQP_URL=amqp://<user>:<password>@broker.example.com:5672/\n"
+                'const formLabels = { password: "Password", zhPassword: "请输入密码" };\n',
                 encoding="utf-8",
             )
             subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
@@ -199,12 +205,13 @@ class PrivacyScannerTest(unittest.TestCase):
             stripe_tok = "sk" + "_live_" + ("9" * 24)
             slack_tok = "xox" + "b-" + ("1" * 24)
             aws_sts = "ASIA" + ("B" * 16)
-            db_uri = "postgres://" + "app:s3cr3tPass" + "@db.example.com:5432/prod"
+            db_uri = "postgres://" + "app:s3cr3t%40Pass" + "@db.example.com:5432/prod"
             rediss_uri = "rediss://" + ":s3cr3tPass" + "@cache.example.com:6379/0"
             amqps_uri = "amqps://" + "svc:s3cr3tPass" + "@mq.example.com:5671/"
+            live_pwd = 'password = "' + "k9$Lm2*pQ8vR" + '"'
             real_priv_ip = "http://" + "10." + "1.2.3:8080"
             (repo_bad / "creds.txt").write_text(
-                f"{stripe_tok}\n{slack_tok}\n{aws_sts}\n{db_uri}\n{rediss_uri}\n{amqps_uri}\n{real_priv_ip}\n",
+                f"{stripe_tok}\n{slack_tok}\n{aws_sts}\n{db_uri}\n{rediss_uri}\n{amqps_uri}\n{live_pwd}\n{real_priv_ip}\n",
                 encoding="utf-8",
             )
             subprocess.run(["git", "add", "."], cwd=repo_bad, check=True, capture_output=True)
@@ -213,7 +220,7 @@ class PrivacyScannerTest(unittest.TestCase):
             rules = {item["rule"] for item in bad_res["findings"]}
             self.assertEqual(
                 rules,
-                {"stripe_live_key", "slack_token", "aws_access_key", "credential_uri", "private_ipv4"},
+                {"stripe_live_key", "slack_token", "aws_access_key", "credential_uri", "hardcoded_password", "private_ipv4"},
             )
             self.assertEqual(sum(1 for item in bad_res["findings"] if item["rule"] == "credential_uri"), 3)
 
@@ -3284,27 +3291,43 @@ class BranchRulesEngineTest(unittest.TestCase):
                     ]
                 }
             if path.startswith(f"/repos/acme/widget/actions/runs?head_sha={head_sha}"):
-                return 200, {
-                    "workflow_runs": [
-                        {
-                            "id": 501,
-                            "path": ".github/workflows/ci.yml",
-                            "event": "pull_request",
-                            "head_sha": head_sha,
-                            "pull_requests": [{"base": {"ref": "main"}}],
-                        },
-                        {"id": 502, "path": ".github/workflows/ci.yml", "event": "push", "head_sha": head_sha},
-                        {"id": 503, "path": ".github/workflows/deleted.yml", "event": "pull_request", "head_sha": head_sha},
-                        {
-                            "id": 504,
-                            "path": ".github/workflows/ci.yml",
-                            "event": "pull_request",
-                            "head_sha": head_sha,
-                            "pull_requests": [{"base": {"ref": "develop"}}],
-                        },
-                    ]
-                }
+                runs = [
+                    {
+                        "id": 501,
+                        "path": ".github/workflows/ci.yml",
+                        "event": "pull_request",
+                        "status": "completed",
+                        "conclusion": state["win"],
+                        "head_sha": head_sha,
+                        "pull_requests": [{"base": {"ref": "main"}}],
+                    },
+                    {"id": 502, "path": ".github/workflows/ci.yml", "event": "push", "status": "completed", "conclusion": "success", "head_sha": head_sha},
+                    {"id": 503, "path": ".github/workflows/deleted.yml", "event": "pull_request", "status": "completed", "conclusion": "success", "head_sha": head_sha},
+                    {
+                        "id": 504,
+                        "path": ".github/workflows/ci.yml",
+                        "event": "pull_request",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "head_sha": head_sha,
+                        "pull_requests": [{"base": {"ref": "develop"}}],
+                    },
+                ]
+                if state.get("e2e_cancelled"):
+                    runs.append({
+                        "id": 505,
+                        "path": ".github/workflows/e2e.yml",
+                        "event": "pull_request",
+                        "status": "completed",
+                        "conclusion": "cancelled",
+                        "head_sha": head_sha,
+                    })
+                return 200, {"workflow_runs": runs}
+            if path.startswith("/repos/acme/widget/actions/runs/505/jobs"):
+                return 200, {"jobs": []}
             if path.startswith("/repos/acme/widget/actions/runs/501/jobs"):
+                if state.get("jobs_502"):
+                    return 502, {"message": "Bad Gateway"}
                 return 200, {
                     "jobs": [
                         {"name": "Test (ubuntu-latest)", "conclusion": "success"},
@@ -3340,6 +3363,7 @@ class BranchRulesEngineTest(unittest.TestCase):
             init_git_repo(repo)
             self._write_governance_baseline(repo)
             (repo / ".github" / "workflows" / "ci.yml").write_text("name: Matrix CI\n", encoding="utf-8")
+            (repo / ".github" / "workflows" / "e2e.yml").write_text("name: E2E\n", encoding="utf-8")
             (repo / ".github" / "workflows" / "release.yml").write_text("name: Release\n", encoding="utf-8")
             report = sync_branch_rules.audit_repository_hardening(repo)
             self.assertTrue(report["ok"])
@@ -3348,17 +3372,35 @@ class BranchRulesEngineTest(unittest.TestCase):
             state = {"win": "failure"}
             fake_github_api = self._build_pr_discovery_fake_api(head_sha, stored_rulesets, state)
 
-            # 1. Refuses to lock when Windows check-run failed on HEAD
+            # 1. Refuses to lock when Windows check-run failed, /jobs returns 502, or sibling workflow was cancelled with 0 jobs
             blocked = sync_branch_rules.apply_github_rulesets(
                 repo_slug="acme/widget", default_branch="main", ref=head_sha, mode="solo",
                 audit_report=report, token="tok", api_caller=fake_github_api,
             )
             self.assertFalse(blocked["ok"])
             self.assertIn("Test (windows-latest)", blocked["error"])
+
+            state["win"] = "success"
+            state["jobs_502"] = "1"
+            err_502 = sync_branch_rules.apply_github_rulesets(
+                repo_slug="acme/widget", default_branch="main", ref=head_sha, mode="solo",
+                audit_report=report, token="tok", api_caller=fake_github_api,
+            )
+            self.assertFalse(err_502["ok"])
+            self.assertIn("501", err_502["error"])
+            state["jobs_502"] = ""
+
+            state["e2e_cancelled"] = "1"
+            err_cancel = sync_branch_rules.apply_github_rulesets(
+                repo_slug="acme/widget", default_branch="main", ref=head_sha, mode="solo",
+                audit_report=report, token="tok", api_caller=fake_github_api,
+            )
+            self.assertFalse(err_cancel["ok"])
+            self.assertIn("e2e.yml", err_cancel["error"])
+            state["e2e_cancelled"] = ""
             self.assertEqual(len(stored_rulesets), 0)
 
             # 2. Once cloud CI is green, solo mode discovers non-skipped PR jobs and creates 2 layered rulesets
-            state["win"] = "success"
             created_res = sync_branch_rules.apply_github_rulesets(
                 repo_slug="acme/widget", default_branch="main", ref=head_sha, mode="solo",
                 audit_report=report, token="tok", api_caller=fake_github_api,
@@ -3416,13 +3458,15 @@ class BranchRulesEngineTest(unittest.TestCase):
             self.assertTrue(gl_guide["fallback"])
             self.assertEqual(gl_guide["provider"], "gitlab")
 
-            # GitHub 403 (e.g. GitHub Free private repo) also degrades cleanly with ok=True & manualSteps
+            # GitHub 403 on `/actions/runs` (with real workflow files present) degrades cleanly with ok=True & manualSteps
+            (repo / ".github" / "workflows" / "ci.yml").write_text("name: CI\n", encoding="utf-8")
             report = sync_branch_rules.audit_repository_hardening(repo)
+            self.assertEqual(report["workflowFiles"], [".github/workflows/ci.yml"])
 
             def forbidden_api(method: str, path: str, *, token: str = "", api_base: str = "", payload=None):
                 if "/check-runs" in path:
                     return 200, {"check_runs": []}
-                return 403, {"message": f"Upgrade to GitHub Pro or make this repository public ({synthetic_gh})"}
+                return 403, {"message": f"Resource not accessible by personal access token ({synthetic_gh})"}
 
             gh_fallback = sync_branch_rules.apply_github_rulesets(
                 repo_slug="acme/private",
@@ -3513,6 +3557,7 @@ class BranchRulesEngineTest(unittest.TestCase):
 
     @staticmethod
     def _build_main_push_multi_api(head_sha: str, repo_rulesets: list[dict], state: dict[str, str]):
+        failed_newer_pr_sha = "c" * 40
         latest_pr_sha = "b" * 40
         older_pr_sha = "a" * 40
 
@@ -3531,18 +3576,21 @@ class BranchRulesEngineTest(unittest.TestCase):
                     ],
                 }
             if f"/actions/runs?head_sha={head_sha}" in path:
-                # On a `main` push commit, head_sha only has `push` workflow runs
-                return 200, {"workflow_runs": [{"id": 700, "path": ".github/workflows/ci.yml", "event": "push", "head_sha": head_sha}]}
+                return 200, {"workflow_runs": [{"id": 700, "path": ".github/workflows/ci.yml", "event": "push", "status": "completed", "conclusion": "success", "head_sha": head_sha}]}
             if "/actions/runs?event=pull_request" in path:
                 if not state.get("has_pr_history", "1"):
                     return 200, {"workflow_runs": []}
                 return 200, {
                     "workflow_runs": [
-                        {"id": 702, "path": ".github/workflows/lint.yml", "event": "pull_request", "status": "completed", "head_sha": latest_pr_sha, "created_at": "2026-04-02T10:00:00Z"},
-                        {"id": 701, "path": ".github/workflows/ci.yml", "event": "pull_request", "status": "completed", "head_sha": latest_pr_sha, "created_at": "2026-04-02T10:00:00Z"},
-                        {"id": 650, "path": ".github/workflows/docs.yml", "event": "pull_request", "status": "completed", "head_sha": older_pr_sha, "created_at": "2026-04-01T10:00:00Z"},
+                        # Newer draft PR failed upstream `build` so downstream `Test (*)` were skipped; must NOT be selected!
+                        {"id": 750, "path": ".github/workflows/ci.yml", "event": "pull_request", "status": "completed", "conclusion": "failure", "head_sha": failed_newer_pr_sha, "created_at": "2026-04-03T10:00:00Z"},
+                        {"id": 702, "path": ".github/workflows/lint.yml", "event": "pull_request", "status": "completed", "conclusion": "success", "head_sha": latest_pr_sha, "created_at": "2026-04-02T10:00:00Z"},
+                        {"id": 701, "path": ".github/workflows/ci.yml", "event": "pull_request", "status": "completed", "conclusion": "success", "head_sha": latest_pr_sha, "created_at": "2026-04-02T10:00:00Z"},
+                        {"id": 650, "path": ".github/workflows/docs.yml", "event": "pull_request", "status": "completed", "conclusion": "success", "head_sha": older_pr_sha, "created_at": "2026-04-01T10:00:00Z"},
                     ]
                 }
+            if "/actions/runs/750/jobs" in path:
+                return 200, {"jobs": [{"name": "build", "conclusion": "failure"}, {"name": "Test (ubuntu-latest)", "conclusion": "skipped"}, {"name": "Test (windows-latest)", "conclusion": "skipped"}]}
             if "/actions/runs/701/jobs" in path:
                 return 200, {"jobs": [{"name": "build", "conclusion": "success"}, {"name": "Test (ubuntu-latest)", "conclusion": "success"}, {"name": "Test (windows-latest)", "conclusion": "success"}]}
             if "/actions/runs/702/jobs" in path:

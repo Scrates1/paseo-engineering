@@ -336,10 +336,17 @@ def _paginate_github_items(
     return 200, acc, {}
 
 
+def _is_green_run(run: dict[str, Any]) -> bool:
+    return (
+        str(run.get("status") or "").lower() == "completed"
+        and str(run.get("conclusion") or "").lower() in ("success", "neutral")
+    )
+
+
 def _select_latest_pr_runs(
-    runs: list[Any], active_wfs: set[str], default_branch: str, *, single_head_sha: bool = False
+    runs: list[Any], active_wfs: set[str], default_branch: str, *, green_single_sha: bool = False
 ) -> list[dict[str, Any]]:
-    eligible: list[tuple[tuple[str, int], dict[str, Any]]] = []
+    by_sha: dict[str, dict[str, tuple[tuple[str, int], dict[str, Any]]]] = {}
     for run in runs:
         if not isinstance(run, dict) or str(run.get("event") or "") != "pull_request":
             continue
@@ -352,65 +359,80 @@ def _select_latest_pr_runs(
             if any(bases) and default_branch not in bases:
                 continue
         rank = (str(run.get("created_at") or ""), run.get("id") if isinstance(run.get("id"), int) else 0)
-        eligible.append((rank, run))
-    if not eligible:
+        sha_key = str(run.get("head_sha") or f"run:{run.get('id')}") if green_single_sha else "_"
+        slot = by_sha.setdefault(sha_key, {})
+        if wpath not in slot or rank > slot[wpath][0]:
+            slot[wpath] = (rank, run)
+    if not by_sha:
         return []
-    if single_head_sha:
-        pool = [it for it in eligible if str(it[1].get("status") or "completed") == "completed"] or eligible
-        target_sha = str(max(pool, key=lambda it: it[0])[1].get("head_sha") or "")
-        if target_sha:
-            eligible = [it for it in pool if str(it[1].get("head_sha") or "") == target_sha]
-    latest: dict[str, tuple[tuple[str, int], dict[str, Any]]] = {}
-    for rank, run in eligible:
-        wpath = str(run.get("path") or "").strip()
-        if wpath not in latest or rank > latest[wpath][0]:
-            latest[wpath] = (rank, run)
-    return [latest[k][1] for k in sorted(latest)]
+    if not green_single_sha:
+        only = by_sha["_"]
+        return [only[k][1] for k in sorted(only)]
+    green_shas = [
+        (max(slot[w][0] for w in slot), sha)
+        for sha, slot in by_sha.items()
+        if slot and all(_is_green_run(slot[w][1]) for w in slot)
+    ]
+    if not green_shas:
+        return []
+    best = by_sha[max(green_shas, key=lambda it: it[0])[1]]
+    return [best[k][1] for k in sorted(best)]
+
+
+def _api_err_msg(prefix: str, st: int, err_obj: Any, token: str) -> str:
+    raw = err_obj.get("message", f"HTTP {st}") if isinstance(err_obj, dict) else f"HTTP {st}"
+    return f"{prefix}: {_redact_text(str(raw), secret=token)}"
 
 
 def _discover_live_pr_check_names(
     *, repo_slug: str, encoded_ref: str, active_wfs: set[str], default_branch: str, token: str, api_base: str, api_caller: Any
-) -> tuple[list[str], str]:
+) -> tuple[int, list[str], list[str], str]:
     if not active_wfs:
-        return [], ""
-    st_ref, ref_runs, _ = _paginate_github_items(
+        return 200, [], [], ""
+    st_ref, ref_runs, ref_err = _paginate_github_items(
         api_caller, f"/repos/{repo_slug}/actions/runs?head_sha={encoded_ref}",
         list_key="workflow_runs", token=token, api_base=api_base, per_page=50,
     )
-    pr_runs = _select_latest_pr_runs(ref_runs, active_wfs, default_branch) if st_ref == 200 else []
+    if st_ref != 200:
+        return st_ref, [], [], _api_err_msg("Unable to query workflow runs", st_ref, ref_err, token)
+    pr_runs = _select_latest_pr_runs(ref_runs, active_wfs, default_branch)
     if not pr_runs:
-        st_pr, hist_runs, _ = _paginate_github_items(
+        st_pr, hist_runs, pr_err = _paginate_github_items(
             api_caller, f"/repos/{repo_slug}/actions/runs?event=pull_request",
             list_key="workflow_runs", token=token, api_base=api_base, per_page=50,
         )
-        pr_runs = _select_latest_pr_runs(hist_runs, active_wfs, default_branch, single_head_sha=True) if st_pr == 200 else []
+        if st_pr != 200:
+            return st_pr, [], [], _api_err_msg("Unable to query pull_request workflow runs", st_pr, pr_err, token)
+        pr_runs = _select_latest_pr_runs(hist_runs, active_wfs, default_branch, green_single_sha=True)
     if not pr_runs:
-        return [], (
-            "No 'pull_request' workflow runs found on GitHub to infer PR-eligible checks; "
-            "open a PR first or pass explicit --check <job-name> flags."
+        return 200, [], [], (
+            "No passing 'pull_request' workflow runs found on GitHub to infer PR-eligible checks; "
+            "ensure a PR passes CI first or pass explicit --check <job-name> flags."
         )
     names: list[str] = []
+    non_green_runs: list[str] = []
     for run in pr_runs:
-        if run.get("id") is None:
-            continue
-        st_j, jobs_list, _ = _paginate_github_items(
-            api_caller,
-            f"/repos/{repo_slug}/actions/runs/{run['id']}/jobs",
-            list_key="jobs",
-            token=token,
-            api_base=api_base,
+        wpath = str(run.get("path") or "<workflow>")
+        if not _is_green_run(run):
+            non_green_runs.append(f"workflow '{wpath}' (status={run.get('status')}, conclusion={run.get('conclusion')})")
+        rid = run.get("id")
+        if rid is None:
+            return 0, [], [], f"Malformed workflow run without id for '{wpath}'."
+        st_j, jobs_list, j_err = _paginate_github_items(
+            api_caller, f"/repos/{repo_slug}/actions/runs/{rid}/jobs",
+            list_key="jobs", token=token, api_base=api_base,
         )
         if st_j != 200:
-            continue
+            return st_j, [], [], _api_err_msg(f"Unable to query jobs for workflow run {rid}", st_j, j_err, token)
         for job in jobs_list:
             if not isinstance(job, dict) or str(job.get("conclusion") or "").lower() == "skipped":
                 continue
             jname = str(job.get("name") or "").strip()
             if jname and jname not in NON_PR_SYSTEM_CHECK_NAMES and jname not in names:
                 names.append(jname)
-    if not names:
-        return [], "No non-skipped jobs found in 'pull_request' workflow runs; pass explicit --check <job-name> flags."
-    return names, ""
+    if not names and not non_green_runs:
+        return 200, [], [], "No non-skipped jobs found in 'pull_request' workflow runs; pass explicit --check <job-name> flags."
+    return 200, names, non_green_runs, ""
 
 
 def resolve_and_verify_live_checks(
@@ -469,20 +491,20 @@ def resolve_and_verify_live_checks(
                 }
 
     resolved_names = [c.strip() for c in (explicit_checks or []) if c.strip()]
+    run_failures: list[str] = []
     if not resolved_names:
-        resolved_names, disc_err = _discover_live_pr_check_names(
-            repo_slug=repo_slug,
-            encoded_ref=encoded_ref,
-            active_wfs=set(audit_report.get("workflowFiles") or ()),
-            default_branch=str(audit_report.get("defaultBranch") or ""),
-            token=token,
-            api_base=api_base,
-            api_caller=api_caller,
+        resolved_sha = next(
+            (str(cr.get("head_sha") or "") for cr in live_runs if isinstance(cr, dict) and re.match(r"^[0-9a-f]{40}$", str(cr.get("head_sha") or ""))),
+            "",
+        ) or ref
+        disc_st, resolved_names, run_failures, disc_err = _discover_live_pr_check_names(
+            repo_slug=repo_slug, encoded_ref=urlparse.quote(resolved_sha, safe=""), active_wfs=set(audit_report.get("workflowFiles") or ()),
+            default_branch=str(audit_report.get("defaultBranch") or ""), token=token, api_base=api_base, api_caller=api_caller,
         )
         if disc_err:
-            return {"ok": False, "httpStatus": 200, "error": disc_err, "checks": [], "failedOrMissing": [disc_err]}
+            return {"ok": False, "httpStatus": disc_st, "error": disc_err, "checks": [], "failedOrMissing": [disc_err]}
 
-    checks_out, failed = [], []
+    checks_out, failed = [], list(run_failures)
     for cname in resolved_names:
         live = by_name.get(cname)
         if not live:
@@ -623,14 +645,8 @@ def _upsert_two_layer_rulesets(
     if st_list in (401, 403, 404):
         msg = list_err.get("message", f"HTTP {st_list}") if isinstance(list_err, dict) else f"HTTP {st_list}"
         return build_manual_fallback_guide(
-            provider="github",
-            repo_slug=repo_slug,
-            default_branch=default_branch,
-            mode=mode,
-            check_names=check_names,
-            reason=f"GitHub Rulesets API returned HTTP {st_list} ({msg}).",
-            secret=token,
-            planned=planned,
+            provider="github", repo_slug=repo_slug, default_branch=default_branch, mode=mode,
+            check_names=check_names, reason=f"GitHub Rulesets API returned HTTP {st_list} ({msg}).", secret=token, planned=planned,
         )
     if st_list != 200:
         return {"ok": False, "applied": False, "error": f"Unexpected response listing rulesets: HTTP {st_list}"}
@@ -652,14 +668,8 @@ def _upsert_two_layer_rulesets(
         msg = res_op.get("message", f"HTTP {st_op}") if isinstance(res_op, dict) else f"HTTP {st_op}"
         if st_op in (401, 403) and not operations:
             return build_manual_fallback_guide(
-                provider="github",
-                repo_slug=repo_slug,
-                default_branch=default_branch,
-                mode=mode,
-                check_names=check_names,
-                reason=f"GitHub Rulesets write returned HTTP {st_op} ({msg}).",
-                secret=token,
-                planned=planned,
+                provider="github", repo_slug=repo_slug, default_branch=default_branch, mode=mode,
+                check_names=check_names, reason=f"GitHub Rulesets write returned HTTP {st_op} ({msg}).", secret=token, planned=planned,
             )
         if st_op not in (200, 201):
             return {
@@ -698,7 +708,6 @@ def apply_github_rulesets(
     audit_report: dict[str, Any],
     explicit_checks: list[str] | None = None,
     approvals: int | None = None,
-    allow_unverified_checks: bool = False,
     dry_run: bool = False,
     token: str = "",
     api_base: str = "https://api.github.com",
@@ -734,35 +743,19 @@ def apply_github_rulesets(
         return {"ok": False, "applied": False, "error": f"Invalid or missing GitHub repository slug '{_redact_text(repo_slug, secret=token)}'; expected 'owner/repo'."}
     if not token and not dry_run:
         return build_manual_fallback_guide(
-            provider="github",
-            repo_slug=repo_slug,
-            default_branch=default_branch,
-            mode=mode,
-            check_names=clean_exp,
-            reason="No GitHub admin credential found.",
-            planned=list(prev_pair),
+            provider="github", repo_slug=repo_slug, default_branch=default_branch, mode=mode,
+            check_names=clean_exp, reason="No GitHub admin credential found.", planned=list(prev_pair),
         )
 
     live_res = resolve_and_verify_live_checks(
-        repo_slug=repo_slug,
-        ref=ref or default_branch,
-        audit_report=audit_report,
-        explicit_checks=clean_exp or None,
-        token=token,
-        api_base=api_base,
-        api_caller=api_caller,
+        repo_slug=repo_slug, ref=ref or default_branch, audit_report=audit_report,
+        explicit_checks=clean_exp or None, token=token, api_base=api_base, api_caller=api_caller,
     )
-    if not live_res["ok"] and not allow_unverified_checks:
+    if not live_res["ok"]:
         if not dry_run and live_res.get("httpStatus") in (401, 403):
             return build_manual_fallback_guide(
-                provider="github",
-                repo_slug=repo_slug,
-                default_branch=default_branch,
-                mode=mode,
-                check_names=clean_exp,
-                reason=live_res["error"],
-                secret=token,
-                planned=list(prev_pair),
+                provider="github", repo_slug=repo_slug, default_branch=default_branch, mode=mode,
+                check_names=clean_exp, reason=live_res["error"], secret=token, planned=list(prev_pair),
             )
         if not dry_run:
             return {"ok": False, "applied": False, "error": live_res["error"], "failedOrMissingChecks": live_res["failedOrMissing"]}
@@ -770,23 +763,12 @@ def apply_github_rulesets(
         return _dry(p_chks, build_two_layer_rulesets(mode=mode, required_checks=p_chks, approvals=approvals, has_codeowners=has_co), live_res["error"])
 
     verified = live_res["checks"]
-    if allow_unverified_checks and not verified:
-        if has_wfs and not clean_exp:
-            return {"ok": False, "applied": False, "error": "Refusing --allow-unverified-checks without explicit --check <job-name> flags."}
-        verified = exp_chks
     final_pair = build_two_layer_rulesets(mode=mode, required_checks=verified, approvals=approvals, has_codeowners=has_co)
     if dry_run:
         return _dry(verified, final_pair)
     return _upsert_two_layer_rulesets(
-        repo_slug=repo_slug,
-        default_branch=default_branch,
-        mode=mode,
-        safety_rs=final_pair[0],
-        ci_rs=final_pair[1],
-        verified_checks=verified,
-        token=token,
-        api_base=api_base,
-        api_caller=api_caller,
+        repo_slug=repo_slug, default_branch=default_branch, mode=mode, safety_rs=final_pair[0],
+        ci_rs=final_pair[1], verified_checks=verified, token=token, api_base=api_base, api_caller=api_caller,
     )
 
 
@@ -817,7 +799,6 @@ def _run_apply_cmd(args: argparse.Namespace, rep: dict[str, Any]) -> tuple[int, 
                 audit_report=rep,
                 explicit_checks=args.check or None,
                 approvals=args.approvals,
-                allow_unverified_checks=args.allow_unverified_checks,
                 dry_run=args.dry_run,
                 token=token,
                 api_base=api_base,
@@ -876,7 +857,7 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--mode", choices=("solo", "team"), default="solo")
             p.add_argument("--approvals", type=int, default=None)
             p.add_argument("--check", action="append", default=[])
-            for bflag in ("--allow-unverified-checks", "--dry-run", "--no-network"):
+            for bflag in ("--dry-run", "--no-network"):
                 p.add_argument(bflag, action="store_true")
     args = parser.parse_args(argv)
     rc, payload = _run_cli(args)

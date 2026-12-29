@@ -159,13 +159,12 @@ def _has_symlink_ancestor(target: Path, *, repo_root: Path) -> bool:
     root_real, cur = Path(os.path.realpath(str(repo_root))), Path(os.path.abspath(str(target))).parent
     if target.is_symlink():
         return True
-    while not (sys.platform == "darwin" and str(cur) in ("/var", "/tmp", "/etc")):
+    while True:
         if cur.is_symlink():
             return True
         if (cur.exists() and Path(os.path.realpath(str(cur))) == root_real) or cur.parent == cur:
             return False
         cur = cur.parent
-    return False
 
 
 def _assert_contained_in_repo(target: Path, repo_root: Path) -> None:

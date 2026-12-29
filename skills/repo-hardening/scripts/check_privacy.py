@@ -43,18 +43,28 @@ TOKEN_PATTERNS = [
     ("slack_token", re.compile(r"\bxox" + r"[baprs]-[0-9A-Za-z-]{20,}\b")),
     ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
     ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
-    (
-        "hardcoded_password",
-        re.compile(r"""\bpassword\s*[:=]\s*["'][^"'\s]{4,}["']""", re.IGNORECASE),
-    ),
 ]
+HARDCODED_PASSWORD_RE = re.compile(
+    r"""\bpassword\s*(?::=|:|=(?!=))\s*["']([^"'\s]{4,})["']""",
+    re.IGNORECASE,
+)
 CREDENTIAL_URI_RE = re.compile(
     r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?)://([^/\s:@\"']*):([^/\s@\"']+)@",
     re.IGNORECASE,
 )
-_PLACEHOLDER_URI_PASSWORDS = {
-    "password", "passwd", "pass", "pwd", "secret", "token", "changeme", "replace_me",
-    "your_password", "your-password", "example", "dummy", "placeholder", "redacted", "xxx", "xxxx",
+_TEMPLATE_SECRET_RE = re.compile(
+    r"(?:"
+    r"\$\{[^}]+\}|^\$[A-Za-z_][A-Za-z0-9_]*$|"
+    r"\{\{?[^}]+\}?\}|<[^>]+>|"
+    r"%\([^)]+\)s|^%[A-Za-z_][A-Za-z0-9_]*%$|"
+    r"^\*+$|\*{3,}"
+    r")"
+)
+_PLACEHOLDER_PASSWORDS = {
+    "password", "passwd", "pass", "pwd", "secret", "token", "changeme", "change-me",
+    "replace_me", "replace-me", "your_password", "your-password", "example", "dummy",
+    "placeholder", "redacted", "none", "null", "true", "false", "string", "text",
+    "required", "optional", "default", "xxx", "xxxx",
 }
 _LOCAL_SERVICE_DEFAULTS = {
     "postgres", "mysql", "mariadb", "redis", "mongo", "mongodb", "guest", "root", "admin", "user", "test", "dev", "app",
@@ -110,13 +120,25 @@ SAFE_TEMPLATE_FILENAMES = {
 SKIPPED_WALK_DIRS = {".git", "node_modules", "dist", "build", "target", "__pycache__", ".venv", "venv"}
 
 
+def _is_placeholder_secret(secret: str) -> bool:
+    val = secret.strip()
+    if not val or _TEMPLATE_SECRET_RE.search(val):
+        return True
+    if any("\u4e00" <= ch <= "\u9fff" for ch in val):
+        return True
+    return val.lower() in _PLACEHOLDER_PASSWORDS
+
+
+def _has_hardcoded_password(line: str) -> bool:
+    return any(not _is_placeholder_secret(m.group(1)) for m in HARDCODED_PASSWORD_RE.finditer(line))
+
+
 def _has_live_credential_uri(line: str) -> bool:
     for match in CREDENTIAL_URI_RE.finditer(line):
         user, pwd = match.group(1).strip(), match.group(2).strip()
-        if any(ch in pwd for ch in ("$", "{", "}", "<", ">", "%", "*")):
+        if _is_placeholder_secret(pwd):
             continue
-        u_low, p_low = user.lower(), pwd.lower()
-        if p_low in _PLACEHOLDER_URI_PASSWORDS or (u_low == p_low and p_low in _LOCAL_SERVICE_DEFAULTS):
+        if user.lower() == pwd.lower() and pwd.lower() in _LOCAL_SERVICE_DEFAULTS:
             continue
         return True
     return False
@@ -249,6 +271,13 @@ def scan_repository(
                         "rule": rule_name,
                         "detail": f"Matched {rule_name} pattern.",
                     })
+            if _has_hardcoded_password(line):
+                findings.append({
+                    "path": norm_rel,
+                    "line": lineno,
+                    "rule": "hardcoded_password",
+                    "detail": "Matched hardcoded_password pattern.",
+                })
             if _has_live_credential_uri(line):
                 findings.append({
                     "path": norm_rel,
