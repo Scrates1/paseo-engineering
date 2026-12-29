@@ -10,7 +10,7 @@ All scripts and tests run on **Python 3.8+** using only the Python standard libr
 # 1. Privacy & secret leak check
 python3 -B skills/repo-hardening/scripts/check_privacy.py --repo . --include-untracked
 
-# 2. CI workflow supply-chain & governance audit
+# 2. Governance hygiene audit (plus `zizmor --strict-collection .` when modifying `.github/`)
 python3 -B skills/repo-hardening/scripts/sync_branch_rules.py audit --repo .
 
 # 3. Architectural layers, complexity & code-health ratchet verification

@@ -26,12 +26,13 @@
     "*embedded*",
     "**/*embedded*",
     "**/*embedded*/**",
-    "skills/*/scripts/*.py"
+    "skills/oss-showcase/scripts/verify_showcase.py",
+    "skills/paseo-engineering/scripts/flow.py",
+    "skills/release-engineering/scripts/release_tool.py"
   ],
   "budgets": {
     "maxFileLines": 900,
     "maxFunctionLines": 140,
-    "maxComponentLines": 220,
     "maxPositionalParams": 5,
     "maxNestingDepth": 5,
     "maxBranches": 30
@@ -149,16 +150,12 @@
   ],
   "antiBypass": {
     "forbidDisableComments": true,
-    "forbidEmptyCatch": true,
-    "trackExplicitAny": true,
-    "forbidRustUnwrap": false
+    "forbidEmptyCatch": true
   },
   "ratchet": {
     "fileLines": {},
-    "explicitAnyByFile": {},
     "suppressionsByFile": {
       "skills/paseo-engineering/scripts/flow.py": 6,
-      "tests/test_companion_skills.py": 4,
       "tests/test_flow.py": 1
     },
     "functions": {
@@ -204,35 +201,6 @@
       "skills/release-engineering/scripts/release_tool.py::load_release_config": {
         "lines": 160,
         "branches": 51
-      },
-      "skills/repo-hardening/scripts/sync_branch_rules.py::audit_repository_hardening": {
-        "lines": 178,
-        "branches": 39
-      },
-      "skills/repo-hardening/scripts/sync_branch_rules.py::cmd_apply": {
-        "branches": 32
-      },
-      "skills/repo-hardening/scripts/sync_branch_rules.py::parse_workflow_file": {
-        "lines": 402,
-        "depth": 8,
-        "branches": 146
-      },
-      "skills/repo-hardening/scripts/sync_branch_rules.py::resolve_and_verify_live_checks": {
-        "lines": 173,
-        "depth": 8,
-        "branches": 58
-      },
-      "tests/test_companion_skills.py::BranchRulesEngineTest.test_live_matrix_expansion_green_cloud_gate_and_idempotent_two_layer_rulesets": {
-        "lines": 167
-      },
-      "tests/test_companion_skills.py::BranchRulesEngineTest.test_rerun_ordering_multi_workflow_build_job_org_rulesets_approvals_and_private_fallback": {
-        "lines": 156
-      },
-      "tests/test_companion_skills.py::BranchRulesEngineTest.test_yaml_parser_torture_and_cross_skill_blueprints": {
-        "lines": 141
-      },
-      "tests/test_companion_skills.py::CodeHealthEngineTest.test_typescript_tsx_lexer_layers_components_and_forbidden_patterns": {
-        "lines": 168
       },
       "tests/test_companion_skills.py::ReleaseToolTest.test_p2_strict_semver_csproj_subdirs_skill_packs_explicit_glob_and_json_errors": {
         "lines": 143

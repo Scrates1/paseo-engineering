@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Cross-platform repository privacy and secret leak scanner (stdlib only, Python 3.8+)."""
+"""Lightweight working-tree privacy, path-hygiene & plaintext token check (stdlib only, Python 3.8+).
+
+Scope:
+- Catches tracked sensitive filenames (excluding public `.pub` keys and `.env.example` templates),
+  common high-confidence plaintext credentials/URIs, machine-specific RFC 1918 private IPv4 addresses
+  (without false-flagging 4-part versions, document section numbers, or CIDR block specs), and
+  developer home directory paths (without false-flagging `/data/...` or container/placeholder users).
+- Pair with `gitleaks` in CI whenever full Git commit history secret scanning is required.
+"""
 
 from __future__ import annotations
 
@@ -15,45 +23,84 @@ SENSITIVE_PATH_RE = re.compile(
     r"\.env(\.[^/]+)?|"
     r"auth\.json|credentials\.json|secrets\.json|"
     r"authorized_keys|known_hosts(\.old)?|"
-    r"id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|"
-    r"[^/]+\.(pem|key|ppk|p12|pfx|ed25519)|"
-    r"[^/]+\.ed25519\.pub"
+    r"id_(rsa|dsa|ecdsa|ed25519)|"
+    r"[^/]+\.(pem|key|ppk|p12|pfx|ed25519)"
     r")$",
     re.IGNORECASE,
 )
 
-# Built from small segments so this scanner file never self-triggers external pattern checks.
+# Built from segments so this scanner file never self-triggers external pattern checks.
 PRIVATE_KEY_HEADER_RE = re.compile(
     r"-----" + r"BEGIN (?:(?:OPENSSH|RSA|DSA|EC|ENCRYPTED|PGP) )?PRIVATE KEY(?: BLOCK)?-----"
 )
 TOKEN_PATTERNS = [
     ("private_key_header", PRIVATE_KEY_HEADER_RE),
-    ("openai_key", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b")),
+    ("openai_key", re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b")),
+    ("stripe_live_key", re.compile(r"\bsk" + r"_live_[0-9A-Za-z]{20,}\b")),
     ("github_token", re.compile(r"\bgh" + r"[pousr]_[A-Za-z0-9_]{20,}\b")),
     ("github_fine_grained_pat", re.compile(r"\bgithub" + r"_pat_[A-Za-z0-9_]{20,}\b")),
     ("gitlab_token", re.compile(r"\bgl" + r"pat-[A-Za-z0-9_-]{12,}\b")),
-    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    (
-        "hardcoded_password",
-        re.compile(r"""\bpassword\s*[:=]\s*["'][^"'\s]{4,}["']""", re.IGNORECASE),
-    ),
+    ("slack_token", re.compile(r"\bxox" + r"[baprs]-[0-9A-Za-z-]{20,}\b")),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
 ]
-
-PRIVATE_IPV4_RE = re.compile(
-    r"(^|[^0-9])("
-    r"10\.(?:\d{1,3}\.){2}\d{1,3}|"
-    r"192\.168\.\d{1,3}\.\d{1,3}|"
-    r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}"
-    r")([^0-9]|$)"
+HARDCODED_PASSWORD_RE = re.compile(
+    r"""\bpassword\s*(?::=|:|=(?!=))\s*["']([^"'\s]{4,})["']""",
+    re.IGNORECASE,
 )
+CREDENTIAL_URI_RE = re.compile(
+    r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?)://([^/\s:@\"']*):([^/\s@\"']+)@",
+    re.IGNORECASE,
+)
+_TEMPLATE_SECRET_RE = re.compile(
+    r"(?:"
+    r"\$\{[^}]+\}|^\$[A-Za-z_][A-Za-z0-9_]*$|"
+    r"\{\{?[^}]+\}?\}|<[^>]+>|"
+    r"%\([^)]+\)s|^%[A-Za-z_][A-Za-z0-9_]*%$|"
+    r"^\*+$|\*{3,}"
+    r")"
+)
+_PLACEHOLDER_PASSWORDS = {
+    "password", "passwd", "pass", "pwd", "secret", "token", "changeme", "change-me",
+    "replace_me", "replace-me", "your_password", "your-password", "example", "dummy",
+    "placeholder", "redacted", "none", "null", "true", "false", "string", "text",
+    "required", "optional", "default", "xxx", "xxxx",
+}
+_LOCAL_SERVICE_DEFAULTS = {
+    "postgres", "mysql", "mariadb", "redis", "mongo", "mongodb", "guest", "root", "admin", "user", "test", "dev", "app",
+}
 
+_OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+PRIVATE_IPV4_RE = re.compile(
+    r"(?<![0-9A-Za-z_.])("
+    rf"10\.(?:{_OCTET}\.){{2}}{_OCTET}|"
+    rf"192\.168\.{_OCTET}\.{_OCTET}|"
+    rf"172\.(?:1[6-9]|2\d|3[01])\.{_OCTET}\.{_OCTET}"
+    r")(?![0-9.])"
+)
+_DOC_SECTION_OR_VERSION_PREFIX_RE = re.compile(
+    r"(?:version|ver|release|section|sec|chapter|chap|clause|§)\s*$",
+    re.IGNORECASE,
+)
+_RFC1918_CIDR_BASES = {
+    ("10." + "0.0.0", "/8"),
+    ("172." + "16.0.0", "/12"),
+    ("192." + "168.0.0", "/16"),
+}
+
+_SAFE_HOME_USERS = (
+    r"Shared|Public|Default|Default User|All Users|Administrator|ContainerAdministrator|"
+    r"WDAGUtilityAccount|runner|runneradmin|RUNNER~\d+|developer|user|username|example|test|demo|"
+    r"node|nonroot|nobody|app|appuser|ubuntu|debian|alpine|git|docker"
+)
 POSIX_HOME_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9])/(?:Users|home|data)/[A-Za-z0-9._-]+/"
+    r"(?<![A-Za-z0-9])/(?:Users|home)/"
+    rf"(?!(?:{_SAFE_HOME_USERS})/)"
+    r"[A-Za-z0-9][A-Za-z0-9._-]*/"
 )
 WIN_HOME_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9])[A-Za-z]:(?:\\+|/)Users(?:\\+|/)"
-    r"(?!(?:Public|Default|Default User|All Users|Administrator|ContainerAdministrator|WDAGUtilityAccount|"
-    r"runneradmin|RUNNER~\d+|developer|user|username|example|test|demo)(?:\\+|/))"
+    rf"(?!(?:{_SAFE_HOME_USERS})(?:\\+|/))"
     r"[A-Za-z0-9][A-Za-z0-9._-]*(?:\\+|/)"
 )
 
@@ -63,14 +110,50 @@ BINARY_EXTENSIONS = {
     ".woff", ".woff2", ".ttf", ".eot", ".pyc", ".pyo",
 }
 
-# Exempted from filename-only `sensitive_path`, while file contents are STILL scanned for real secrets/IPs/paths.
 SAFE_TEMPLATE_FILENAMES = {
     ".env.example",
     ".env.sample",
     ".env.template",
+    ".env.defaults",
 }
 
-SKIPPED_WALK_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv"}
+SKIPPED_WALK_DIRS = {".git", "node_modules", "dist", "build", "target", "__pycache__", ".venv", "venv"}
+
+
+def _is_placeholder_secret(secret: str) -> bool:
+    val = secret.strip()
+    if not val or _TEMPLATE_SECRET_RE.search(val):
+        return True
+    if any("\u4e00" <= ch <= "\u9fff" for ch in val):
+        return True
+    return val.lower() in _PLACEHOLDER_PASSWORDS
+
+
+def _has_hardcoded_password(line: str) -> bool:
+    return any(not _is_placeholder_secret(m.group(1)) for m in HARDCODED_PASSWORD_RE.finditer(line))
+
+
+def _has_live_credential_uri(line: str) -> bool:
+    for match in CREDENTIAL_URI_RE.finditer(line):
+        user, pwd = match.group(1).strip(), match.group(2).strip()
+        if _is_placeholder_secret(pwd):
+            continue
+        if user.lower() == pwd.lower() and pwd.lower() in _LOCAL_SERVICE_DEFAULTS:
+            continue
+        return True
+    return False
+
+
+def _has_private_ipv4(line: str) -> bool:
+    for match in PRIVATE_IPV4_RE.finditer(line):
+        ip_str = match.group(1)
+        tail = line[match.end() :]
+        if any(ip_str == base and tail.startswith(mask) for base, mask in _RFC1918_CIDR_BASES):
+            continue
+        if ip_str.startswith("10.") and _DOC_SECTION_OR_VERSION_PREFIX_RE.search(line[: match.start()]):
+            continue
+        return True
+    return False
 
 
 def _is_contained_regular_file(path: Path, repo_root: Path) -> bool:
@@ -78,6 +161,11 @@ def _is_contained_regular_file(path: Path, repo_root: Path) -> bool:
         if path.is_symlink() or not path.is_file():
             return False
         resolved_root = repo_root.resolve()
+        cur = path.parent
+        while cur != resolved_root and cur.parent != cur:
+            if cur.is_symlink():
+                return False
+            cur = cur.parent
         resolved_file = path.resolve()
         return resolved_file == resolved_root or resolved_root in resolved_file.parents
     except OSError:
@@ -86,22 +174,27 @@ def _is_contained_regular_file(path: Path, repo_root: Path) -> bool:
 
 def list_target_files(repo_root: Path, include_untracked: bool) -> list[str]:
     repo_root = repo_root.resolve()
-    git_dir = repo_root / ".git"
-    if git_dir.exists():
-        cmd = ["git", "-C", str(repo_root), "ls-files", "-z"]
+    has_own_git = (repo_root / ".git").exists()
+    tracked = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-files", "-z", "--cached"],
+        capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", check=False,
+    )
+    if tracked.returncode == 0 and (has_own_git or bool(tracked.stdout.strip("\0"))):
+        entries = list(tracked.stdout.split("\0"))
         if include_untracked:
-            cmd.extend(["--cached", "--others", "--exclude-standard"])
-        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", check=False)
-        if res.returncode == 0:
-            entries = [item for item in res.stdout.split("\0") if item]
-            # Deduplicate (`--cached` + `--others` is disjoint, but keep deterministic order)
-            seen: set[str] = set()
-            ordered: list[str] = []
-            for entry in entries:
-                if entry not in seen:
-                    seen.add(entry)
-                    ordered.append(entry)
-            return ordered
+            others = subprocess.run(
+                ["git", "-C", str(repo_root), "ls-files", "-z", "--others", "--exclude-standard"],
+                capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", check=False,
+            )
+            if others.returncode == 0:
+                entries.extend(others.stdout.split("\0"))
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for entry in entries:
+            if entry and entry not in seen:
+                seen.add(entry)
+                ordered.append(entry)
+        return ordered
 
     files: list[str] = []
     for path in repo_root.rglob("*"):
@@ -111,10 +204,17 @@ def list_target_files(repo_root: Path, include_untracked: bool) -> list[str]:
             continue
         if any(part in SKIPPED_WALK_DIRS for part in rel_parts):
             continue
-        if not _is_contained_regular_file(path, repo_root):
-            continue
-        files.append(path.relative_to(repo_root).as_posix())
+        if _is_contained_regular_file(path, repo_root):
+            files.append(path.relative_to(repo_root).as_posix())
     return sorted(files)
+
+
+def _decode_text_bytes(raw_bytes: bytes) -> str | None:
+    if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw_bytes.decode("utf-16", errors="ignore")
+    if b"\x00" in raw_bytes[:4096]:
+        return None
+    return raw_bytes.decode("utf-8", errors="ignore")
 
 
 def scan_repository(
@@ -127,13 +227,12 @@ def scan_repository(
 ) -> dict:
     repo_root = repo_root.resolve()
     user_excludes: set[str] = set()
-    if exclude_paths:
-        for raw_exclude in exclude_paths:
-            cleaned = raw_exclude.strip().replace("\\", "/")
-            while cleaned.startswith("./"):
-                cleaned = cleaned[2:]
-            if cleaned:
-                user_excludes.add(cleaned)
+    for raw_exclude in exclude_paths or set():
+        cleaned = raw_exclude.strip().replace("\\", "/")
+        while cleaned.startswith("./"):
+            cleaned = cleaned[2:]
+        if cleaned:
+            user_excludes.add(cleaned)
 
     findings: list[dict] = []
     rel_files = list_target_files(repo_root, include_untracked=include_untracked)
@@ -156,18 +255,12 @@ def scan_repository(
         full_path = repo_root / norm_rel
         if not _is_contained_regular_file(full_path, repo_root) or full_path.suffix.lower() in BINARY_EXTENSIONS:
             continue
-
         try:
-            raw_bytes = full_path.read_bytes()
+            text = _decode_text_bytes(full_path.read_bytes())
         except OSError:
             continue
-
-        if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
-            text = raw_bytes.decode("utf-16", errors="ignore")
-        else:
-            if b"\x00" in raw_bytes[:4096]:
-                continue
-            text = raw_bytes.decode("utf-8", errors="ignore")
+        if text is None:
+            continue
 
         for lineno, line in enumerate(text.splitlines(), start=1):
             for rule_name, pattern in TOKEN_PATTERNS:
@@ -178,7 +271,21 @@ def scan_repository(
                         "rule": rule_name,
                         "detail": f"Matched {rule_name} pattern.",
                     })
-            if not allow_private_ips and PRIVATE_IPV4_RE.search(line):
+            if _has_hardcoded_password(line):
+                findings.append({
+                    "path": norm_rel,
+                    "line": lineno,
+                    "rule": "hardcoded_password",
+                    "detail": "Matched hardcoded_password pattern.",
+                })
+            if _has_live_credential_uri(line):
+                findings.append({
+                    "path": norm_rel,
+                    "line": lineno,
+                    "rule": "credential_uri",
+                    "detail": "Matched credential_uri pattern.",
+                })
+            if not allow_private_ips and _has_private_ipv4(line):
                 findings.append({
                     "path": norm_rel,
                     "line": lineno,
@@ -202,7 +309,7 @@ def scan_repository(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Scan a repository for tracked sensitive files, leaked secrets, private IPv4 addresses, and developer home paths.",
+        description="Scan a repository for tracked sensitive files, plaintext tokens, private IPv4s, and home paths.",
     )
     parser.add_argument("--repo", type=Path, default=Path("."), help="Repository root directory (default: .)")
     parser.add_argument("--include-untracked", action="store_true", help="Also scan untracked non-ignored files")
@@ -212,9 +319,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="Emit JSON output")
     args = parser.parse_args(argv)
 
-    repo_root = args.repo.resolve()
     result = scan_repository(
-        repo_root,
+        args.repo.resolve(),
         include_untracked=args.include_untracked,
         allow_private_ips=args.allow_private_ips,
         allow_home_paths=args.allow_home_paths,

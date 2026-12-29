@@ -1,116 +1,80 @@
-# Two-Tier Agent Code Quality Harness & Stack-Specific CI Gates
+# Native Static-Analysis Gates, Python AST Ratchets & CI Hardening Templates
 
-Attach only the sections matching languages and distribution shapes actually present in the target repository.
+Attach only the checks matching languages and distribution shapes actually present in the target repository.
 
-## Why Two Tiers? (High-Signal Backpressure Without AI Reward-Hacking)
+## Architectural Principle: Real Compilers & ASTs Over Regex Imitation
 
-Unchecked AI coding loops erode codebases via monolithic files, deep control-flow nesting, reverse layer imports, and silent `@ts-ignore` / `# noqa` / empty `catch {}` escapes—yet bloated stylistic linter presets trigger AI **reward-hacking** (cramming statements onto one line, deleting docstrings, or sprinkling disable directives). Enforce backpressure in **two complementary tiers**:
+Never use regex lexers to imitate non-Python compilers, and never vendor multi-thousand-line custom linters into application repositories:
 
-| Tier | Share of Backpressure | Speed & Footprint | What It Enforces |
-| :--- | :--- | :--- | :--- |
-| **Tier 1 · Universal Structural & Architectural Harness** | **~80%** (every repo, polyglot) | **`<0.5s`**, Python 3.8+ stdlib only (`check_code_health.py` + `code-health.json`) | Unidirectional architectural layer DAGs (`layerRules`), role-scoped file/component/function budgets, positional-param / nesting / branch ceilings, domain `forbiddenPatterns`, `antiBypass` disable-comment & blind-catch locks, symbol-anchored monotonic `ratchet`, and **OpenAI Harness-style remediation prompts** telling the agent *how* to refactor cleanly. |
-| **Tier 2 · Compiler & Millisecond Type-Aware Native Linters** | **~20%** (language-specific semantics) | **Millisecond Rust binaries** + native typecheckers | Sound static types, async/promise lifetime hazards, unchecked error returns, resource leaks, and unsafe blocks—curated to **zero stylistic bikeshedding**. |
+| Responsibility | Tooling Choice | Why |
+| :--- | :--- | :--- |
+| **TypeScript / JS / Rust / Go / JVM semantics, complexity & import boundaries** | Native compilers & millisecond Rust/Go binaries (`tsc`, `Biome`/`oxlint`/`typescript-eslint`, `cargo clippy`, `golangci-lint`, `ArchUnit`, `ast-grep`) | True type-checked AST/HIR precision, catches anonymous callbacks/closures, zero false syntax errors, and zero vendored script drift. |
+| **Python stdlib-only AST boundaries & tracked file-line ratchets** | `ruff` + `pyright`/`mypy` (and optional `<skill-dir>/scripts/check_code_health.py` + `code-health.json`) | `check_code_health.py` uses Python's real `ast` + `tokenize` modules for `.py` imports/complexity and tracks honest file-line ceilings across tracked files—failing explicitly (`invalid_layer_rule`) if `layerRules` match 0 Python files. |
+| **Secrets, privacy & workflow supply-chain security** | `check_privacy.py` + `gitleaks` (CI history) + `zizmor` (+ optional `actionlint`) + `sync_branch_rules.py` | Fast working-tree path/IP/token hygiene locally, full Git history scanning in CI, real YAML/expression AST workflow security auditing via `zizmor` (`unpinned-uses`, `artipacked`, `excessive-permissions`, `dangerous-triggers`, `template-injection`, `dependabot-cooldown`), and live cloud PR check-run verification before Ruleset locking. |
 
 ---
 
-## 1. Universal Gates & Tier 1 `code-health.json` Contract (Every Repository)
+## 1. Optional `code-health.json` Contract (`check_code_health.py`)
 
-### 1.1 Architectural Fitness & Code-Health Ratchet (`check_code_health.py`)
+Use `code-health.json` primarily for Python repositories needing zero-dependency stdlib AST `layerRules` / function complexity ratchets, or polyglot repositories tracking `maxFileLines` / `forbiddenPatterns` watermarks:
 
-- **CLI Contract**:
-  ```bash
-  # Read-only hotspot & layer discovery
-  python3 <skill-dir>/scripts/check_code_health.py inspect --repo . [--config code-health.json] [--json]
+```bash
+python3 <skill-dir>/scripts/check_code_health.py inspect --repo . [--include-untracked] [--json]
+python3 <skill-dir>/scripts/check_code_health.py init --repo . [--write-ratchet] [--force] [--json]
+python3 <skill-dir>/scripts/check_code_health.py verify --repo . [--update-ratchet-down] [--json]
+```
 
-  # Bootstrap config (omit --write-ratchet for strict greenfield; pass --write-ratchet for brownfield)
-  python3 <skill-dir>/scripts/check_code_health.py init --repo . [--config code-health.json] [--write-ratchet] [--force] [--json]
-
-  # Enforce in <0.5s locally & in Linux/Windows CI (--update-ratchet-down tightens watermarks after cleanups)
-  python3 <skill-dir>/scripts/check_code_health.py verify --repo . [--config code-health.json] [--update-ratchet-down] [--json]
-  ```
-- **Declarative `code-health.json` Template** (placed at repository root and marked `code-health.json export-ignore` in `.gitattributes`):
-  ```json
-  {
-    "version": 1,
-    "ignoreGlobs": [".git/**", "node_modules/**", "dist/**", "build/**", "target/**", ".venv/**"],
-    "fileLineExemptGlobs": ["tests/**", "**/locales/**", "**/*.generated.*", "scripts/*.py"],
-    "budgets": {
-      "maxFileLines": 900,
-      "maxFunctionLines": 140,
-      "maxComponentLines": 220,
-      "maxPositionalParams": 5,
-      "maxNestingDepth": 5,
-      "maxBranches": 30
-    },
-    "layerRules": [
-      {
-        "name": "types-must-stay-pure",
-        "from": ["src/types/**"],
-        "forbid": ["src/domain/**", "src/server/**", "src/ui/**"],
-        "remediation": "Keep Types/Shared pure; move runtime logic upward into Domain/Service or Server/UI."
-      },
-      {
-        "name": "domain-cannot-import-adapters",
-        "from": ["src/domain/**"],
-        "forbid": ["src/server/**", "src/ui/**"],
-        "remediation": "Enforce Types/Shared -> Domain/Service -> Runtime/Server | Client/UI; inject IO via ports/interfaces."
-      }
-    ],
-    "forbiddenPatterns": [
-      {
-        "id": "no-raw-write-file-sync",
-        "globs": ["src/**/*.ts"],
-        "excludeGlobs": ["src/persistence/atomic.ts"],
-        "regex": "\\bwriteFileSync\\s*\\(",
-        "remediation": "Use atomicWriteFile() from src/persistence/atomic.ts (temp file + fsync + rename) instead of raw writeFileSync."
-      }
-    ],
-    "antiBypass": {
-      "forbidDisableComments": true,
-      "forbidEmptyCatch": true,
-      "trackExplicitAny": true,
-      "forbidRustUnwrap": true
-    },
-    "ratchet": {
-      "fileLines": {},
-      "explicitAnyByFile": {},
-      "suppressionsByFile": {},
-      "functions": {}
+```json
+{
+  "version": 1,
+  "ignoreGlobs": ["**/.git/**", "**/node_modules/**", "**/dist/**", "**/build/**", "**/target/**", "**/.venv/**"],
+  "fileLineExemptGlobs": ["tests/**", "**/locales/**", "**/*.generated.*"],
+  "budgets": {
+    "maxFileLines": 900,
+    "maxFunctionLines": 140,
+    "maxPositionalParams": 5,
+    "maxNestingDepth": 5,
+    "maxBranches": 30
+  },
+  "layerRules": [
+    {
+      "name": "domain-cannot-import-adapters",
+      "from": ["src/domain/**/*.py"],
+      "forbid": ["src/server/**", "src/cli/**"],
+      "remediation": "Keep Python domain modules pure; pass adapters via explicit interfaces."
     }
+  ],
+  "forbiddenPatterns": [
+    {
+      "id": "no-non-atomic-write",
+      "globs": ["src/**/*.py"],
+      "excludeGlobs": ["src/persistence/atomic.py"],
+      "regex": "\\.write_(?:text|bytes)\\s*\\(",
+      "scanStrippedCode": true,
+      "remediation": "Use atomic temp-file + os.fsync + os.replace helpers."
+    }
+  ],
+  "antiBypass": {
+    "forbidDisableComments": true,
+    "forbidEmptyCatch": true
+  },
+  "ratchet": {
+    "fileLines": {},
+    "suppressionsByFile": {},
+    "functions": {}
   }
-  ```
-- **Key Semantics & Anti-Reward-Hacking Design**:
-  - **Role-Scoped Exemptions (`fileLineExemptGlobs`)**: Exempts `tests/**`, i18n dictionaries, generated artifacts, and zero-dependency single-file portable scripts from `maxFileLines` while **still** checking per-function complexity (`maxFunctionLines`, `maxPositionalParams`, `maxNestingDepth`, `maxBranches`) inside them.
-  - **Clean Signature & Control-Flow Accounting**: Keyword-only `*` parameters in Python and destructured typed Options objects (`{ a, b }: Opts`) in TypeScript count without `maxPositionalParams` penalty; flat `if`/`elif` and `else if` chains do not inflate `maxNestingDepth`; `.tsx` components use `maxComponentLines` (`220`).
-  - **Anti-Bypass Lock (`antiBypass`)**: `forbidDisableComments` blocks `@ts-ignore`, `@ts-expect-error`, `eslint-disable`, `biome-ignore`, `# noqa`, `# type: ignore`, `// nolint`, and `#[allow]`; `forbidEmptyCatch` blocks blind `except: pass` / `except Exception: pass` and empty `catch {}`; `trackExplicitAny` tracks TypeScript `: any` / `as any`; `forbidRustUnwrap` blocks non-test `.unwrap()`.
-  - **Conflict-Free Symbol Ratchet (`ratchet`)**: Watermarks anchor to files and `"path::symbol"` keys (`fileLines`, `explicitAnyByFile`, `suppressionsByFile`, `functions["path::symbol"]`)—**never** line numbers, so unrelated edits never trigger merge conflicts. New files/functions enforce strict budgets immediately; legacy hotspots can only stay flat or shrink via `--update-ratchet-down`.
-  - **Remediation-Injecting Errors**: Every failure prints an OpenAI Harness-style remediation prompt instructing the agent *how* to refactor cleanly (early-return guard clauses, pure domain sub-modules, `unknown` + schema narrowing, typed Options objects) and forbidding reward-hacking (statement cramming, comment deletion, disable directives).
+}
+```
 
-### 1.2 Privacy, Supply-Chain & Packaging Hygiene
-
-- **Privacy & Secret Hygiene (`check_privacy.py`)**:
-  - Run `python3 <skill-dir>/scripts/check_privacy.py --repo .` in CI (and `--include-untracked` locally).
-  - Blocks sensitive tracked filenames (`.env`, `*.pem`, `*.key`, `id_ed25519`, `authorized_keys`, `credentials.json`), secret patterns (private key headers, cloud/Git tokens, hardcoded password assignments), RFC 1918 private IPv4 addresses, and developer absolute home paths.
-- **Workflow Supply-Chain Security (`sync_branch_rules.py audit`)**:
-  - Top-level `permissions: contents: read` on every workflow.
-  - Every third-party `uses:` pinned to a live 40-char lowercase hex commit SHA (`git ls-remote --tags` dereferencing `^{}`) with a `# vX.Y.Z` comment.
-  - Every `actions/checkout` step configured with `with: { persist-credentials: false }`.
-  - Explicit `timeout-minutes` on every job; never set `cancel-in-progress: true` on tag/release publish workflows.
-  - `.github/dependabot.yml` includes `package-ecosystem: "github-actions"`.
-- **Self-Enforcing Repo Hygiene Unit Test**:
-  - Add a fast (`<1s`) repository test asserting workflow 40-char SHA pinning, `persist-credentials: false`, zero unused imports, and zero dead unreferenced exports/helpers so technical debt cannot silently accumulate.
-- **Archive Purity (when distributing via `git archive` / ZIP)**:
-  - `.gitattributes` marks `code-health.json`, `.editorconfig`, `.gitattributes`, `.github`, `.gitignore`, `AGENTS.md`, `CONTRIBUTING.md`, `tests`, `scripts`, linter configs, and heavy docs media as `export-ignore`.
-  - CI runs `git archive` into `$RUNNER_TEMP` and verifies both required runtime files exist and dev-only paths are absent.
+- **Tracked Files by Default**: Scans `git ls-files --cached` by default so untracked local scratch files never cause false failures; pass `--include-untracked` only when desired.
+- **No Silent False-Greens**: `layerRules` only evaluate Python `ast` imports. If `from` matches `0` `.py` files (for example, non-Python or stale paths), `verify` fails immediately with `invalid_layer_rule`.
 
 ---
 
-## 2. TypeScript / JavaScript (Tier 2 Fast Templates)
+## 2. TypeScript / JavaScript
 
-- **Locked or isolated install**: `npm ci` / `pnpm install --frozen-lockfile` (or `--no-save --no-package-lock` for zero-lockfile plugin subpackages).
-- **Mandatory Static Typecheck (`tsc --noEmit`)**:
-  - **Trap Warning**: Node 22+ `node --experimental-strip-types --test`, Bun, and esbuild strip TypeScript annotations without checking types—missing interface drift and Temporal Dead Zone (`TS2454`) bugs! Always run `tsc --noEmit` (`"strict": true`) in CI alongside runtime tests.
-- **Fast AST Lint via Biome (`biome.json`, Millisecond Rust Binary)**:
+- **Locked install & strict typecheck**: `npm ci` / `pnpm install --frozen-lockfile` + `tsc --noEmit` (`"strict": true`; mandatory even when running `node --experimental-strip-types --test`, Bun, or esbuild).
+- **Fast AST Lint via Biome (`biome.json`)**:
   ```json
   {
     "$schema": "https://biomejs.dev/schemas/1.9.4/schema.json",
@@ -118,6 +82,7 @@ Unchecked AI coding loops erode codebases via monolithic files, deep control-flo
       "enabled": true,
       "rules": {
         "recommended": false,
+        "complexity": { "noExcessiveCognitiveComplexity": { "level": "error", "options": { "maxAllowedComplexity": 20 } } },
         "correctness": { "useExhaustiveDependencies": "error" },
         "suspicious": {
           "noExplicitAny": "error",
@@ -128,28 +93,14 @@ Unchecked AI coding loops erode codebases via monolithic files, deep control-flo
     }
   }
   ```
-- **Type-Aware Promise Safety (`typescript-eslint` or `oxlint --type-aware`)**:
-  - Specifically enforce `@typescript-eslint/no-floating-promises` and `@typescript-eslint/no-misused-promises` so unawaited promises and async callbacks passed to void listeners never swallow rejections:
-  ```js
-  // eslint.config.mjs (minimal type-aware async gate)
-  import tseslint from "typescript-eslint";
-  export default tseslint.config({
-    files: ["src/**/*.{ts,tsx}"],
-    languageOptions: { parser: tseslint.parser, parserOptions: { projectService: true } },
-    plugins: { "@typescript-eslint": tseslint.plugin },
-    rules: {
-      "@typescript-eslint/no-floating-promises": "error",
-      "@typescript-eslint/no-misused-promises": "error"
-    }
-  });
-  ```
-- **Tests, Prod Audit & Artifact Parity**: `vitest run` / `jest` / `node --test` + `npm audit --omit=dev --audit-level=high` + `git status --porcelain` clean after build.
+- **Type-Aware Promise & Layer Boundaries (`typescript-eslint` or `oxlint --type-aware`)**:
+  - Enforce `@typescript-eslint/no-floating-promises`, `@typescript-eslint/no-misused-promises`, and `no-restricted-imports` for unidirectional client/domain/server layer boundaries (covering all functions, closures, and route callbacks).
 
 ---
 
-## 3. Python (Tier 2 Fast Templates)
+## 3. Python
 
-- **Millisecond AST Lint via Ruff (`pyproject.toml`)**:
+- **Fast AST Lint via Ruff (`pyproject.toml`)**:
   ```toml
   [tool.ruff.lint]
   select = [
@@ -160,7 +111,7 @@ Unchecked AI coding loops erode codebases via monolithic files, deep control-flo
     "BLE001",  # blind except Exception:
     "S110",    # try-except-pass silent error swallowing
     "B006",    # mutable default argument ([] / {})
-    "TID251",  # banned module / dangerous API imports
+    "TID251",  # banned module / layer imports
   ]
 
   [tool.ruff.lint.mccabe]
@@ -169,77 +120,16 @@ Unchecked AI coding loops erode codebases via monolithic files, deep control-flo
   [tool.ruff.lint.pylint]
   max-args = 5
   ```
-- **Static Typecheck & Dependency Audit**:
-  - External-dependency apps/services: `pyright` or `mypy` + `pip-audit`; Dependabot `pip` / `uv`.
-  - Zero-dependency portable stdlib packages (targeting Python 3.8+): parse all `.py` files with `ast.parse(src, feature_version=(3, 8))` and reject 3.9+/3.11+ APIs (`tomllib`, `removeprefix`, `removesuffix`, `is_relative_to`, runtime `isinstance(x, A | B)`).
-- **Zero-Bytecode & Windows Cross-Platform Test Hygiene**:
-  - Run `python3 -B -m unittest discover -s tests -p "test_*.py" -v` (or `PYTHONDONTWRITEBYTECODE=1 pytest`) so `__pycache__` / `.pyc` artifacts never pollute workspaces.
-  - Guard POSIX permission-bit assertions (`stat().st_mode & 0o777 == 0o600` / `0o755`) with `if os.name != "nt":`.
-  - Resolve `tempfile.TemporaryDirectory()` paths via `.resolve()` before string comparisons (Windows runners expose 8.3 short paths like `C:\Users\RUNNER~1\...` vs resolved `C:\Users\runneradmin\...`).
-  - Pass `target_is_directory=True` on directory symlinks, handle `OSError` when Windows symlink privileges are absent, and pass `encoding="utf-8"` to `subprocess.run(..., text=True)`.
+- **Typecheck & Cross-Platform Test Hygiene**:
+  - `pyright` or `mypy` + `pip-audit` (for external-dependency apps).
+  - Run tests with `python3 -B` / `PYTHONDONTWRITEBYTECODE=1`. When supporting Windows, guard POSIX `st_mode` checks with `os.name != "nt"`, `.resolve()` temp paths against 8.3 `RUNNER~1` aliases, and pass `encoding="utf-8"` to `subprocess.run`.
 
 ---
 
-## 4. Rust (Tier 2 Fast Templates)
+## 4. Rust, Go, JVM, Shell & SAST
 
-- **Strict Clippy Gate (`cargo clippy --all-targets -- -D warnings`)**:
-  - Deny panicking shortcuts in production crates and require safety invariants on `unsafe` blocks via `Cargo.toml` + `clippy.toml`:
-  ```toml
-  # Cargo.toml (or [workspace.lints.clippy])
-  [lints.clippy]
-  cognitive_complexity = "deny"
-  too_many_arguments = "deny"
-  unwrap_used = "deny"
-  expect_used = "deny"
-  undocumented_unsafe_blocks = "deny"
-  ```
-  ```toml
-  # clippy.toml (keep non-test crates panic-free while allowing ergonomic assertions in #[cfg(test)])
-  cognitive-complexity-threshold = 20
-  too-many-arguments-threshold = 5
-  allow-unwrap-in-tests = true
-  allow-expect-in-tests = true
-  ```
-- **Format, Tests & Supply Chain**: `cargo fmt --check`, `cargo test --locked`, `cargo audit`; Dependabot `cargo`.
-
----
-
-## 5. Go (Tier 2 Fast Templates)
-
-- **High-Signal `golangci-lint` (`.golangci.yml`)**:
-  ```yaml
-  version: "2"
-  linters:
-    default: none
-    enable:
-      - gocognit   # cognitive complexity ceiling
-      - errcheck   # unchecked error returns
-      - govet      # suspicious compiler/runtime constructs
-      - depguard   # unidirectional package layer boundaries
-      - bodyclose  # unclosed net/http response body leaks
-    settings:
-      gocognit:
-        min-complexity: 20
-  ```
-- **Race Detector & Vulnerability Check**: `go test -race ./...`, `govulncheck ./...`; Dependabot `gomod`.
-
----
-
-## 6. PowerShell, POSIX Shell, JVM & .NET
-
-- **PowerShell (Windows PowerShell 5.1 & PowerShell 7)**:
-  - Run test suites on both `shell: powershell` (5.1) and `shell: pwsh` (7) when supporting Windows hosts.
-  - Commit `.PSScriptAnalyzerSettings.psd1` (`export-ignore` in `.gitattributes`) enabling: `PSAvoidUsingInvokeExpression`, `PSAvoidUsingPlainTextForPassword`, `PSAvoidUsingConvertToSecureStringWithPlainText`, `PSAvoidUsingUsernameAndPasswordParams`, `PSAvoidUsingAllowUnencryptedAuthentication`, `PSAvoidUsingBrokenHashAlgorithms`, `PSAvoidUsingComputerNameHardcoded`, `PSAvoidUsingCmdletAliases`, `PSAvoidUsingWMICmdlet`, `PSPossibleIncorrectComparisonWithNull`, `PSPossibleIncorrectUsageOfAssignmentOperator`, `PSPossibleIncorrectUsageOfRedirectionOperator`, `PSUseDeclaredVarsMoreThanAssignments`, `PSAvoidDefaultValueSwitchParameter`.
-  - Forbid PS 7-only operators (`? :`, `??`, `&&`, `||`, `ConvertFrom-Json -AsHashtable`), enforce `Set-StrictMode -Version Latest`, and wrap dynamic arrays in `@(...)`.
-- **POSIX Shell / Bash**: `sh -n` / `bash -n` + `shellcheck`; enforce `set -euo pipefail` and quoted expansions (`"$var"`).
-- **JVM (Gradle / Maven)**: `./gradlew check` or `mvn -B verify`; Dependabot `gradle` / `maven`.
-- **.NET**: `dotnet build --configuration Release` + `dotnet test --no-build --configuration Release`; Dependabot `nuget`.
-
----
-
-## 7. Optional AST Rewrites (`ast-grep`) & Cloud-Only Taint SAST
-
-- **Custom Structural AST Rules & Codemods (`ast-grep` / `sg`)**:
-  - When a project invariant requires syntax-tree matching or automated multi-file rewrites beyond `code-health.json` `forbiddenPatterns` regexes, use **`ast-grep` (`sg`)** (MIT-licensed single Rust binary) for fast local AST lint/rewrite rules across TypeScript, Python, Rust, and Go.
-- **Cloud-Only Heavy Taint SAST (`Opengrep` / `Semgrep`)**:
-  - Cross-function taint-tracking SAST (`Opengrep` / `Semgrep`) belongs **only in Linux cloud CI (`ubuntu-latest`)** for web/API SQLi, SSRF, and XSS pipelines—**never** inside the `<1s` local agent edit-verify loop or Windows native CI jobs.
+- **Rust**: `cargo clippy --all-targets -- -D warnings` with `[lints.clippy]` (`cognitive_complexity = "deny"`, `too_many_arguments = "deny"`, `unwrap_used = "deny"`, `undocumented_unsafe_blocks = "deny"`, allowing unwrap/expect in `#[cfg(test)]` via `clippy.toml`), `cargo fmt --check`, `cargo test --locked`, `cargo audit`.
+- **Go**: `golangci-lint` enabling `gocognit`, `errcheck`, `govet`, `depguard` (unidirectional package layer boundaries), and `bodyclose`; `go test -race ./...`; `govulncheck ./...`.
+- **JVM / .NET**: `./gradlew check` or `mvn -B verify` (with `ArchUnit` for package layer rules) / `dotnet test --configuration Release`.
+- **Shell / PowerShell**: `shellcheck` (`set -euo pipefail`) for Bash/POSIX; `PSScriptAnalyzer` (`Set-StrictMode -Version Latest`) for PowerShell.
+- **Custom Polyglot AST Rules & Cloud SAST**: Use `ast-grep` (`sg`) for syntax-tree rules across languages; keep heavy cross-function taint SAST (`Opengrep` / `Semgrep`) and full-history `gitleaks` in Linux cloud CI.
